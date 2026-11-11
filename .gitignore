@@ -2,9 +2,7 @@
 src/TuyaOpen/
 
 # 编译产物与原厂整片 dump
-firmware/
 backup/
-*.bin
 *.tar.bz2
 *.tar.gz
 *.zip
