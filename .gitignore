@@ -1,0 +1,25 @@
+# 涂鸦官方 SDK（约 5G，含子模块）
+src/TuyaOpen/
+
+# 编译产物与原厂整片 dump
+firmware/
+backup/
+*.bin
+*.tar.bz2
+*.tar.gz
+*.zip
+
+# 运行日志
+logs/
+*.log
+
+# 第三方烧录工具
+tools/tyutool_cli
+tools/tyutool.tar.gz
+
+# Python / 编辑器
+__pycache__/
+*.pyc
+.venv/
+
+.DS_Store
