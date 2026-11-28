@@ -1,0 +1,437 @@
+/**
+ * @file ui_kbd.c
+ * @brief 自绘软键盘：5 行，数字行常驻，字母/大写/符号三种布局
+ */
+
+#include "ui_kbd.h"
+#include "ui_font.h"
+#include "ui_app.h"
+#include "tal_api.h"
+
+#include <string.h>
+
+#define KBD_H 188
+#define KEY_H 34
+
+static lv_obj_t *s_kbd = NULL;
+static lv_obj_t *s_ta = NULL;
+static UI_KBD_RAW_CB s_raw_cb = NULL; /* 非 NULL 表示原始回调模式（TERM 页用） */
+static int s_mode = 0; /* 0=小写 1=大写 2=符号 */
+
+static const char *s_row_digits[10] = {"1", "2", "3", "4", "5", "6", "7", "8", "9", "0"};
+static const char *s_row_l1[10] = {"q", "w", "e", "r", "t", "y", "u", "i", "o", "p"};
+static const char *s_row_l2[9] = {"a", "s", "d", "f", "g", "h", "j", "k", "l"};
+static const char *s_row_l3[7] = {"z", "x", "c", "v", "b", "n", "m"};
+static const char *s_row_s1[10] = {"!", "@", "#", "$", "%", "^", "&", "*", "(", ")"};
+static const char *s_row_s2[9] = {"-", "_", "=", "+", "[", "]", "{", "}", ";"};
+static const char *s_row_s3[9] = {"/", "\\", "|", ":", "'", "\"", "<", ">", "?"};
+
+/* ---------- 工具 ---------- */
+
+static lv_obj_t *row_new(void)
+{
+    lv_obj_t *r = lv_obj_create(s_kbd);
+
+    lv_obj_remove_style_all(r);
+    lv_obj_set_width(r, lv_pct(100));
+    lv_obj_set_height(r, KEY_H);
+    lv_obj_set_style_bg_opa(r, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_pad_all(r, 0, 0);
+    lv_obj_set_style_pad_column(r, 2, 0);
+    lv_obj_set_flex_flow(r, LV_FLEX_FLOW_ROW);
+    lv_obj_remove_flag(r, LV_OBJ_FLAG_SCROLLABLE);
+
+    return r;
+}
+
+static lv_obj_t *key_base(lv_obj_t *row, const char *text, uint32_t bg)
+{
+    lv_obj_t *btn = lv_button_create(row);
+
+    lv_obj_set_height(btn, KEY_H);
+    lv_obj_set_style_pad_all(btn, 0, 0);
+    lv_obj_set_style_radius(btn, 6, 0);
+    lv_obj_set_style_bg_color(btn, lv_color_hex(bg), 0);
+    lv_obj_set_style_bg_color(btn, lv_color_hex(0x4b5f7d), LV_STATE_PRESSED);
+    lv_obj_set_style_text_color(btn, lv_color_hex(0xe5e7eb), 0);
+    lv_obj_set_style_border_width(btn, 0, 0);
+    lv_obj_set_style_shadow_width(btn, 0, 0);
+
+    lv_obj_t *lbl = lv_label_create(btn);
+
+    lv_label_set_text(lbl, text);
+    lv_obj_set_style_text_font(lbl, &lv_font_cjk_16, 0);
+    lv_obj_center(lbl);
+
+    return btn;
+}
+
+static void key_fixed(lv_obj_t *row, const char *text, int w, uint32_t bg, lv_event_cb_t cb)
+{
+    lv_obj_t *btn = key_base(row, text, bg);
+
+    lv_obj_set_width(btn, w);
+    lv_obj_set_flex_grow(btn, 0);
+    if (cb) {
+        lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
+    }
+}
+
+/* ---------- 回调 ---------- */
+
+static void char_cb(lv_event_t *e)
+{
+    lv_obj_t *btn = (lv_obj_t *)lv_event_get_target(e);
+    const char *ch = (const char *)lv_obj_get_user_data(btn);
+
+    ui_kbd_action(UI_KBD_KEY_CHAR, ch);
+}
+
+static void shift_cb(lv_event_t *e)
+{
+    (void)e;
+    ui_kbd_action(UI_KBD_KEY_SHIFT, NULL);
+}
+
+static void symbols_cb(lv_event_t *e)
+{
+    (void)e;
+    ui_kbd_action(s_mode == 2 ? UI_KBD_KEY_LETTERS : UI_KBD_KEY_SYMBOLS, NULL);
+}
+
+static void del_cb(lv_event_t *e)
+{
+    (void)e;
+    ui_kbd_action(UI_KBD_KEY_DEL, NULL);
+}
+
+static void space_cb(lv_event_t *e)
+{
+    (void)e;
+    ui_kbd_action(UI_KBD_KEY_SPACE, NULL);
+}
+
+static void enter_cb(lv_event_t *e)
+{
+    (void)e;
+    ui_kbd_action(UI_KBD_KEY_ENTER, NULL);
+}
+
+static void hide_cb(lv_event_t *e)
+{
+    (void)e;
+    ui_kbd_action(UI_KBD_KEY_HIDE, NULL);
+}
+
+static void rebuild_async(void *arg)
+{
+    (void)arg;
+
+    if (s_kbd == NULL) {
+        return;
+    }
+
+    lv_obj_clean(s_kbd);
+
+    /* 行 0：数字（始终存在） */
+    lv_obj_t *r0 = row_new();
+
+    for (int i = 0; i < 10; i++) {
+        lv_obj_t *btn = key_base(r0, s_row_digits[i], 0x1e293b);
+
+        lv_obj_set_width(btn, 0);
+        lv_obj_set_flex_grow(btn, 1);
+        lv_obj_set_user_data(btn, (void *)s_row_digits[i]);
+        lv_obj_add_event_cb(btn, char_cb, LV_EVENT_CLICKED, NULL);
+    }
+
+    /* 行 1 */
+    lv_obj_t *r1 = row_new();
+    const char **row1 = (s_mode == 2) ? s_row_s1 : s_row_l1;
+
+    for (int i = 0; i < 10; i++) {
+        lv_obj_t *btn = key_base(r1, row1[i], 0x2a3546);
+
+        lv_obj_set_width(btn, 0);
+        lv_obj_set_flex_grow(btn, 1);
+        lv_obj_set_user_data(btn, (void *)row1[i]);
+        lv_obj_add_event_cb(btn, char_cb, LV_EVENT_CLICKED, NULL);
+    }
+
+    /* 行 2 */
+    lv_obj_t *r2 = row_new();
+    const char **row2 = (s_mode == 2) ? s_row_s2 : s_row_l2;
+
+    for (int i = 0; i < 9; i++) {
+        lv_obj_t *btn = key_base(r2, row2[i], 0x2a3546);
+
+        lv_obj_set_width(btn, 0);
+        lv_obj_set_flex_grow(btn, 1);
+        lv_obj_set_user_data(btn, (void *)row2[i]);
+        lv_obj_add_event_cb(btn, char_cb, LV_EVENT_CLICKED, NULL);
+    }
+    key_fixed(r2, "DEL", 44, 0x3a4a63, del_cb);
+
+    /* 行 3 */
+    lv_obj_t *r3 = row_new();
+
+    if (s_mode == 2) {
+        for (int i = 0; i < 9; i++) {
+            lv_obj_t *btn = key_base(r3, s_row_s3[i], 0x2a3546);
+
+            lv_obj_set_width(btn, 0);
+            lv_obj_set_flex_grow(btn, 1);
+            lv_obj_set_user_data(btn, (void *)s_row_s3[i]);
+            lv_obj_add_event_cb(btn, char_cb, LV_EVENT_CLICKED, NULL);
+        }
+        key_fixed(r3, "ENTER", 44, 0x2563eb, enter_cb);
+    } else {
+        key_fixed(r3, "SHIFT", 44, (s_mode == 1) ? 0x2563eb : 0x3a4a63, shift_cb);
+        for (int i = 0; i < 7; i++) {
+            const char *ch = s_row_l3[i];
+            char up[2] = {(char)(ch[0] - 32), 0};
+            lv_obj_t *btn = key_base(r3, (s_mode == 1) ? up : ch, 0x2a3546);
+
+            lv_obj_set_width(btn, 0);
+            lv_obj_set_flex_grow(btn, 1);
+            lv_obj_set_user_data(btn, (void *)ch);
+            lv_obj_add_event_cb(btn, char_cb, LV_EVENT_CLICKED, NULL);
+        }
+        lv_obj_t *dot = key_base(r3, ".", 0x2a3546);
+
+        lv_obj_set_width(dot, 0);
+        lv_obj_set_flex_grow(dot, 1);
+        lv_obj_set_user_data(dot, (void *)".");
+        lv_obj_add_event_cb(dot, char_cb, LV_EVENT_CLICKED, NULL);
+        key_fixed(r3, "ENTER", 44, 0x2563eb, enter_cb);
+    }
+
+    /* 行 4：布局切换 / 空格 / 隐藏 */
+    lv_obj_t *r4 = row_new();
+
+    key_fixed(r4, (s_mode == 2) ? "ABC" : "123", 64, 0x3a4a63, symbols_cb);
+    lv_obj_t *sp = key_base(r4, "SPACE", 0x2a3546);
+
+    lv_obj_set_width(sp, 0);
+    lv_obj_set_flex_grow(sp, 1);
+    lv_obj_add_event_cb(sp, space_cb, LV_EVENT_CLICKED, NULL);
+    key_fixed(r4, "HIDE", 64, 0x3a4a63, hide_cb);
+}
+
+static void request_rebuild(void)
+{
+    lv_async_call(rebuild_async, NULL);
+}
+
+/* ---------- 对外接口 ---------- */
+
+void ui_kbd_create(void)
+{
+    s_kbd = lv_obj_create(lv_screen_active());
+
+    lv_obj_remove_style_all(s_kbd);
+    lv_obj_set_size(s_kbd, 320, KBD_H);
+    lv_obj_align(s_kbd, LV_ALIGN_BOTTOM_MID, 0, 0);
+    lv_obj_set_style_bg_color(s_kbd, lv_color_hex(0x0d1420), 0);
+    lv_obj_set_style_bg_opa(s_kbd, LV_OPA_COVER, 0);
+    lv_obj_set_style_pad_all(s_kbd, 4, 0);
+    lv_obj_set_style_pad_row(s_kbd, 2, 0);
+    lv_obj_set_flex_flow(s_kbd, LV_FLEX_FLOW_COLUMN);
+    lv_obj_remove_flag(s_kbd, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(s_kbd, LV_OBJ_FLAG_HIDDEN);
+
+    rebuild_async(NULL);
+}
+
+void ui_kbd_show(void)
+{
+    if (s_kbd == NULL) {
+        return;
+    }
+    lv_obj_remove_flag(s_kbd, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_foreground(s_kbd);
+}
+
+void ui_kbd_hide(void)
+{
+    if (s_kbd == NULL) {
+        return;
+    }
+    lv_obj_add_flag(s_kbd, LV_OBJ_FLAG_HIDDEN);
+}
+
+bool ui_kbd_is_visible(void)
+{
+    if (s_kbd == NULL) {
+        return false;
+    }
+    return !lv_obj_has_flag(s_kbd, LV_OBJ_FLAG_HIDDEN);
+}
+
+void ui_kbd_bind(lv_obj_t *ta)
+{
+    if (ta == NULL) {
+        ta = ui_app_home_textarea();
+    }
+    /* 绑定文本框即回到 textarea 模式，避免 TERM 的原始回调串到别的页面 */
+    s_raw_cb = NULL;
+    s_ta = ta;
+    if (s_ta) {
+        lv_obj_add_state(s_ta, LV_STATE_FOCUSED);
+    }
+    ui_kbd_show();
+}
+
+void ui_kbd_unbind(void)
+{
+    /* 解绑即断开两种按键模式：textarea 绑定与 raw 回调一并清掉，再隐藏键盘。
+     * M1 无调用点（页面切换的键盘显隐逻辑保持原样）；M2 按需页退出时调用，
+     * 防止按需页的输入框/回调悬垂到已销毁对象。 */
+    s_ta = NULL;
+    s_raw_cb = NULL;
+    ui_kbd_hide();
+}
+
+lv_obj_t *ui_kbd_active_ta(void)
+{
+    return s_ta;
+}
+
+void ui_kbd_set_raw_cb(UI_KBD_RAW_CB cb)
+{
+    s_raw_cb = cb;
+}
+
+/* 原始模式下把按键映射成一个字节；返回 false 表示该键不产生字符 */
+static bool raw_key_byte(UI_KBD_KEY_T key, const char *ch, uint8_t *out)
+{
+    switch (key) {
+    case UI_KBD_KEY_CHAR: {
+        char c = '\0';
+
+        if (ch == NULL || ch[0] == '\0') {
+            return false;
+        }
+        c = ch[0];
+        if (s_mode == 1 && c >= 'a' && c <= 'z') {
+            c = (char)(c - 32);
+        }
+        *out = (uint8_t)c;
+        return true;
+    }
+    case UI_KBD_KEY_DEL:
+        *out = 0x7F;
+        return true;
+    case UI_KBD_KEY_SPACE:
+        *out = ' ';
+        return true;
+    case UI_KBD_KEY_ENTER:
+        *out = '\r';
+        return true;
+    default:
+        return false;
+    }
+}
+
+void ui_kbd_action(UI_KBD_KEY_T key, const char *ch)
+{
+    /* 原始回调模式：不碰 textarea，直接回调已映射的字节 */
+    if (s_raw_cb != NULL) {
+        uint8_t b = 0;
+        bool hit = raw_key_byte(key, ch, &b);
+
+        switch (key) {
+        case UI_KBD_KEY_SHIFT:
+            s_mode = (s_mode == 1) ? 0 : 1;
+            request_rebuild();
+            break;
+        case UI_KBD_KEY_SYMBOLS:
+            s_mode = 2;
+            request_rebuild();
+            break;
+        case UI_KBD_KEY_LETTERS:
+            s_mode = 0;
+            request_rebuild();
+            break;
+        case UI_KBD_KEY_HIDE:
+            ui_kbd_hide();
+            break;
+        default:
+            break;
+        }
+
+        /* SHIFT 单发：打完一个大写字母自动回小写 */
+        if (hit && UI_KBD_KEY_CHAR == key && s_mode == 1) {
+            s_mode = 0;
+            request_rebuild();
+        }
+        if (hit) {
+            s_raw_cb(b);
+        }
+        return;
+    }
+
+    /* 无绑定（s_ta==NULL）时不再静默回退到 HOME 输入框：CHAR 分支下方的
+     * NULL 防御直接 return，DEL/SPACE/ENTER 有 if (s_ta) 跳过。
+     * 旧回退会把字符写进别的页面绑定过的输入框，属隐患，M1 移除；
+     * raw_cb 模式不受影响（上方分支先行处理）。可发生此场景的输入路径
+     * 均先经过 ui_kbd_bind（s_ta 必非 NULL），设备实际行为零变化。 */
+
+    switch (key) {
+    case UI_KBD_KEY_CHAR: {
+        if (s_ta == NULL || ch == NULL || ch[0] == '\0') {
+            return;
+        }
+        char c = ch[0];
+
+        if (s_mode == 1 && c >= 'a' && c <= 'z') {
+            c = (char)(c - 32);
+        }
+        char buf[2] = {c, 0};
+
+        lv_textarea_add_text(s_ta, buf);
+
+        if (s_mode == 1) {
+            s_mode = 0;
+            request_rebuild();
+        }
+        ui_app_on_key_pressed();
+        break;
+    }
+    case UI_KBD_KEY_SHIFT:
+        s_mode = (s_mode == 1) ? 0 : 1;
+        request_rebuild();
+        break;
+    case UI_KBD_KEY_SYMBOLS:
+        s_mode = 2;
+        request_rebuild();
+        break;
+    case UI_KBD_KEY_LETTERS:
+        s_mode = 0;
+        request_rebuild();
+        break;
+    case UI_KBD_KEY_DEL:
+        if (s_ta) {
+            lv_textarea_delete_char(s_ta);
+        }
+        ui_app_on_key_pressed();
+        break;
+    case UI_KBD_KEY_SPACE:
+        if (s_ta) {
+            lv_textarea_add_text(s_ta, " ");
+        }
+        ui_app_on_key_pressed();
+        break;
+    case UI_KBD_KEY_ENTER:
+        if (s_ta) {
+            lv_textarea_add_text(s_ta, "\n");
+        }
+        ui_app_on_key_pressed();
+        break;
+    case UI_KBD_KEY_HIDE:
+        ui_kbd_hide();
+        break;
+    default:
+        break;
+    }
+}

@@ -1,0 +1,573 @@
+/**
+ * @file audio_app.c
+ * @brief P3 录音/回放实现：16 kHz / 16 bit / 单声道，PSRAM 线性缓冲
+ *
+ * 录音回调里只做 memcpy；播放放在独立线程里分帧调用 tdl_audio_play，
+ * 避免阻塞 LVGL 线程。
+ */
+
+#include "audio_app.h"
+#include "fs_app.h"
+#include "tal_api.h"
+#include "tal_fs.h"
+#include "tdl_audio_manage.h"
+
+#include <stdio.h>
+#include <string.h>
+
+#ifndef AUDIO_CODEC_NAME
+#define AUDIO_CODEC_NAME "audio_codec"
+#endif
+
+#define AUDIO_APP_WAV_HEAD_LEN 44
+#define AUDIO_APP_WRITE_CHUNK  (32 * 1024)
+
+static TDL_AUDIO_HANDLE_T s_audio_hdl = NULL;
+static TDL_AUDIO_INFO_T s_audio_info;
+static uint8_t *s_pcm_buf = NULL;
+
+static volatile AUDIO_APP_STATE_E s_state = AUDIO_APP_IDLE;
+static volatile bool s_rec_active = false;
+static volatile uint32_t s_rec_bytes = 0;
+
+static SEM_HANDLE s_play_sem = NULL;
+static THREAD_HANDLE s_play_thrd = NULL;
+static volatile bool s_play_abort = true;
+static bool s_inited = false;
+static bool s_audio_open = false;
+static MUTEX_HANDLE s_audio_lock = NULL;
+
+static void __audio_mic_cb(TDL_AUDIO_FRAME_FORMAT_E type, TDL_AUDIO_STATUS_E status, uint8_t *data,
+                           uint32_t len);
+
+/**
+ * @brief 需要时才打开音频链路：常开会让麦克风回调持续占用 CPU（实测整屏刷新从 32fps 掉到 14fps）
+ */
+static int __audio_ensure_open(void)
+{
+    OPERATE_RET rt = OPRT_OK;
+
+    if (s_audio_open) {
+        return OPRT_OK;
+    }
+
+    rt = tdl_audio_open(s_audio_hdl, __audio_mic_cb);
+    if (OPRT_OK != rt) {
+        PR_ERR("audio open failed: %d", rt);
+        return rt;
+    }
+    tdl_audio_volume_set(s_audio_hdl, 60);
+    s_audio_open = true;
+
+    return OPRT_OK;
+}
+
+static void __audio_close_idle(void)
+{
+    if (s_audio_open) {
+        tdl_audio_close(s_audio_hdl);
+        s_audio_open = false;
+    }
+}
+
+/**
+ * @brief 写一个 16 位小端值
+ */
+static void __put_le16(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)(v & 0xFF);
+    p[1] = (uint8_t)((v >> 8) & 0xFF);
+}
+
+/**
+ * @brief 写一个 32 位小端值
+ */
+static void __put_le32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xFF);
+    p[1] = (uint8_t)((v >> 8) & 0xFF);
+    p[2] = (uint8_t)((v >> 16) & 0xFF);
+    p[3] = (uint8_t)((v >> 24) & 0xFF);
+}
+
+/**
+ * @brief 生成 44 字节标准 PCM WAV 头
+ */
+static void __make_wav_head(uint8_t *head, uint32_t data_len, uint32_t rate, uint16_t ch, uint16_t bits)
+{
+    uint32_t byte_rate = rate * ch * (uint32_t)(bits / 8);
+    uint16_t block_align = (uint16_t)(ch * (bits / 8));
+
+    memset(head, 0, AUDIO_APP_WAV_HEAD_LEN);
+
+    memcpy(head + 0, "RIFF", 4);
+    __put_le32(head + 4, 36 + data_len);
+    memcpy(head + 8, "WAVE", 4);
+    memcpy(head + 12, "fmt ", 4);
+    __put_le32(head + 16, 16); /* PCM fmt chunk 长度 */
+    __put_le16(head + 20, 1);  /* PCM */
+    __put_le16(head + 22, ch);
+    __put_le32(head + 24, rate);
+    __put_le32(head + 28, byte_rate);
+    __put_le16(head + 32, block_align);
+    __put_le16(head + 34, bits);
+    memcpy(head + 36, "data", 4);
+    __put_le32(head + 40, data_len);
+}
+
+/**
+ * @brief 麦克风回调：仅 memcpy，不做 LVGL / 文件 IO
+ */
+static void __audio_mic_cb(TDL_AUDIO_FRAME_FORMAT_E type, TDL_AUDIO_STATUS_E status, uint8_t *data, uint32_t len)
+{
+    uint32_t used = 0;
+    uint32_t room = 0;
+
+    (void)status;
+
+    if (TDL_AUDIO_FRAME_FORMAT_PCM != type || NULL == data || 0 == len) {
+        return;
+    }
+    if (!s_rec_active || AUDIO_APP_RECORDING != s_state || NULL == s_pcm_buf) {
+        return;
+    }
+
+    used = s_rec_bytes;
+    if (used >= AUDIO_APP_MAX_BYTES) {
+        s_rec_active = false;
+        s_state = AUDIO_APP_READY;
+        return;
+    }
+
+    room = AUDIO_APP_MAX_BYTES - used;
+    if (len > room) {
+        len = room;
+    }
+
+    memcpy(s_pcm_buf + used, data, len);
+    s_rec_bytes = used + len;
+
+    /* 录满自动停：只改状态，不在回调里开关设备 */
+    if (s_rec_bytes >= AUDIO_APP_MAX_BYTES) {
+        s_rec_active = false;
+        s_state = AUDIO_APP_READY;
+    }
+}
+
+/**
+ * @brief 播放线程：分帧 tdl_audio_play，可被 s_play_abort 打断
+ */
+static void __audio_play_thread(void *arg)
+{
+    (void)arg;
+
+    while (1) {
+        uint32_t total = 0;
+        uint32_t offset = 0;
+        uint32_t frame = 0;
+
+        tal_semaphore_wait_forever(s_play_sem);
+
+        if (NULL == s_audio_hdl || NULL == s_pcm_buf) {
+            continue;
+        }
+
+        total = s_rec_bytes;
+        frame = (0 != s_audio_info.frame_size) ? s_audio_info.frame_size : 640;
+        offset = 0;
+
+        while (!s_play_abort && offset < total) {
+            uint32_t send = total - offset;
+
+            if (send > frame) {
+                send = frame;
+            }
+
+            if (OPRT_OK != tdl_audio_play(s_audio_hdl, s_pcm_buf + offset, send)) {
+                break;
+            }
+
+            offset += send;
+        }
+
+        /* 播放结束或被停止后回到可回放状态 */
+        if (AUDIO_APP_PLAYING == s_state) {
+            s_play_abort = true;
+            s_state = AUDIO_APP_READY;
+        }
+
+        /* 播完立刻关链路，避免扬声器/麦克风通道常开 */
+        if (NULL != s_audio_lock) {
+            tal_mutex_lock(s_audio_lock);
+            if (AUDIO_APP_RECORDING != s_state && AUDIO_APP_PLAYING != s_state) {
+                __audio_close_idle();
+            }
+            tal_mutex_unlock(s_audio_lock);
+        }
+    }
+}
+
+int audio_app_init(void)
+{
+    OPERATE_RET rt = OPRT_OK;
+    THREAD_CFG_T thrd_cfg;
+
+    if (s_inited) {
+        return OPRT_OK;
+    }
+
+    rt = tdl_audio_find(AUDIO_CODEC_NAME, &s_audio_hdl);
+    if (OPRT_OK != rt || NULL == s_audio_hdl) {
+        PR_ERR("audio codec %s not found: %d", AUDIO_CODEC_NAME, rt);
+        s_audio_hdl = NULL;
+        return rt;
+    }
+
+    rt = tdl_audio_open(s_audio_hdl, __audio_mic_cb);
+    if (OPRT_OK != rt) {
+        PR_ERR("audio open failed: %d", rt);
+        return rt;
+    }
+
+    memset(&s_audio_info, 0, sizeof(s_audio_info));
+    rt = tdl_audio_get_info(s_audio_hdl, &s_audio_info);
+    if (OPRT_OK != rt || 0 == s_audio_info.frame_size || 0 == s_audio_info.sample_tm_ms) {
+        PR_ERR("audio get info failed: %d", rt);
+        tdl_audio_close(s_audio_hdl);
+        return OPRT_COM_ERROR;
+    }
+
+    /* 板级配置固定 16k/16bit/mono，不匹配则直接报错，避免写入错误格式的 WAV */
+    if (AUDIO_APP_RATE != s_audio_info.sample_rate || 16 != s_audio_info.sample_bits ||
+        1 != s_audio_info.sample_ch_num) {
+        PR_ERR("audio format mismatch: rate=%u bits=%u ch=%u", (unsigned)s_audio_info.sample_rate,
+               (unsigned)s_audio_info.sample_bits, (unsigned)s_audio_info.sample_ch_num);
+        tdl_audio_close(s_audio_hdl);
+        return OPRT_NOT_SUPPORTED;
+    }
+
+    /* 信息读完后立即关链路；真正录音/播放时再开，避免麦克风常开吃 CPU */
+    tdl_audio_close(s_audio_hdl);
+    s_audio_open = false;
+
+    s_pcm_buf = (uint8_t *)tal_psram_malloc(AUDIO_APP_MAX_BYTES);
+    if (NULL == s_pcm_buf) {
+        PR_ERR("audio psram malloc %u failed", (unsigned)AUDIO_APP_MAX_BYTES);
+        return OPRT_MALLOC_FAILED;
+    }
+
+    rt = tal_semaphore_create_init(&s_play_sem, 0, 1);
+    if (OPRT_OK != rt) {
+        tal_psram_free(s_pcm_buf);
+        s_pcm_buf = NULL;
+        return rt;
+    }
+
+    rt = tal_mutex_create_init(&s_audio_lock);
+    if (OPRT_OK != rt) {
+        tal_semaphore_release(s_play_sem);
+        s_play_sem = NULL;
+        tal_psram_free(s_pcm_buf);
+        s_pcm_buf = NULL;
+        return rt;
+    }
+
+    memset(&thrd_cfg, 0, sizeof(thrd_cfg));
+    thrd_cfg.stackDepth = 1024 * 4;
+    thrd_cfg.priority = THREAD_PRIO_2;
+    thrd_cfg.thrdname = "audio_play";
+    thrd_cfg.psram_mode = 1;
+
+    rt = tal_thread_create_and_start(&s_play_thrd, NULL, NULL, __audio_play_thread, NULL, &thrd_cfg);
+    if (OPRT_OK != rt) {
+        PR_ERR("audio play thread create failed: %d", rt);
+        tal_semaphore_release(s_play_sem);
+        s_play_sem = NULL;
+        tal_psram_free(s_pcm_buf);
+        s_pcm_buf = NULL;
+        return rt;
+    }
+
+    s_state = AUDIO_APP_IDLE;
+    s_rec_bytes = 0;
+    s_rec_active = false;
+    s_inited = true;
+
+    PR_NOTICE("audio ready: %u Hz, frame %u bytes / %u ms (opened on demand)",
+              (unsigned)s_audio_info.sample_rate, (unsigned)s_audio_info.frame_size,
+              (unsigned)s_audio_info.sample_tm_ms);
+
+    return OPRT_OK;
+}
+
+bool audio_app_ready(void)
+{
+    return s_inited && NULL != s_audio_hdl && NULL != s_pcm_buf;
+}
+
+AUDIO_APP_STATE_E audio_app_state(void)
+{
+    return s_state;
+}
+
+int audio_app_start_rec(void)
+{
+    int rt = OPRT_OK;
+
+    if (!audio_app_ready()) {
+        return OPRT_COM_ERROR;
+    }
+
+    tal_mutex_lock(s_audio_lock);
+
+    /* 录音会覆盖缓冲，先停掉可能正在进行的播放 */
+    if (AUDIO_APP_PLAYING == s_state) {
+        s_play_abort = true;
+        tdl_audio_play_stop(s_audio_hdl);
+    }
+
+    rt = __audio_ensure_open();
+    if (OPRT_OK != rt) {
+        tal_mutex_unlock(s_audio_lock);
+        return rt;
+    }
+
+    s_play_abort = true;
+    s_rec_bytes = 0;
+    s_state = AUDIO_APP_RECORDING;
+    s_rec_active = true;
+
+    tal_mutex_unlock(s_audio_lock);
+
+    return OPRT_OK;
+}
+
+int audio_app_stop_rec(void)
+{
+    if (!audio_app_ready()) {
+        return OPRT_COM_ERROR;
+    }
+
+    tal_mutex_lock(s_audio_lock);
+
+    if (AUDIO_APP_RECORDING != s_state) {
+        tal_mutex_unlock(s_audio_lock);
+        return (AUDIO_APP_READY == s_state) ? OPRT_OK : OPRT_COM_ERROR;
+    }
+
+    s_rec_active = false;
+    s_state = AUDIO_APP_READY;
+    __audio_close_idle();
+
+    tal_mutex_unlock(s_audio_lock);
+
+    return OPRT_OK;
+}
+
+int audio_app_start_play(void)
+{
+    int rt = OPRT_OK;
+
+    if (!audio_app_ready()) {
+        return OPRT_COM_ERROR;
+    }
+
+    tal_mutex_lock(s_audio_lock);
+
+    if (AUDIO_APP_READY != s_state || 0 == s_rec_bytes) {
+        tal_mutex_unlock(s_audio_lock);
+        return OPRT_COM_ERROR;
+    }
+
+    rt = __audio_ensure_open();
+    if (OPRT_OK != rt) {
+        tal_mutex_unlock(s_audio_lock);
+        return rt;
+    }
+
+    s_play_abort = false;
+    s_state = AUDIO_APP_PLAYING;
+    tal_semaphore_post(s_play_sem);
+
+    tal_mutex_unlock(s_audio_lock);
+
+    return OPRT_OK;
+}
+
+void audio_app_idle_close(void)
+{
+    if (!s_inited || NULL == s_audio_lock) {
+        return;
+    }
+
+    tal_mutex_lock(s_audio_lock);
+    if (AUDIO_APP_RECORDING != s_state && AUDIO_APP_PLAYING != s_state) {
+        __audio_close_idle();
+    }
+    tal_mutex_unlock(s_audio_lock);
+}
+
+int audio_app_stop_play(void)
+{
+    if (!audio_app_ready()) {
+        return OPRT_COM_ERROR;
+    }
+
+    s_play_abort = true;
+    tdl_audio_play_stop(s_audio_hdl);
+
+    if (AUDIO_APP_PLAYING == s_state) {
+        s_state = AUDIO_APP_READY;
+    }
+
+    return OPRT_OK;
+}
+
+uint32_t audio_app_bytes(void)
+{
+    return s_rec_bytes;
+}
+
+uint32_t audio_app_ms(void)
+{
+    if (0 == s_audio_info.sample_rate || 0 == s_audio_info.sample_bits || 0 == s_audio_info.sample_ch_num) {
+        return 0;
+    }
+
+    /* 每毫秒字节数 = rate * ch * bits/8 / 1000 */
+    return s_rec_bytes / (s_audio_info.sample_rate * s_audio_info.sample_ch_num * (s_audio_info.sample_bits / 8) / 1000);
+}
+
+uint32_t audio_app_max_ms(void)
+{
+    return AUDIO_APP_MAX_SEC * 1000;
+}
+
+uint16_t audio_app_frame_ms(void)
+{
+    return (0 != s_audio_info.sample_tm_ms) ? s_audio_info.sample_tm_ms : 20;
+}
+
+uint32_t audio_app_rate(void)
+{
+    return (0 != s_audio_info.sample_rate) ? s_audio_info.sample_rate : AUDIO_APP_RATE;
+}
+
+uint16_t audio_app_peak(void)
+{
+    const int16_t *pcm = (const int16_t *)s_pcm_buf;
+    uint32_t samples = s_rec_bytes / 2;
+    uint16_t peak = 0;
+
+    if (NULL == pcm) {
+        return 0;
+    }
+
+    for (uint32_t i = 0; i < samples; i++) {
+        int32_t v = pcm[i];
+
+        if (v < 0) {
+            v = -v;
+        }
+        if (v > (int32_t)peak) {
+            peak = (uint16_t)v;
+        }
+    }
+
+    return peak;
+}
+
+/**
+ * @brief 媒体文件只允许写 TF 卡，内部 LittleFS 仅 8 KB，绝不下发
+ */
+static bool __audio_dir_usable(const char *dir)
+{
+    const char *root = fs_app_root();
+
+    if (NULL == dir || '\0' == dir[0] || NULL == root) {
+        return false;
+    }
+    if (FS_APP_STORAGE_TF != fs_app_storage()) {
+        return false;
+    }
+
+    return (0 == strncmp(dir, root, strlen(root)));
+}
+
+int audio_app_save_wav(const char *dir, char *out_path, size_t out_len, uint32_t *out_size)
+{
+    uint8_t head[AUDIO_APP_WAV_HEAD_LEN];
+    TUYA_FILE file = NULL;
+    char path[128];
+    uint32_t data_len = 0;
+    uint32_t offset = 0;
+    int rt = OPRT_OK;
+
+    if (!audio_app_ready()) {
+        return OPRT_COM_ERROR;
+    }
+    if (AUDIO_APP_RECORDING == s_state) {
+        return OPRT_COM_ERROR;
+    }
+    if (!__audio_dir_usable(dir)) {
+        return OPRT_INVALID_PARM;
+    }
+
+    data_len = s_rec_bytes;
+    if (0 == data_len) {
+        return OPRT_COM_ERROR;
+    }
+
+    rt = fs_app_new_path(dir, "rec", "wav", path, sizeof(path));
+    if (OPRT_OK != rt) {
+        return rt;
+    }
+
+    file = tal_fopen(path, "w");
+    if (NULL == file) {
+        return OPRT_FILE_OPEN_FAILED;
+    }
+
+    __make_wav_head(head, data_len, s_audio_info.sample_rate, s_audio_info.sample_ch_num,
+                    s_audio_info.sample_bits);
+
+    if (AUDIO_APP_WAV_HEAD_LEN != tal_fwrite(head, AUDIO_APP_WAV_HEAD_LEN, file)) {
+        rt = OPRT_COM_ERROR;
+        goto __EXIT;
+    }
+
+    /* 分块写，避免一次性 320 KB 写入卡住文件系统 */
+    while (offset < data_len) {
+        uint32_t chunk = data_len - offset;
+        int wrote = 0;
+
+        if (chunk > AUDIO_APP_WRITE_CHUNK) {
+            chunk = AUDIO_APP_WRITE_CHUNK;
+        }
+
+        wrote = tal_fwrite(s_pcm_buf + offset, (int)chunk, file);
+        if ((uint32_t)wrote != chunk) {
+            rt = OPRT_COM_ERROR;
+            goto __EXIT;
+        }
+
+        offset += chunk;
+    }
+
+__EXIT:
+    tal_fclose(file);
+
+    if (OPRT_OK != rt) {
+        tal_fs_remove(path);
+        return rt;
+    }
+
+    if (NULL != out_path && out_len > 0) {
+        snprintf(out_path, out_len, "%s", path);
+    }
+    if (NULL != out_size) {
+        *out_size = data_len + AUDIO_APP_WAV_HEAD_LEN;
+    }
+
+    return OPRT_OK;
+}
