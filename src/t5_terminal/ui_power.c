@@ -119,6 +119,42 @@ static void __wake(const char *src, bool src_is_key)
 
 /* ---------- 抑制判断 ---------- */
 
+/* v0.10（wip_wave2b §3 权威版）：动态豁免注册表。
+ * 注册/注销/遍历全在 LVGL 线程（或持 disp lock 的互斥上下文），单线程访问
+ * 无锁。现网注册者：pomo_hold_screen（番茄钟非 IDLE 常亮），容量 4 留余量。 */
+#define PWR_EXEMPT_FN_MAX 4
+
+static ui_power_exempt_fn_t s_exempt_fns[PWR_EXEMPT_FN_MAX];
+static int s_exempt_n = 0;
+
+int ui_power_exempt_register(ui_power_exempt_fn_t fn)
+{
+    if (NULL == fn || s_exempt_n >= PWR_EXEMPT_FN_MAX) {
+        return -1;
+    }
+    for (int i = 0; i < s_exempt_n; i++) {
+        if (s_exempt_fns[i] == fn) {
+            return -1; /* 已注册 */
+        }
+    }
+    s_exempt_fns[s_exempt_n++] = fn;
+    return 0;
+}
+
+int ui_power_exempt_unregister(ui_power_exempt_fn_t fn)
+{
+    for (int i = 0; i < s_exempt_n; i++) {
+        if (s_exempt_fns[i] == fn) {
+            for (int k = i; k < s_exempt_n - 1; k++) {
+                s_exempt_fns[k] = s_exempt_fns[k + 1];
+            }
+            s_exempt_n--;
+            return 0;
+        }
+    }
+    return -1;
+}
+
 static bool __exempt_active(void)
 {
     if (!s_exempt) {
@@ -134,8 +170,15 @@ static bool __exempt_active(void)
     case VNC_ST_RETRYING:
         return true;
     default:
-        return false;
+        break; /* 原为 return false：改 break，注册表循环才可达（wave2b §3） */
     }
+
+    for (int i = 0; i < s_exempt_n; i++) {
+        if (NULL != s_exempt_fns[i] && s_exempt_fns[i]()) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /* ---------- 物理键 ---------- */

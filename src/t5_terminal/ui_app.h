@@ -1,6 +1,7 @@
 /**
  * @file ui_app.h
- * @brief M2 主界面：状态栏 / 5 固定标签栏 / 7 应用注册表 / 自测
+ * @brief M2 主界面：状态栏 / 5 固定标签栏 / 应用注册表 / 自测
+ * （v0.10：注册表 9 应用 = 7 RESIDENT + 2 ON_DEMAND（下载/番茄钟））
  *
  * M1 重构：页面管理由硬编码 if 链改为 s_apps[] 注册表；close 走"请求-执行"
  * （任意线程置标志，1s 心跳在 LVGL 线程执行 hide/destroy）。
@@ -20,7 +21,7 @@
  *   - ui_app_switch_page() 只吃 tab 索引（tab 点击/soak 轮切）；
  *     ui_app_launch() 只吃注册表 id（启动器/自测/程序化入口）。
  *
- * 按需应用生命周期规矩（本批未注册 ON_DEMAND 应用，机制先立）：
+ * 按需应用生命周期规矩（v0.10 起 DL/POMO 首批注册 ON_DEMAND）：
  *   __app_ensure_built 建到独立内容容器（不占 tab 槽）；close 走请求-执行；
  *   destroy 回调幂等/static 置 NULL/禁长阻塞（见 ui_app_desc_t 注释）。
  */
@@ -55,7 +56,8 @@ extern "C" {
  * 注册表 id。与 tab 的关系：CLOCK/TERM/VNC/LAUNCHER/SETTINGS 5 个 RESIDENT
  * 各占用一个固定 tab（desc.legacy_page = tab 索引）；MEDIA/FILES 2 个 RESIDENT
  * 无 tab（desc.legacy_page = -1），由启动器格子经 ui_app_launch 进入。
- * 后续按需应用也走 -1（无 tab，launch 建、close 销毁）。
+ * v0.10 追加（尾部追加，不动既有值）：DL/POMO 2 个 ON_DEMAND，同走 -1
+ * （无 tab，launch 建、close 销毁），入口在启动器"工具"/"生活"组格子。
  */
 typedef enum {
     UI_APP_ID_CLOCK = 0,    /* tab 0 "时钟"（原 HOME 换壳，天气时钟） */
@@ -65,13 +67,15 @@ typedef enum {
     UI_APP_ID_VNC = 4,      /* tab 2 "远程" */
     UI_APP_ID_LAUNCHER = 5, /* tab 3 "应用" */
     UI_APP_ID_SETTINGS = 6, /* tab 4 "配置" */
-    UI_APP_ID_COUNT = 7,
+    UI_APP_ID_DL = 7,       /* v0.10：下载（启动器"工具"组，ON_DEMAND） */
+    UI_APP_ID_POMO = 8,     /* v0.10：番茄钟（启动器"生活"组，ON_DEMAND） */
+    UI_APP_ID_COUNT = 9,
 } ui_app_id_t;
 
 typedef enum {
     APP_FLAGS_NONE = 0,
     APP_FLAGS_RESIDENT = 1 << 0,  /* 常驻：开机建好，只显隐（media/files 独立容器同理） */
-    APP_FLAGS_ON_DEMAND = 1 << 1, /* 按需：进入建、退出销毁（本批无人用，机制先立） */
+    APP_FLAGS_ON_DEMAND = 1 << 1, /* 按需：进入建、退出销毁（v0.10：DL/POMO 首批接入） */
     APP_FLAGS_EXEMPT = 1 << 2,    /* 豁免：不参与默认息屏豁免逻辑变更（暂无人用） */
 } ui_app_flags_t;
 
@@ -116,7 +120,7 @@ void ui_app_switch_page(int idx);
  * 按注册表 id 启动应用并置为前台。
  * RESIDENT 应用：已建好，切可见容器（tab 应用等价 switch_page(legacy_page)；
  * media/files 等 -1 应用直接显隐独立常驻容器）。
- * ON_DEMAND 应用（本批无）：未建时先建到独立内容容器再显示。
+ * ON_DEMAND 应用（v0.10：DL/POMO）：未建时先建到独立内容容器再显示。
  * @return 0 成功；-1 id 非法或应用未注册
  */
 int ui_app_launch(int id);

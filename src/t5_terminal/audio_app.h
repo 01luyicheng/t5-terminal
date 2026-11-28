@@ -34,6 +34,17 @@ int audio_app_stop_rec(void);
 int audio_app_start_play(void);
 int audio_app_stop_play(void);
 
+/* 把一段现成 PCM（16k/16bit/mono）交给播放线程出声，bytes 不得大于
+ * AUDIO_APP_MAX_BYTES。供番茄钟铃声等短提示音使用；音频忙（录音/播放中）
+ * 返回错误，由调用方下一拍重试。复用 s_pcm_buf/播放线程/互斥，不动既有行为。
+ * （v0.10 集成：wip_wave2 INTEGRATION §4 无 S3 分支版，四模块统一权威） */
+int audio_app_play_extern(const uint8_t *pcm, uint32_t bytes);
+
+/* 缓冲里是否有"录音产生且尚未保存"的数据（铃声 S3 守卫专用：调用方在
+ * play_extern 之前查询，命中则让路。play_extern 的播放残留不算——播放
+ * 数据无需保存）。start_rec 置位、save_wav 成功清位。 */
+bool audio_app_rec_pending(void);
+
 /* 空闲时关闭音频链路（录满自动停后由 UI 周期调用，避免麦克风常开占 CPU） */
 void audio_app_idle_close(void);
 

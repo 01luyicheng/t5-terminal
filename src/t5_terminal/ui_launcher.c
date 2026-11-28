@@ -13,9 +13,10 @@
  * 点击只调 ui_app_launch(id)：RESIDENT 应用切显隐；按需应用建后进入——
  * 两种生命周期对启动器透明（弹层规矩：格子事件不产生任何 screen 级对象）。
  *
- * 字体：格子中文名与分组标题全部经 lv_font_cjk_16 字表核对（工具/媒体/文件，
- * 核对脚本与结论见 M2 报告）；图标用 LV_SYMBOL_*（FontAwesome 区段，随
- * montserrat 24px 字模编译进固件，app_default.config 已开 24px）。
+ * 字体：格子中文名与分组标题全部经 lv_font_cjk_16 字表核对（工具/媒体/文件
+ * 为 M2 核对；v0.10 追加的 生活/下载/番茄钟 静态脚本核对通过）；
+ * 图标用 LV_SYMBOL_*（FontAwesome 区段，随 montserrat 24px 字模编译进固件，
+ * app_default.config 已开 24px）。
  */
 
 #include "ui_launcher.h"
@@ -61,15 +62,24 @@ typedef struct {
     int cell_n;
 } lch_group_t;
 
-/* 本批 2 个格子：媒体/文件降级为启动器入口（对象仍 RESIDENT 常驻） */
+/* 工具组 3 格：媒体/文件为 M2 降级入口（对象仍 RESIDENT 常驻）；
+ * v0.10 追加"下载"（ON_DEMAND，UI_APP_ID_DL） */
 static const lch_cell_t k_tool_cells[] = {
     {LV_SYMBOL_VIDEO,     "媒体", UI_APP_ID_MEDIA},
     {LV_SYMBOL_DIRECTORY, "文件", UI_APP_ID_FILES},
+    {LV_SYMBOL_DOWNLOAD,  "下载", UI_APP_ID_DL},
 };
 
-/* 后续批次在此追加分组（如"生活"）或往 k_tool_cells 追加格子即可 */
+/* v0.10 新增"生活"组：番茄钟（ON_DEMAND，UI_APP_ID_POMO）。
+ * 图标 LV_SYMBOL_STOP（0xF04D，montserrat_24 FontAwesome 区段含此字形）；
+ * 后续批次往 k_life_cells 追加格子即可 */
+static const lch_cell_t k_life_cells[] = {
+    {LV_SYMBOL_STOP, "番茄钟", UI_APP_ID_POMO},
+};
+
 static const lch_group_t k_groups[] = {
     {"工具", k_tool_cells, (int)(sizeof(k_tool_cells) / sizeof(k_tool_cells[0]))},
+    {"生活", k_life_cells, (int)(sizeof(k_life_cells) / sizeof(k_life_cells[0]))},
 };
 
 #define LCH_GROUP_N (int)(sizeof(k_groups) / sizeof(k_groups[0]))
@@ -170,11 +180,14 @@ lv_obj_t *ui_launcher_create(lv_obj_t *parent)
     lv_obj_set_flex_flow(scroll, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_scrollbar_mode(scroll, LV_SCROLLBAR_MODE_AUTO);
 
+    int cell_total = 0;
+
     for (int g = 0; g < LCH_GROUP_N; g++) {
         group_create(scroll, &k_groups[g]);
+        cell_total += k_groups[g].cell_n;
     }
 
-    PR_NOTICE("launcher built: %d groups, %d cells", LCH_GROUP_N, k_groups[0].cell_n);
+    PR_NOTICE("launcher built: %d groups, %d cells", LCH_GROUP_N, cell_total);
 
     return scroll;
 }

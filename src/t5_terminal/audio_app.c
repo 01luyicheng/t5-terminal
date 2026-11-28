@@ -29,6 +29,10 @@ static uint8_t *s_pcm_buf = NULL;
 static volatile AUDIO_APP_STATE_E s_state = AUDIO_APP_IDLE;
 static volatile bool s_rec_active = false;
 static volatile uint32_t s_rec_bytes = 0;
+/* v0.10（wip_wave2 §4.1）：录音产生且尚未落盘。play_extern 的播放也会写
+ * s_rec_bytes 做长度且播完不清零，bytes>0 ≠ 有未保存录音，故用专用标志。
+ * start_rec 置位 / save_wav 成功路径清位；只读接口 audio_app_rec_pending() */
+static volatile bool s_rec_pending = false; /* 跨线程读写（start_rec 写/pomo worker 与自测读），与同族 s_state 风格一致 */
 
 static SEM_HANDLE s_play_sem = NULL;
 static THREAD_HANDLE s_play_thrd = NULL;
@@ -334,6 +338,7 @@ int audio_app_start_rec(void)
 
     s_play_abort = true;
     s_rec_bytes = 0;
+    s_rec_pending = true; /* 录音开始：缓冲数据待落盘（save_wav 成功才清） */
     s_state = AUDIO_APP_RECORDING;
     s_rec_active = true;
 
@@ -394,6 +399,46 @@ int audio_app_start_play(void)
     return OPRT_OK;
 }
 
+int audio_app_play_extern(const uint8_t *pcm, uint32_t bytes)
+{
+    int rt = OPRT_OK;
+
+    if (!audio_app_ready() || NULL == pcm || 0 == bytes || bytes > AUDIO_APP_MAX_BYTES) {
+        return OPRT_INVALID_PARM;
+    }
+
+    tal_mutex_lock(s_audio_lock);
+
+    if (AUDIO_APP_RECORDING == s_state) {
+        rt = OPRT_COM_ERROR;          /* 麦克风在用：不抢占 */
+    } else if (AUDIO_APP_PLAYING == s_state) {
+        rt = OPRT_COM_ERROR;          /* 上一声没播完：调用方下一拍再试 */
+    } else {
+        rt = __audio_ensure_open();
+        if (OPRT_OK == rt) {
+            memcpy(s_pcm_buf, pcm, bytes);   /* 复用 10s PSRAM 缓冲 */
+            s_rec_bytes = bytes;             /* 播放长度：播放线程按它分帧发送 */
+            s_play_abort = false;
+            s_state = AUDIO_APP_PLAYING;
+            tal_semaphore_post(s_play_sem);  /* 交给现成播放线程 */
+        }
+    }
+
+    tal_mutex_unlock(s_audio_lock);
+
+    return rt;
+}
+
+bool audio_app_rec_pending(void)
+{
+    AUDIO_APP_STATE_E st = s_state;
+
+    if (AUDIO_APP_RECORDING == st) {
+        return true;                                /* 录音中 */
+    }
+    return (AUDIO_APP_READY == st && s_rec_pending && s_rec_bytes > 0);
+}
+
 void audio_app_idle_close(void)
 {
     if (!s_inited || NULL == s_audio_lock) {
@@ -413,12 +458,17 @@ int audio_app_stop_play(void)
         return OPRT_COM_ERROR;
     }
 
+    /* 套锁（wave3b INTEGRATION §2.3）：pomo/sleepbox 的工作线程与本函数
+     * 并发调停播放，abort 写/驱动停/状态写三步需与锁内改状态的
+     * start_rec/start_play/play_extern 互斥，最坏防掐掉刚提交的播放 */
+    tal_mutex_lock(s_audio_lock);
     s_play_abort = true;
     tdl_audio_play_stop(s_audio_hdl);
 
     if (AUDIO_APP_PLAYING == s_state) {
         s_state = AUDIO_APP_READY;
     }
+    tal_mutex_unlock(s_audio_lock);
 
     return OPRT_OK;
 }
@@ -568,6 +618,10 @@ __EXIT:
     if (NULL != out_size) {
         *out_size = data_len + AUDIO_APP_WAV_HEAD_LEN;
     }
+
+    /* 成功落盘才清位（失败路径保持 true：数据仍在缓冲，铃声继续让路，
+     * 见 wip_wave2 INTEGRATION §4.1 残余场景核查） */
+    s_rec_pending = false;
 
     return OPRT_OK;
 }

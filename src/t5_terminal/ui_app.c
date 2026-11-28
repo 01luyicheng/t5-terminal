@@ -21,11 +21,15 @@
 #include "ui_weather.h"
 #include "weather_client.h" /* P6 天气探针：WEATHER_DATA_T/snapshot/time_synced */
 #include "ui_launcher.h"
+#include "ui_dl.h"   /* v0.10：下载页（启动器"工具"组，ON_DEMAND） */
+#include "ui_pomo.h" /* v0.10：专注页（启动器"生活"组，ON_DEMAND） */
 #include "ui_power.h"
 #include "soak_app.h"
 #include "fs_app.h"
 #include "tf_check.h"
 #include "audio_app.h"
+#include "http_dl.h" /* W2 探针：下载引擎活性与状态快照 */
+#include "pomo.h"    /* W2 探针：番茄钟状态机（stats_mute 包裹） */
 #include "camera_app.h"
 #include "net_app.h"
 #include "ssh_client.h"
@@ -34,6 +38,8 @@
 #include "vt.h"
 
 #include "tal_api.h"
+#include "tal_fs.h"
+#include "tkl_fs.h" /* W2 探针：tkl_fs_mkdir_r 建 dl 目录 */
 #include "lv_vendor.h"
 
 #include <stdio.h>
@@ -199,12 +205,27 @@ static void build_launcher(lv_obj_t *page)
     ui_launcher_create(page); /* tab 3"应用"：分组滚动网格 */
 }
 
-/* ---------- 应用注册表（M2：7 应用，5 个占 tab + 2 个启动器入口，全 RESIDENT） ----------
+/* v0.10：两个 ON_DEMAND 应用（引擎/线程懒起在各自 create 内，均幂等） */
+static void build_dl(lv_obj_t *page)
+{
+    ui_dl_create(page);
+}
 
- * name 全部经 lv_font_cjk_16 字表核对（时/钟/终/端/远/程/应/用/配/置/媒/体/文/件）。
+static void build_pomo(lv_obj_t *page)
+{
+    ui_pomo_create(page);
+}
+
+/* ---------- 应用注册表（M2 7 应用 + v0.10 追加 DL/POMO 2 个 ON_DEMAND） ----------
+
+ * name 全部经 lv_font_cjk_16 字表核对（时/钟/终/端/远/程/应/用/配/置/媒/体/
+ * 文/件 + v0.10 的 下/载/番/茄/钟）。
  * legacy_page：>=0 = 占用该 tab；-1 = 纯注册表应用（启动器格子进入）。
  * 媒体/文件保持 RESIDENT：相机 YUV 双缓冲 230KB 等大块内存"建一次反复显隐"
- * 的语义不可破坏，只是前台入口从 tab 换成了启动器格子。 */
+ * 的语义不可破坏，只是前台入口从 tab 换成了启动器格子。
+ * DL/POMO 为 ON_DEMAND：launch 建、close 销毁；dl 的 8KB 收包缓冲按任务
+ * 现取现还（平时 0），pomo 的铃声 32KB 随会话常驻——mem_estimate_kb 按
+ * UI + 常驻块峰值估。destroy 四件套由 wip 提供幂等实现。 */
 static const ui_app_desc_t s_apps[UI_APP_ID_COUNT] = {
     [UI_APP_ID_CLOCK]    = {"时钟", UI_PAGE_CLOCK,    APP_FLAGS_RESIDENT, 0,
                             build_clock,    ui_weather_on_show,  ui_weather_on_hide, NULL},
@@ -220,6 +241,10 @@ static const ui_app_desc_t s_apps[UI_APP_ID_COUNT] = {
                             build_launcher, NULL,                NULL,               NULL},
     [UI_APP_ID_SETTINGS] = {"配置", UI_PAGE_SETTINGS, APP_FLAGS_RESIDENT, 0,
                             build_settings, ui_settings_on_show, NULL,               NULL},
+    [UI_APP_ID_DL]       = {"下载", -1,               APP_FLAGS_ON_DEMAND, 40,
+                            build_dl,       ui_dl_on_show,       ui_dl_on_hide,      ui_dl_destroy},
+    [UI_APP_ID_POMO]     = {"番茄钟", -1,             APP_FLAGS_ON_DEMAND, 60,
+                            build_pomo,     ui_pomo_on_show,     ui_pomo_on_hide,    ui_pomo_destroy},
 };
 
 /* 编译期锁定两套索引的取值布局（M1 教训：值错位只有运行时断言才发现）：
@@ -227,7 +252,7 @@ static const ui_app_desc_t s_apps[UI_APP_ID_COUNT] = {
  * 故 TERM 之后的 tab 应用 id = tab 索引 + 2。结构映射（每个 tab 恰有一个归属
  * 应用、顺序与标签栏一致）在 P8 自测段做运行时断言。 */
 typedef char __ui_page_cnt_check[(UI_PAGE_COUNT == 5) ? 1 : -1];
-typedef char __ui_app_cnt_check[(UI_APP_ID_COUNT == 7) ? 1 : -1];
+typedef char __ui_app_cnt_check[(UI_APP_ID_COUNT == 9) ? 1 : -1];
 typedef char __ui_tab_clock_check[(UI_PAGE_CLOCK == 0) ? 1 : -1];
 typedef char __ui_tab_term_check[(UI_PAGE_TERM == 1) ? 1 : -1];
 typedef char __ui_tab_vnc_check[(UI_PAGE_VNC == 2) ? 1 : -1];
@@ -842,6 +867,205 @@ void ui_selftest(void)
 
     PR_NOTICE("P3 SELFTEST %s (code=%s, hw_missing=%d)", !p3ok ? "FAIL" : (hw_missing ? "PARTIAL" : "PASS"),
               p3ok ? "ok" : "fail", hw_missing);
+
+    /* ================= P7 W2 探针（下载引擎 + 番茄钟 + 铃声通道） =================
+     * wip_wave2 INTEGRATION §7 方案适配（标签沿用 §7 的 W2 前缀，避免与既有
+     * "TF CHECK"（注释 P7）日志撞名）。全程不持 lv_vendor_disp_lock（有 sleep）。
+     * 下载探针不依赖网络：引擎活性 + "内存缓冲->TF 落卡"写路径（下载管线的
+     * 后半段）；真下载（网->卡）按 §9 人工路径验证。番茄钟探针用
+     * pomo_stats_mute 包裹，真实统计数据零污染；铃声探针直呼
+     * audio_app_play_extern 验证 v0.10 新通道与 rec_pending 语义。
+     * 环境缺件（无 TF/无网/PSRAM 低）降级 PARTIAL，不算代码失败。 */
+    {
+        int w2ok = 1;  /* 代码链路是否正常 */
+        int w2env = 0; /* 环境缺件计数 */
+
+        /* --- 7.1 DL：引擎活性（init 幂等，与 ui_dl_create 的拉起互容） --- */
+        {
+            HTTP_DL_STATUS_T dst;
+
+            if (0 != http_dl_init()) {
+                w2ok = 0;
+                PR_ERR("W2 DL FAIL init");
+            } else if (!http_dl_status(&dst)) {
+                w2ok = 0;
+                PR_ERR("W2 DL FAIL status snapshot");
+            } else {
+                PR_NOTICE("W2 DL busy=%d state=%d", http_dl_busy() ? 1 : 0, (int)dst.state);
+                if (http_dl_busy()) {
+                    /* 人工在跑下载时手打自测会命中：不是代码故障，只提示 */
+                    PR_WARN("W2 DL job already running, write probe may contend");
+                }
+            }
+        }
+
+        /* --- 7.2 DL：内存缓冲 -> TF 落卡写路径 + 读回比对 --- */
+        if (FS_APP_STORAGE_TF == fs_app_storage()) {
+            static uint8_t probe_buf[4096];
+            char path[96];
+            TUYA_FILE f;
+
+            tkl_fs_mkdir_r(HTTP_DL_DIR); /* 与 http_dl 引擎同一目录建法（幂等） */
+            snprintf(path, sizeof(path), "%s/p7probe.bin", HTTP_DL_DIR);
+            for (int i = 0; i < (int)sizeof(probe_buf); i++) {
+                probe_buf[i] = (uint8_t)(i & 0xFF);
+            }
+            f = tal_fopen(path, "w");
+            if (NULL == f) {
+                w2ok = 0;
+                PR_ERR("W2 DL FAIL open %s", path);
+            } else {
+                int wn = tal_fwrite(probe_buf, (int)sizeof(probe_buf), f);
+
+                tal_fclose(f);
+
+                if (wn != (int)sizeof(probe_buf)) {
+                    w2ok = 0;
+                    PR_ERR("W2 DL FAIL write 4KB wn=%d", wn);
+                } else {
+                    uint8_t back[256];
+                    int rn = 0;
+
+                    f = tal_fopen(path, "r");
+                    if (NULL == f) {
+                        w2ok = 0;
+                        PR_ERR("W2 DL FAIL reopen for readback");
+                    } else {
+                        rn = tal_fread(back, (int)sizeof(back), f);
+                        tal_fclose(f);
+                        if (rn != (int)sizeof(back) || 0 != memcmp(back, probe_buf, sizeof(back))) {
+                            w2ok = 0;
+                            PR_ERR("W2 DL FAIL readback cmp rn=%d", rn);
+                        }
+                    }
+                }
+                tal_fs_remove(path); /* 探针文件不留卡 */
+                PR_NOTICE("W2 DL mem->TF write/readback %s",
+                          w2ok ? "OK" : "FAIL (see above)");
+            }
+        } else {
+            w2env++;
+            PR_NOTICE("W2 DL mem->TF SKIP (no TF card)");
+        }
+        if (NET_APP_ONLINE != net_app_state()) {
+            w2env++;
+        }
+        PR_NOTICE("W2 DL net=%s (real net->TF download: manual per INTEGRATION §9)",
+                  net_app_state_text());
+
+        /* --- 7.3 POMO：3 秒级迷你专注（mute 包裹，giveup 不记账不写盘） --- */
+        {
+            POMO_STATUS_T ps;
+
+            if (0 != pomo_init()) {
+                w2ok = 0;
+                PR_ERR("W2 POMO FAIL init");
+            } else {
+                PR_NOTICE("W2 POMO busy=%d", pomo_busy() ? 1 : 0);
+                pomo_stats_mute(true); /* 探针期间统计静默：不记账不写盘 */
+                pomo_start();
+                tal_system_sleep(2500);
+                (void)pomo_status(&ps);
+                PR_NOTICE("W2 POMO st=%d phase=%d remain=%us today=%u", (int)ps.st, (int)ps.phase,
+                          (unsigned)ps.remain_s, (unsigned)ps.today_ok);
+                if (POMO_ST_RUN != ps.st || POMO_PHASE_FOCUS != ps.phase || 0 == ps.remain_s) {
+                    w2ok = 0;
+                    PR_ERR("W2 POMO FAIL run state st=%d phase=%d remain=%u", (int)ps.st,
+                           (int)ps.phase, (unsigned)ps.remain_s);
+                }
+                pomo_giveup(); /* mute 中不记账；JSON 写盘路径由真实放弃人工验证 */
+                /* giveup 是异步请求标志（worker 200ms 一拍消化）：固定 sleep 有
+                 * 竞态——该拍延迟未消化就 unmute，随后 __stats_add(false,0) 把
+                 * 探针放弃记入真实统计。循环等 IDLE（带上限）再 unmute（审查一般项 2） */
+                uint32_t wait_ms = 0;
+                (void)pomo_status(&ps);
+                while (POMO_ST_IDLE != ps.st && wait_ms < 3000) {
+                    tal_system_sleep(100);
+                    wait_ms += 100;
+                    (void)pomo_status(&ps);
+                }
+                PR_NOTICE("W2 POMO after giveup busy=%d st=%d wait=%ums", pomo_busy() ? 1 : 0,
+                          (int)ps.st, (unsigned)wait_ms);
+                if (POMO_ST_IDLE != ps.st) {
+                    w2ok = 0;
+                    PR_ERR("W2 POMO FAIL giveup not idle st=%d", (int)ps.st);
+                }
+                pomo_stats_mute(false); /* 务必恢复：之后真实会话正常记账 */
+            }
+        }
+
+        /* --- 7.4 铃声通道：audio_app_play_extern + rec_pending（v0.10 新增量） --- */
+        if (audio_app_ready()) {
+            /* P3 段刚录了 2s 未保存：pending 必须为 true（S3 守卫核心语义） */
+            if (!audio_app_rec_pending()) {
+                w2ok = 0;
+                PR_ERR("W2 AUDIO FAIL rec_pending=0 (P3 rec unsaved, flag lost)");
+            } else {
+                PR_NOTICE("W2 AUDIO rec_pending=1 (P3 rec unsaved, guard active)");
+            }
+
+            /* 参数守卫：NULL / 超长必须拒 */
+            if (OPRT_INVALID_PARM != audio_app_play_extern(NULL, 100) ||
+                OPRT_INVALID_PARM != audio_app_play_extern((const uint8_t *)"x",
+                                                           AUDIO_APP_MAX_BYTES + 1)) {
+                w2ok = 0;
+                PR_ERR("W2 AUDIO FAIL play_extern parm guard");
+            }
+
+            {
+                uint8_t *pcm = (uint8_t *)tal_psram_malloc(16000); /* 0.5s 16k/16bit */
+
+                if (NULL == pcm) {
+                    w2env++;
+                    PR_NOTICE("W2 AUDIO bell SKIP (psram low)");
+                } else {
+                    int16_t *p = (int16_t *)pcm;
+                    int prt;
+
+                    for (int i = 0; i < 8000; i++) {
+                        p[i] = ((i / 16) & 1) ? -3000 : 3000; /* 500Hz 方波短哔 */
+                    }
+                    prt = audio_app_play_extern(pcm, 16000); /* 引擎内 memcpy，须先填充 */
+                    if (OPRT_OK != prt) {
+                        /* 录音/回放并发占用：环境让路（下一拍重试语义），不算代码失败 */
+                        w2env++;
+                        PR_NOTICE("W2 AUDIO bell busy rt=%d (recording/playback active)", prt);
+                    } else {
+                        uint32_t t0 = (uint32_t)tal_system_get_millisecond();
+
+                        if (AUDIO_APP_PLAYING != audio_app_state()) {
+                            w2ok = 0;
+                            PR_ERR("W2 AUDIO FAIL not PLAYING after play_extern");
+                        }
+                        while (AUDIO_APP_PLAYING == audio_app_state() &&
+                               (uint32_t)(tal_system_get_millisecond() - t0) < 3000) {
+                            tal_system_sleep(50);
+                        }
+                        if (AUDIO_APP_PLAYING == audio_app_state()) {
+                            audio_app_stop_play();
+                            w2ok = 0;
+                            PR_ERR("W2 AUDIO FAIL bell did not finish in 3s");
+                        }
+                        /* 播放（含 play_extern）不得触碰 pending 标志——S3 修复核心：
+                         * 播放残留 bytes 不再让铃声永久静默 */
+                        if (!audio_app_rec_pending()) {
+                            w2ok = 0;
+                            PR_ERR("W2 AUDIO FAIL rec_pending cleared by playback");
+                        } else {
+                            PR_NOTICE("W2 AUDIO bell played, rec_pending still=1 OK");
+                        }
+                    }
+                    tal_psram_free(pcm);
+                }
+            }
+        } else {
+            w2env++;
+            PR_NOTICE("W2 AUDIO SKIP (audio not ready)");
+        }
+
+        PR_NOTICE("W2 SELFTEST %s (code=%s, env_missing=%d)",
+                  !w2ok ? "FAIL" : (w2env ? "PARTIAL" : "PASS"), w2ok ? "ok" : "fail", w2env);
+    }
 
     /* ================= P4 联网与 SSH（有配置才连，不假装成功） ================= */
     int p4ok = 1;
