@@ -19,5 +19,9 @@ tools/tyutool.tar.gz
 __pycache__/
 *.pyc
 .venv/
+.trae/
 
 .DS_Store
+
+# 开发中的 wip 工作目录（集成后代码在 src/ 里，最终以 src/ 为准）
+wip_*/

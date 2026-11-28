@@ -273,3 +273,14 @@ t5-board/
 - 可烧录固件：`firmware/`（不入库）
 - 应用源码：`src/t5_terminal/` 与 `src/*.c`
 - 构建记录与验证结论：`README.md` 阶段表、`FEASIBILITY_REPORT.md`
+
+## 排除清单（单文件 >100 MB 或仓库总量 >1 GB 的内容不入库）
+
+| 对象 | 大小 | 本机路径 | 重建 / 备份 |
+|---|---|---|---|
+| src/TuyaOpen/ | 5.0 G | 同目录 src/TuyaOpen/ | 可重建（clone TuyaOpen 后打 patches/0001 补丁）
+| backup/ | 11 M | 同目录 | 不可再生（原厂整片 dump），需本地备份
+| logs/ | 2.6 M | 同目录 | 不可再生（串口日志），需本地备份
+| tools/tyutool_cli、tools/tyutool.tar.gz | 18 M | 同目录 | 可从涂鸦 tyutool 发布页下载 v3.2.10
+
+> 规则：单文件 >100 MB 一律不入库；仓库总量控制在 1 GB 内；不使用 Git LFS / release 附件。
