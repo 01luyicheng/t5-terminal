@@ -41,7 +41,7 @@ extern void vPortFree(void *ptr);
 extern unsigned int uxTaskGetStackHighWaterMark(void *xTask);
 
 #define SESSION_PERIOD_MS 300000u  /* 5 分钟一次会话 */
-#define SWITCH_PERIOD_MS  1800000u /* 30 分钟切一遍 6 页 */
+#define SWITCH_PERIOD_MS  1800000u /* 30 分钟切一遍 5 个 tab（M2 收敛后 0..4） */
 #define SAMPLE_PERIOD_MS  300000u  /* 5 分钟一次采样 */
 #define HOUR_MS           3600000u
 #define SESSION_FIRST_MS  60000u   /* 开机 1 分钟后先来一次，尽早暴露问题 */
@@ -51,9 +51,11 @@ extern unsigned int uxTaskGetStackHighWaterMark(void *xTask);
 #define SOAK_STACK 6144
 
 #if T5_NOCARD_TEST
-/* 页名顺序与 ui_app.c 的 s_tab_text 保持一致：首页/媒体/文件/终端/远程/配置 */
-static const char *const s_nocard_pages[UI_PAGE_COUNT] = {"首页", "媒体", "文件",
-                                                          "终端", "远程", "配置"};
+/* 页名顺序 = M2 的 5 个固定 tab（ui_app.c 标签栏顺序）：时钟/终端/远程/应用/配置。
+ * 媒体/文件不再是 tab（启动器入口），NOCARD 巡检不再覆盖；它们的容器仍 RESIDENT
+ * 常驻，真机回归走启动器手动进入（见 M2 回归清单）。 */
+static const char *const s_nocard_pages[UI_PAGE_COUNT] = {"时钟", "终端", "远程",
+                                                          "应用", "配置"};
 #endif
 
 static THREAD_HANDLE s_thread = NULL;
@@ -301,7 +303,8 @@ static void __soak_thread(void *arg)
     }
 
 #if T5_NOCARD_TEST
-    /* 无卡自检：六页各停 20 s，切页请求仍由 UI 的 1 s 心跳消费 */
+    /* 无卡自检：5 个 tab 各停 20 s（0..4=时钟/终端/远程/应用/配置），
+     * 切页请求仍由 UI 的 1 s 心跳消费 */
     for (int i = 0; i < UI_PAGE_COUNT; i++) {
         if (!s_page_req_pending) {
             s_page_req_pending = true;

@@ -51,6 +51,17 @@ void ui_power_tick(void);
 uint32_t ui_power_idle_min(void);
 void ui_power_set_idle_min(uint32_t minutes);
 
+/**
+ * @brief 页面级息屏覆盖（秒）：进页面时设置，离开传 0 恢复用户设置；不写 KV
+ *
+ * 与 ui_power_set_idle_min 的区别：本接口只改内存、不动 KV `idle_min`，
+ * 页面停留期间复位/断电也不会污染用户的息屏配置。
+ * 覆盖生效期间无视全局 idle_min（含 0=关闭）——覆盖时长由页面自行决定
+ * （M2 时钟页桌面化：覆盖 60s，停留 1 分钟息屏）。
+ * 重复调用以最后一次为准；0 立即恢复用户设置。
+ */
+void ui_power_set_page_idle_override(uint32_t seconds);
+
 bool ui_power_exempt_enabled(void);
 void ui_power_set_exempt_enabled(bool on);
 

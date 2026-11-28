@@ -198,6 +198,12 @@ void ui_settings_set_target(const SSH_CFG_T *cfg)
     msg_set("已切换目标主机", 0x94a3b8);
 }
 
+lv_obj_t *ui_settings_selftest_ta(void)
+{
+    /* P2 键盘自测借用 host 框（见 ui_settings.h 注释）：调用方负责恢复原文本 */
+    return s_host_ta;
+}
+
 /* 从 KV 的 host\nport\nuser\npass\nuse_key 恢复界面 */
 static void load_ssh_cfg(void)
 {

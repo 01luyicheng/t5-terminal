@@ -193,6 +193,30 @@ static void __tf_walk(const char *dir, int depth, TF_WALK *st, TF_TOP *out)
     tal_dir_close(dh);
 }
 
+/**
+ * @brief 等待 TF 真正可访问
+ *
+ * 巡检线程的 3 次确认会让存储状态在"探测偶发失败 -> 重挂载"期间短暂为 NONE
+ * （重挂载的 sdio init 在这张卡上偶发要 20 s+），storage 状态不代表卡的物理
+ * 可用性，所以这里直接试打开根目录，不依赖巡检线程的判断。
+ * 每轮启动后卡有约 5~7 s 可用期，重挂载后有 1~2 s 可用期，撞上哪个就用哪个。
+ * @return 0 根目录可打开；-1 超时仍不可用
+ */
+static int __tf_wait_ready(void)
+{
+    TUYA_DIR dh = NULL;
+
+    for (int i = 0; i < 45; i++) {
+        dh = NULL;
+        if (OPRT_OK == tal_dir_open(TF_CHECK_ROOT, &dh) && NULL != dh) {
+            tal_dir_close(dh);
+            return 0;
+        }
+        tal_system_sleep(1000);
+    }
+    return -1;
+}
+
 static int __tf_check_do(void)
 {
     TF_WALK st;
@@ -202,13 +226,27 @@ static int __tf_check_do(void)
 
     memset(&st, 0, sizeof(st));
 
-    if (FS_APP_STORAGE_TF != fs_app_storage()) {
-        PR_ERR("TF CHECK FAIL: no TF card mounted");
+    if (0 != __tf_wait_ready()) {
+        PR_ERR("TF CHECK FAIL: root not accessible in 45s (storage=%s)", fs_app_tag());
         return -1;
     }
 
     PR_NOTICE("TF CHECK begin root=%s", TF_CHECK_ROOT);
     __tf_walk(TF_CHECK_ROOT, 1, &st, NULL);
+
+    /* 这张卡会在访问中途掉线（几秒可用期后 SD 无响应），walk 中途 read 失败
+     * 与"目录读完"无法区分，所以 walk 后再探一次根目录：活着才打汇总 */
+    {
+        TUYA_DIR dh = NULL;
+        bool alive = (OPRT_OK == tal_dir_open(TF_CHECK_ROOT, &dh) && NULL != dh);
+
+        if (alive) {
+            tal_dir_close(dh);
+        } else {
+            PR_WARN("TF CHECK ABORT mid-walk: card stopped responding, stats partial");
+            return -1;
+        }
+    }
 
     if (st.root_fail) {
         PR_ERR("TF CHECK FAIL: root not readable");
@@ -437,7 +475,8 @@ int tf_e2e_run(bool big_write)
     char rpath[TF_PATH_MAX];
     int rt;
 
-    if (FS_APP_STORAGE_TF != fs_app_storage()) {
+    /* 同体检：storage 状态可能是巡检空档的假 NONE，直接试根目录，等卡真可用再写 */
+    if (0 != __tf_wait_ready()) {
         return __tf_fail("mount", -1);
     }
 

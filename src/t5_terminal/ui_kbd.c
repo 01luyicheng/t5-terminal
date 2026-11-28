@@ -5,7 +5,6 @@
 
 #include "ui_kbd.h"
 #include "ui_font.h"
-#include "ui_app.h"
 #include "tal_api.h"
 
 #include <string.h>
@@ -16,6 +15,7 @@
 static lv_obj_t *s_kbd = NULL;
 static lv_obj_t *s_ta = NULL;
 static UI_KBD_RAW_CB s_raw_cb = NULL; /* 非 NULL 表示原始回调模式（TERM 页用） */
+static lv_obj_t *s_raw_owner = NULL;  /* raw 回调归属页面容器（按需应用销毁判定用） */
 static int s_mode = 0; /* 0=小写 1=大写 2=符号 */
 
 static const char *s_row_digits[10] = {"1", "2", "3", "4", "5", "6", "7", "8", "9", "0"};
@@ -270,15 +270,16 @@ bool ui_kbd_is_visible(void)
 
 void ui_kbd_bind(lv_obj_t *ta)
 {
+    /* M2：HOME 输入框已删（时钟页换壳），NULL 不再有回退目标——按解绑处理。
+     * ui_kbd_action 的 NULL 静默回退同样已随 M1 删除。 */
     if (ta == NULL) {
-        ta = ui_app_home_textarea();
+        ui_kbd_unbind();
+        return;
     }
     /* 绑定文本框即回到 textarea 模式，避免 TERM 的原始回调串到别的页面 */
     s_raw_cb = NULL;
     s_ta = ta;
-    if (s_ta) {
-        lv_obj_add_state(s_ta, LV_STATE_FOCUSED);
-    }
+    lv_obj_add_state(s_ta, LV_STATE_FOCUSED);
     ui_kbd_show();
 }
 
@@ -289,6 +290,7 @@ void ui_kbd_unbind(void)
      * 防止按需页的输入框/回调悬垂到已销毁对象。 */
     s_ta = NULL;
     s_raw_cb = NULL;
+    s_raw_owner = NULL;
     ui_kbd_hide();
 }
 
@@ -300,6 +302,18 @@ lv_obj_t *ui_kbd_active_ta(void)
 void ui_kbd_set_raw_cb(UI_KBD_RAW_CB cb)
 {
     s_raw_cb = cb;
+}
+
+void ui_kbd_raw_cb_set_owner(lv_obj_t *page)
+{
+    /* 记录 raw 回调的归属页面容器：按需应用在 on_show 里注册 raw_cb 后调用，
+     * on_hide 里传 NULL 清除；RESIDENT 页（TERM/VNC）不必调用——它们不销毁 */
+    s_raw_owner = page;
+}
+
+bool ui_kbd_raw_owner_in(const lv_obj_t *page)
+{
+    return s_raw_owner != NULL && page != NULL && s_raw_owner == page;
 }
 
 /* 原始模式下把按键映射成一个字节；返回 false 表示该键不产生字符 */
@@ -395,7 +409,6 @@ void ui_kbd_action(UI_KBD_KEY_T key, const char *ch)
             s_mode = 0;
             request_rebuild();
         }
-        ui_app_on_key_pressed();
         break;
     }
     case UI_KBD_KEY_SHIFT:
@@ -414,19 +427,16 @@ void ui_kbd_action(UI_KBD_KEY_T key, const char *ch)
         if (s_ta) {
             lv_textarea_delete_char(s_ta);
         }
-        ui_app_on_key_pressed();
         break;
     case UI_KBD_KEY_SPACE:
         if (s_ta) {
             lv_textarea_add_text(s_ta, " ");
         }
-        ui_app_on_key_pressed();
         break;
     case UI_KBD_KEY_ENTER:
         if (s_ta) {
             lv_textarea_add_text(s_ta, "\n");
         }
-        ui_app_on_key_pressed();
         break;
     case UI_KBD_KEY_HIDE:
         ui_kbd_hide();

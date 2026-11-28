@@ -32,6 +32,7 @@
 #define LOG_EVERY_TICKS 600 /* 每 10 分钟一条状态日志 */
 
 static uint32_t s_idle_min = DEFAULT_IDLE_MIN;
+static uint32_t s_page_override_s = 0; /* 页面级息屏覆盖（秒），0=不覆盖（M2 时钟页接入） */
 static bool s_exempt = true;
 
 static UI_POWER_STATE_E s_state = UI_POWER_AWAKE;
@@ -237,14 +238,18 @@ void ui_power_tick(void)
         return;
     }
 
-    if (0 == s_idle_min) {
-        if (UI_POWER_AWAKE != s_state) {
-            __wake("cfg", false);
+    if (0 != s_page_override_s) {
+        /* 页面级覆盖：无视全局 idle_min（含 0=关闭），时长由页面自定（时钟页 60s） */
+        limit_s = s_page_override_s;
+    } else {
+        if (0 == s_idle_min) {
+            if (UI_POWER_AWAKE != s_state) {
+                __wake("cfg", false);
+            }
+            return;
         }
-        return;
+        limit_s = s_idle_min * 60u;
     }
-
-    limit_s = s_idle_min * 60u;
     s_idle_s++;
     s_log_s++;
 
@@ -285,6 +290,13 @@ void ui_power_set_idle_min(uint32_t minutes)
         __wake("cfg", false);
     }
     PR_NOTICE("PWR cfg updated: idle=%u min", (unsigned)s_idle_min);
+}
+
+void ui_power_set_page_idle_override(uint32_t seconds)
+{
+    s_page_override_s = seconds;
+    s_idle_s = 0; /* 换息屏时长时重置本段空闲计时，避免刚切页就息屏 */
+    PR_DEBUG("PWR page idle override: %us", (unsigned)seconds);
 }
 
 bool ui_power_exempt_enabled(void)

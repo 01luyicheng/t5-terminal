@@ -30,6 +30,16 @@ int ui_settings_apply_cfg(SSH_CFG_T *cfg);
  */
 void ui_settings_set_target(const SSH_CFG_T *cfg);
 
+/**
+ * @brief 自测专用：返回 SSH host 输入框（P2 键盘序列测试的绑定目标）
+ *
+ * M2 起 HOME 输入框已删（时钟页换壳），键盘自测借用本页 host 框：
+ * ui_selftest 会先清空、键入校验、再恢复原文本，不写 KV（KV 只在用户点
+ * 「保存」时从界面取值）。
+ * @return host 输入框；配置页未建时 NULL
+ */
+lv_obj_t *ui_settings_selftest_ta(void);
+
 #ifdef __cplusplus
 }
 #endif
