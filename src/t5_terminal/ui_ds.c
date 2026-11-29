@@ -1443,8 +1443,8 @@ void ui_ds_selftest(lv_obj_t *parent)
     pg = ui_ds_page_shell(parent, &cfg);
     body = ui_ds_page_body(pg);
 
-    /* btn 六态：高度断言恒 40 */
-    for (int s = 0; s < 6; s++) {
+    /* btn 九态（M3.3 增量 CARD/TEAL/PURPLE 后共 9）：高度断言恒 40 */
+    for (int s = 0; s < 9; s++) {
         lv_obj_t *b = ui_ds_btn_at(body, x, y, 88, "按钮", (ui_ds_btn_style_t)s, NULL);
         int32_t h = lv_obj_get_height(b);
 
