@@ -5,7 +5,9 @@
 
 #include "ui_kbd.h"
 #include "ui_font.h"
-#include "ui_theme.h" /* 波 2b：按下态令牌（键帽按下高亮） */
+#include "ui_theme.h" /* 波 2b：按下态令牌（键帽按下高亮）；M3.4 总审：键域
+                       * 三色收编 UI_COL_KBD_BG/KEY/KEY_FN（键盘独立视觉
+                       * 体系，色值口径见 ui_theme.h 键域宏注释） */
 #include "tal_api.h"
 
 #include <string.h>
@@ -181,7 +183,7 @@ static void rebuild_async(void *arg)
     const char **row1 = (s_mode == 2) ? s_row_s1 : s_row_l1;
 
     for (int i = 0; i < 10; i++) {
-        lv_obj_t *btn = key_base(r1, row1[i], 0x2a3546);
+        lv_obj_t *btn = key_base(r1, row1[i], UI_COL_KBD_KEY);
 
         lv_obj_set_width(btn, 0);
         lv_obj_set_flex_grow(btn, 1);
@@ -194,7 +196,7 @@ static void rebuild_async(void *arg)
     const char **row2 = (s_mode == 2) ? s_row_s2 : s_row_l2;
 
     for (int i = 0; i < 9; i++) {
-        lv_obj_t *btn = key_base(r2, row2[i], 0x2a3546);
+        lv_obj_t *btn = key_base(r2, row2[i], UI_COL_KBD_KEY);
 
         lv_obj_set_width(btn, 0);
         lv_obj_set_flex_grow(btn, 1);
@@ -203,7 +205,7 @@ static void rebuild_async(void *arg)
     }
     {
         /* DEL：不走 CLICKED，按下即删 + 长按 250ms 连删（见 del_press_cb） */
-        lv_obj_t *del = key_fixed(r2, "DEL", 44, 0x3a4a63, NULL);
+        lv_obj_t *del = key_fixed(r2, "DEL", 44, UI_COL_KBD_KEY_FN, NULL);
 
         lv_obj_add_event_cb(del, del_press_cb, LV_EVENT_PRESSED, NULL);
         lv_obj_add_event_cb(del, del_release_cb, LV_EVENT_RELEASED, NULL);
@@ -216,7 +218,7 @@ static void rebuild_async(void *arg)
 
     if (s_mode == 2) {
         for (int i = 0; i < 9; i++) {
-            lv_obj_t *btn = key_base(r3, s_row_s3[i], 0x2a3546);
+            lv_obj_t *btn = key_base(r3, s_row_s3[i], UI_COL_KBD_KEY);
 
             lv_obj_set_width(btn, 0);
             lv_obj_set_flex_grow(btn, 1);
@@ -225,18 +227,18 @@ static void rebuild_async(void *arg)
         }
         key_fixed(r3, "回车", 44, UI_COL_PRIMARY, enter_cb);
     } else {
-        key_fixed(r3, "SHIFT", 44, (s_mode == 1) ? UI_COL_PRIMARY : 0x3a4a63, shift_cb);
+        key_fixed(r3, "SHIFT", 44, (s_mode == 1) ? UI_COL_PRIMARY : UI_COL_KBD_KEY_FN, shift_cb);
         for (int i = 0; i < 7; i++) {
             const char *ch = s_row_l3[i];
             char up[2] = {(char)(ch[0] - 32), 0};
-            lv_obj_t *btn = key_base(r3, (s_mode == 1) ? up : ch, 0x2a3546);
+            lv_obj_t *btn = key_base(r3, (s_mode == 1) ? up : ch, UI_COL_KBD_KEY);
 
             lv_obj_set_width(btn, 0);
             lv_obj_set_flex_grow(btn, 1);
             lv_obj_set_user_data(btn, (void *)ch);
             lv_obj_add_event_cb(btn, char_cb, LV_EVENT_CLICKED, NULL);
         }
-        lv_obj_t *dot = key_base(r3, ".", 0x2a3546);
+        lv_obj_t *dot = key_base(r3, ".", UI_COL_KBD_KEY);
 
         lv_obj_set_width(dot, 0);
         lv_obj_set_flex_grow(dot, 1);
@@ -249,13 +251,13 @@ static void rebuild_async(void *arg)
      * 空格/回车/收起 逐字在 lv_font_cjk_16 --symbols 中） */
     lv_obj_t *r4 = row_new();
 
-    key_fixed(r4, (s_mode == 2) ? "ABC" : "123", 64, 0x3a4a63, symbols_cb);
-    lv_obj_t *sp = key_base(r4, "空格", 0x2a3546);
+    key_fixed(r4, (s_mode == 2) ? "ABC" : "123", 64, UI_COL_KBD_KEY_FN, symbols_cb);
+    lv_obj_t *sp = key_base(r4, "空格", UI_COL_KBD_KEY);
 
     lv_obj_set_width(sp, 0);
     lv_obj_set_flex_grow(sp, 1);
     lv_obj_add_event_cb(sp, space_cb, LV_EVENT_CLICKED, NULL);
-    key_fixed(r4, "收起", 64, 0x3a4a63, hide_cb);
+    key_fixed(r4, "收起", 64, UI_COL_KBD_KEY_FN, hide_cb);
 }
 
 static void request_rebuild(void)
@@ -272,7 +274,7 @@ void ui_kbd_create(void)
     lv_obj_remove_style_all(s_kbd);
     lv_obj_set_size(s_kbd, 320, KBD_H);
     lv_obj_align(s_kbd, LV_ALIGN_BOTTOM_MID, 0, 0);
-    lv_obj_set_style_bg_color(s_kbd, lv_color_hex(0x0d1420), 0);
+    lv_obj_set_style_bg_color(s_kbd, lv_color_hex(UI_COL_KBD_BG), 0);
     lv_obj_set_style_bg_opa(s_kbd, LV_OPA_COVER, 0);
     lv_obj_set_style_pad_all(s_kbd, 4, 0);
     lv_obj_set_style_pad_row(s_kbd, 2, 0);

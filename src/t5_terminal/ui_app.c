@@ -376,7 +376,7 @@ static void __app_switch_to(int id)
     /* 全部 tab 页隐藏 + 全部 tab 熄灭（无 tab 应用在前台时标签栏无高亮） */
     for (int t = 0; t < UI_PAGE_COUNT; t++) {
         lv_obj_add_flag(s_pages[t], LV_OBJ_FLAG_HIDDEN);
-        lv_obj_set_style_bg_color(s_tabs[t], lv_color_hex(0x1e293b), 0);
+        lv_obj_set_style_bg_color(s_tabs[t], lv_color_hex(UI_COL_TAB_BG), 0);
         lv_obj_set_style_text_color(s_tabs[t], lv_color_hex(UI_COL_TEXT_MID), 0);
         lv_obj_set_style_text_color(s_tab_labels[t], lv_color_hex(UI_COL_TEXT_MID), 0);
     }
@@ -390,9 +390,9 @@ static void __app_switch_to(int id)
         int t = s_apps[id].legacy_page;
 
         lv_obj_remove_flag(s_pages[t], LV_OBJ_FLAG_HIDDEN);
-        lv_obj_set_style_bg_color(s_tabs[t], lv_color_hex(0x2563eb), 0);
-        lv_obj_set_style_text_color(s_tabs[t], lv_color_hex(0xffffff), 0);
-        lv_obj_set_style_text_color(s_tab_labels[t], lv_color_hex(0xffffff), 0);
+        lv_obj_set_style_bg_color(s_tabs[t], lv_color_hex(UI_COL_TAB_ACT_BG), 0);
+        lv_obj_set_style_text_color(s_tabs[t], lv_color_hex(UI_COL_TAB_ACT_FG), 0);
+        lv_obj_set_style_text_color(s_tab_labels[t], lv_color_hex(UI_COL_TAB_ACT_FG), 0);
     } else if (s_app_page[id] != NULL) {
         lv_obj_remove_flag(s_app_page[id], LV_OBJ_FLAG_HIDDEN);
     }
@@ -550,7 +550,7 @@ void ui_app_create(void)
 {
     lv_obj_t *scr = lv_screen_active();
 
-    lv_obj_set_style_bg_color(scr, lv_color_hex(0x0b111a), 0);
+    lv_obj_set_style_bg_color(scr, lv_color_hex(UI_COL_BG), 0);
     lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
     lv_obj_remove_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
 

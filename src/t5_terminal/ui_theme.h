@@ -56,6 +56,22 @@
                                    * （settings btn_new / ta 聚焦边沿用现值） */
 #define UI_COL_DISABLED  0x475569 /* 禁用态：不可点按钮底 + 弹窗"取消"按钮底 */
 
+/* 标签栏四色（M3.4 总审收编，设计文档 §4.2"标签栏"条目）：__app_switch_to
+ * 里的字面量成宏，取值为既有语义令牌的别名（§4.2：激活=PRIMARY 底白字、
+ * 未激活=CARD 底 TEXT_MID），只改 ui_app.c 一处，不改既有取值 */
+#define UI_COL_TAB_BG     UI_COL_CARD     /* 未激活 tab 底 */
+#define UI_COL_TAB_FG     UI_COL_TEXT_MID /* 未激活 tab 字（tab 容器+标签同色） */
+#define UI_COL_TAB_ACT_BG UI_COL_PRIMARY  /* 激活 tab 底 */
+#define UI_COL_TAB_ACT_FG UI_COL_BTN_TEXT /* 激活 tab 字（tab 容器+标签同色） */
+
+/* 键盘键域三色（M3.4 总审收编：ui_kbd 独立视觉体系——键帽配色是键盘自有
+ * 层级（键域比页面深一档/功能键比普通键亮一档），不映射页面语义令牌，
+ * 原字面量原样收编成域宏防散值；键帽 34~36px 触控豁免为既有批准口径，
+ * 见 UI_TOUCH_MIN 注释） */
+#define UI_COL_KBD_BG     0x0d1420 /* 键盘容器底：比 UI_COL_BG 更深一档（下沉感） */
+#define UI_COL_KBD_KEY    0x2a3546 /* 普通键帽底 */
+#define UI_COL_KBD_KEY_FN 0x3a4a63 /* 功能键帽底（DEL/SHIFT/ABC·123/收起） */
+
 /* ---------------- 间距与形状 ---------------- */
 
 #define UI_PAD_PAGE      8    /* 页边距（状态栏/页面左右留白基准） */
@@ -75,6 +91,8 @@
  * 遮罩透明度 60%（0~255 计 153）：不引 LVGL 头，取 LV_OPA_60 的数值。
  * 面板宽 300（页宽 320 - 2*10）；"确定"主色 / "取消"禁用灰，按钮
  * 72x40 起（触控达标）。波 2 改造各页弹窗时引用，本波不动存量弹窗。 */
+#define UI_COL_MODAL_SCRIM   0x000000 /* 遮罩色：黑（M3.4 总审收编 settings 危险确认
+                                       * scrim 字面量；遮罩浓度见下行 OPA） */
 #define UI_MODAL_SCRIM_OPA   153  /* 黑 60% 遮罩（= LV_OPA_60） */
 #define UI_MODAL_PANEL_W     300
 #define UI_MODAL_BTN_W       72

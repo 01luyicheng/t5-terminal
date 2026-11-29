@@ -66,6 +66,21 @@ bool http_dl_status(HTTP_DL_STATUS_T *out);
 /* 是否有任务在跑（CONNECT/RUN） */
 bool http_dl_busy(void);
 
+/* ---- "完成未看"簿记（M3.4 总审决策，启动器红点 dl 源） ----
+ * 下载完成沿（引擎线程 __st 进 DONE 时）置位；UI 在 DL 页观察到 DONE 后调
+ * mark_done_seen 清除（用户在页看到"完成"=已看，每秒 tick 幂等清除）。
+ * 用途：DL 是 ON_DEMAND 页（launch 建、close 销毁，见 ui_app.h 口径），用户
+ * 挂后台的下载完成时页面已不存在，ui_notify post 只覆盖页面存活期——启动器
+ * "下载"格红点是后台完成的唯一补报面（设计文档 §5.1 M3.4 行 note/dl 两源
+ * 的另一半）。纯内存不落 KV：重启即清，完成后文件页本就可查，"未看"是
+ * 瞬时事件语义，与留言未听（KV 簿记持久状态）刻意不同口径。 */
+
+/* 是否有已完成且用户未在 DL 页看过的下载（带锁读，启动器 1s 心跳直调） */
+bool http_dl_has_unseen_done(void);
+
+/* 清除"完成未看"标志（ui_dl tick 的 DONE 支路调用；带锁写，幂等） */
+void http_dl_mark_done_seen(void);
+
 #ifdef __cplusplus
 }
 #endif

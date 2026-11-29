@@ -35,6 +35,8 @@
 
 static MUTEX_HANDLE s_lock = NULL;
 static HTTP_DL_STATUS_T s_st;
+static bool s_done_unseen = false;        /* 完成未看簿记（M3.4 总审，口径见 http_dl.h）：
+                                           * __st 进 DONE 沿置位，ui_dl tick 观察 DONE 清除 */
 static volatile bool s_stop = false;      /* 停止请求，worker 在收包循环里轮询 */
 static volatile bool s_inited = false;
 
@@ -56,6 +58,10 @@ static void __st(HTTP_DL_STATE_E st, const char *name_opt, const char *err_opt,
     }
     tal_mutex_lock(s_lock);
     s_st.state = st;
+    if (HTTP_DL_DONE == st) {
+        /* 完成沿置位（改名成功是唯一进 DONE 的路径，天然单沿；启动器红点源） */
+        s_done_unseen = true;
+    }
     if (HTTP_DL_CONNECT == st) {
         s_st.rate_bps = 0;       /* 新任务开始时清掉上一单的速率残值 */
         /* 建议1：CONNECT 时清掉上一单的文件名残影，否则新任务收头前
@@ -968,6 +974,32 @@ bool http_dl_status(HTTP_DL_STATUS_T *out)
     tal_mutex_unlock(s_lock);
 
     return true;
+}
+
+/* "完成未看"簿记读写（口径见 http_dl.h）：与 __st 同锁，引擎线程置位/
+ * UI 线程读写无竞态。未初始化时恒"无"（引擎不可用本就无下载可言） */
+bool http_dl_has_unseen_done(void)
+{
+    bool unseen = false;
+
+    if (NULL == s_lock) {
+        return false;
+    }
+    tal_mutex_lock(s_lock);
+    unseen = s_done_unseen;
+    tal_mutex_unlock(s_lock);
+
+    return unseen;
+}
+
+void http_dl_mark_done_seen(void)
+{
+    if (NULL == s_lock) {
+        return;
+    }
+    tal_mutex_lock(s_lock);
+    s_done_unseen = false;
+    tal_mutex_unlock(s_lock);
 }
 
 bool http_dl_busy(void)

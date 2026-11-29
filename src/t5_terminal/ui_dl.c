@@ -23,6 +23,9 @@
  * 保留的既有修复（波 2a/2c/G6/G8 成果，一条不丢）：
  * - 下载完成/失败在状态翻转沿 ui_notify_post（DONE/ERROR，防重入纪律，
  *   ABORTED 用户主动停止不提示）；post 覆盖页面存活期；
+ * - M3.4 总审 dl 红点源：tick 的 DONE 支路 http_dl_mark_done_seen()——
+ *   用户在页（含挂后台页存活期）看到"完成"=已看；页已销毁的后台完成靠
+ *   引擎"完成未看"簿记点亮启动器红点（置位沿/口径见 http_dl.h）；
  * - 下载受理即记历史（失败也能快速重试），KV 写失败显式提示（建议4）；
  * - hist(1.3KB)+joined(1.3KB) 放静态区不占 LVGL 线程栈（G6）；
  * - 完成沿检测：RUN/CONNECT 之外回 IDLE/ERROR 也允许下次完成再刷新文件页；
@@ -375,6 +378,10 @@ static void timer_cb(lv_timer_t *t)
         ui_ds_page_status(s_pg, "下载中…", UI_DS_ST_OK);
         break;
     case HTTP_DL_DONE:
+        /* 红点"完成未看"清除（M3.4 总审 dl 源）：用户在页（页存活 tick 才跑，
+         * 含挂后台期）观察到 DONE 即视为已看，幂等清除；挂后台完成则 tick
+         * 不在（页已 close 销毁），标志留存 → 启动器红点亮（口径见 http_dl.h） */
+        http_dl_mark_done_seen();
         ui_ds_page_status(s_pg, "完成", UI_DS_ST_OK);
         /* 无论用户当前停在哪页都刷文件列表：页面对象开机已全建，
          * ui_files_refresh 与本定时器同在 LVGL 线程，跨页调用安全 */

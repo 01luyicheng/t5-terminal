@@ -114,7 +114,7 @@ static lv_obj_t *btn_new(lv_obj_t *parent, int x, int y, int w, int h, const cha
     lv_obj_set_style_shadow_width(btn, 0, 0);
     lv_obj_set_style_pad_all(btn, 0, 0);
 
-    lbl = label_new(btn, text, &lv_font_cjk_16, 0xffffff);
+    lbl = label_new(btn, text, &lv_font_cjk_16, UI_COL_BTN_TEXT);
     lv_obj_center(lbl);
 
     if (cb) {
@@ -165,7 +165,7 @@ static void confirm_show(const char *text, const char *ok_text, void (*on_ok)(vo
     lv_obj_remove_style_all(scrim);
     lv_obj_set_pos(scrim, 0, 0);
     lv_obj_set_size(scrim, 320, 480);
-    lv_obj_set_style_bg_color(scrim, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_color(scrim, lv_color_hex(UI_COL_MODAL_SCRIM), 0);
     lv_obj_set_style_bg_opa(scrim, UI_MODAL_SCRIM_OPA, 0);
     lv_obj_add_flag(scrim, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(scrim, confirm_cancel_cb, LV_EVENT_CLICKED, NULL);

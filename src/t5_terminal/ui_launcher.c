@@ -19,13 +19,19 @@
  * 布局尺寸；红点徽标随之接入：留言机格注册 provider（family_note 判定），
  * 1s timer 心跳 ui_ds_badge_refresh 逐格刷新，"新留言"在启动器格子直接可见。
  *
- * 红点数据源口径（M3.4 决策）：provider 只调 family_note_has_unheard()
- * 纯内存判定（s_latest/s_heard），不在启动器侧调 family_note_refresh 扫
- * TF 目录——voice_memo 目录上下文是运行期单例（s_dir），ui_memo on_show
- * 靠"目录纠偏"防 family_note 残留，启动器若周期性把目录切回 family/ 会
- * 踩掉 ui_memo 开页中的列表刷新上下文。s_latest 的驱动沿（留言落盘/
- * 播放记账/删除）全部发生在 ui_note 页内，即"有人录了新留言"必然先经过
- * 留言机页，退出后启动器红点立即由缓存判定出现——语义闭环，无漏报窗口。
+ * 红点数据源口径（M3.4 决策，note/dl 两源收齐于 M3.4 总审）：
+ * 1) note 源 provider 只调 family_note_has_unheard() 纯内存判定
+ * （s_latest/s_heard），不在启动器侧调 family_note_refresh 扫 TF 目录——
+ * voice_memo 目录上下文是运行期单例（s_dir），ui_memo on_show 靠"目录纠偏"
+ * 防 family_note 残留，启动器若周期性把目录切回 family/ 会踩掉 ui_memo 开页
+ * 中的列表刷新上下文。s_latest 的驱动沿（留言落盘/播放记账/删除）全部发生
+ * 在 ui_note 页内，即"有人录了新留言"必然先经过留言机页，退出后启动器红点
+ * 立即由缓存判定出现——语义闭环，无漏报窗口。
+ * 2) dl 源（M3.4 总审决策补齐，设计文档 §5.1 M3.4 行"note/dl 两源"另一半）
+ * provider 调 http_dl_has_unseen_done()（引擎"完成未看"簿记：完成沿在引擎
+ * __st 置位、ui_dl tick 观察 DONE 清除，口径见 http_dl.h）——DL 是 ON_DEMAND
+ * 页，挂后台下载完成时页面已销毁、ui_notify post 只覆盖页面存活期，红点是
+ * 后台完成的唯一补报面；重启即清（瞬时事件语义，与 note 的 KV 簿记不同口径）。
  *
  * 字体：格子中文名与分组标题全部经 lv_font_cjk_16 字表核对（工具/媒体/文件
  * 为 M2 核对；v0.10 追加的 生活/下载/番茄钟 静态脚本核对通过）；
@@ -40,6 +46,7 @@
 #include "ui_app.h"      /* UI_APP_ID_* 注册表 id（导航由组件默认走 ui_app_launch） */
 #include "ui_ds.h"       /* M3.4：ui_ds_cell 格子组件 + 红点徽标心跳 */
 #include "family_note.h" /* 留言机红点数据源（未听判定，纯内存） */
+#include "http_dl.h"     /* 下载红点数据源（M3.4 总审：完成未看簿记，dl 源） */
 #include "ui_font.h"
 #include "ui_theme.h" /* 波 2c：色值收编全局令牌（M3.4 起仅分组标题用） */
 
@@ -121,6 +128,16 @@ static int note_badge_provider(void)
     return family_note_has_unheard() ? 1 : 0;
 }
 
+/**
+ * 下载红点 provider：有完成未看的下载（0/1）。判定=引擎"完成未看"簿记
+ * （http_dl 锁内 bool，置位/清除口径见 http_dl.h）；纯内存判定可 1s 心跳
+ * 频次直调。M3.4 总审补齐（note/dl 两源，设计文档 §5.1 口径）。
+ */
+static int dl_badge_provider(void)
+{
+    return http_dl_has_unseen_done() ? 1 : 0;
+}
+
 static void badge_timer_cb(lv_timer_t *t)
 {
     (void)t;
@@ -162,9 +179,11 @@ static void group_create(lv_obj_t *scroll, const lch_group_t *g)
 
 lv_obj_t *ui_launcher_create(lv_obj_t *parent)
 {
-    /* 红点徽标：注册留言机 provider + 1s 心跳（组件层 diff，开销可忽略；
-     * 启动器 RESIDENT 常驻只建一次，timer 随页生命周期，无悬垂） */
+    /* 红点徽标：注册留言机/下载两源 provider + 1s 心跳（组件层 diff，开销
+     * 可忽略；启动器 RESIDENT 常驻只建一次，timer 随页生命周期，无悬垂）。
+     * dl 源为 M3.4 总审补齐（口径见文件头"红点数据源口径"） */
     ui_ds_badge_register(UI_APP_ID_NOTE, note_badge_provider);
+    ui_ds_badge_register(UI_APP_ID_DL, dl_badge_provider);
     lv_timer_create(badge_timer_cb, 1000, NULL);
 
     /* 整页竖向滚动容器（lv_obj 默认可滚），flex 列排分组 */
