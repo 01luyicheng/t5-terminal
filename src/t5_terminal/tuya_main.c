@@ -108,8 +108,15 @@ void user_main(void)
     tf_check_start();
 
 #if T5_BOOT_SELFTEST_ENABLE
+    /* 栈深必须 >= 16 KB：ui_selftest 的调用链峰值远超 4 KB——
+     * P2 段 lv_refr_now 的 LVGL 同步渲染链、P6 段 weather TLS 探针的
+     * mbedtls 握手链（app 侧帧 ~2 KB + mbedtls 内部 ~3 KB）都压在本线程。
+     * 历史 bug：4 KB 时栈被压穿，psp 越出 PSRAM 栈块，任意异常入栈失败
+     * （CFSR=BFSR.STKERR=0x100000）→ UsageFault "Fault on thread p3_selftest"，
+     * 崩溃点随版本在 P2/P4/P6 段间漂移。psram_mode=1 且 PSRAM 富余（~6 MB），
+     * 取 16 KB 留足余量 */
     THREAD_CFG_T thrd_cfg = {
-        .stackDepth = 1024 * 4,
+        .stackDepth = 1024 * 16,
         .priority   = THREAD_PRIO_2,
         .thrdname   = "p3_selftest",
         .psram_mode = 1,

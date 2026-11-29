@@ -1251,8 +1251,18 @@ void ui_selftest(void)
                     }
                 } else {
                     p4ok = 0;
-                    PR_ERR("P4 SSH FAIL: %s", ssh_client_last_error());
+                    /* state 仍为 CONNECTING 时 last_error 为空（20 s 自测窗口
+                     * 早于内核 TCP 超时，常见于 sshd 不可达 / frp 断开），
+                     * 补充 state 文本便于区分"没连上"与"连上被拒" */
+                    PR_ERR("P4 SSH FAIL: %s (state=%s)", ssh_client_last_error(),
+                           ssh_client_state_text());
                 }
+
+                /* 自测结束统一收掉 SSH（close 幂等：IDLE/已退出均安全）。
+                 * 修复前 FAIL 路径不 close：sshd 不可达时 ssh_cli 线程带着
+                 * CONNECTING 在后台阻塞式重试，残留到 P6 天气探针期间并发
+                 * 抢 socket/内存，也给回归观测带来脏状态 */
+                ssh_client_close();
             }
         }
 
