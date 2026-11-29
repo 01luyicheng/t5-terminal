@@ -19,6 +19,7 @@
 
 #include "voice_memo.h"
 #include "audio_app.h"
+#include "sleepbox.h"
 #include "fs_app.h"
 
 #include "tal_fs.h"
@@ -423,8 +424,11 @@ int voice_memo_play_open(const char *name)
         return OPRT_COM_ERROR; /* 麦克风在用：不抢占（UI 侧先停录音再播） */
     }
 
-    /* 先停旧回放：play_extern 只接受非 PLAYING 态 */
-    if (s_play_active || AUDIO_APP_PLAYING == audio_app_state()) {
+    /* 先停旧回放（只认自己的 s_play_active，wave3b 真机修复 §5）：旧判定
+     * "|| AUDIO_APP_PLAYING == state" 会把背景白噪音也当旧回放停掉，播完
+     * 后 sleepbox 又续上——"掐断又续上"的根源。PLAYING 是别人的播放时
+     * 不抢：噪音走下面 __PLAY 前的让路分支，其余 play_extern 自然被拒 */
+    if (s_play_active) {
         voice_memo_play_stop();
     }
 
@@ -489,6 +493,15 @@ __PLAY:
     snprintf(s_play_name, sizeof(s_play_name), "%s", name);
     s_play_loaded = n;
 
+    /* 背景白噪音让路（wave3b 真机修复 §5，kitchen/pomo 铃 §1 同策略）：
+     * 占通道的是 sleepbox 噪音 4s 块时，yield 断续播 + 同步停音，回放播完
+     * 后噪音不自动恢复（简单一致）；放在提交前最后一步，文件打开失败等
+     * 早退路径不会白停噪音。别人的播放不抢——play_extern 被拒即报错 */
+    if (AUDIO_APP_PLAYING == audio_app_state() && sleepbox_noise_playing()) {
+        sleepbox_noise_yield();
+        (void)audio_app_stop_play();
+    }
+
     /* audio_app 既有竞态（详见 INTEGRATION.md §2）：stop_play 置 abort 后，
      * 播放线程要等当前帧发完才回 READY，紧跟着的 play_extern 可能撞上
      * PLAYING 态被拒。"停止后立即点播/换一条"是常规操作，这里对
@@ -517,7 +530,11 @@ __PLAY:
 
 void voice_memo_play_stop(void)
 {
-    if (s_play_active || AUDIO_APP_PLAYING == audio_app_state()) {
+    /* 只停自己的回放（wave3b 真机修复 §5）：旧判定 "|| PLAYING == state"
+     * 在本模块没在播时会误杀音频通道上的其他声音（背景白噪音首当其冲）。
+     * 所有调用方（UI 停止键/页面销毁/dir_set/rec_start/save）语义都是
+     * "停备忘录回放"，s_play_active 已覆盖；备忘录没在播时本函数只清标志 */
+    if (s_play_active) {
         audio_app_stop_play();
     }
     s_play_active = false;

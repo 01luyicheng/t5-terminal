@@ -300,7 +300,7 @@ static const ui_app_desc_t s_apps[UI_APP_ID_COUNT] = {
     [UI_APP_ID_LAUNCHER] = {"应用", UI_PAGE_LAUNCHER, APP_FLAGS_RESIDENT, 0,
                             build_launcher, NULL,                NULL,               NULL},
     [UI_APP_ID_SETTINGS] = {"配置", UI_PAGE_SETTINGS, APP_FLAGS_RESIDENT, 0,
-                            build_settings, ui_settings_on_show, NULL,               NULL},
+                            build_settings, ui_settings_on_show, ui_settings_on_hide, NULL},
     [UI_APP_ID_DL]       = {"下载", -1,               APP_FLAGS_ON_DEMAND, 40,
                             build_dl,       ui_dl_on_show,       ui_dl_on_hide,      ui_dl_destroy},
     [UI_APP_ID_POMO]     = {"番茄钟", -1,             APP_FLAGS_ON_DEMAND, 60,

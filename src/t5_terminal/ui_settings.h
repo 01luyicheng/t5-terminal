@@ -15,6 +15,7 @@ extern "C" {
 
 lv_obj_t *ui_settings_create(lv_obj_t *page);
 void ui_settings_on_show(void);
+void ui_settings_on_hide(void);
 
 /**
  * @brief 从界面控件取出 SSH 配置

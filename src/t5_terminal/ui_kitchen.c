@@ -449,8 +449,12 @@ static void dlg_build_name(int i)
     dlg_close_name(); /* 幂等 */
 
     s_dlg_name = lv_obj_create(s_root);
-    lv_obj_set_pos(s_dlg_name, 10, 84);
-    lv_obj_set_size(s_dlg_name, 300, 232);
+    /* 固定挂顶部（wave3b 真机修复 §4）：原 y=84、确定按钮 y=190（屏幕
+     * 274~308），与软键盘顶（屏幕 480-188=292）冲突——点输入框唤起键盘后
+     * "确定"下半截被键帽盖住，点上半截=点到键盘。上移后弹窗 8~168，全窗
+     * 口避让键盘，不依赖键盘 show 事件（收到弹窗即已是最终位置） */
+    lv_obj_set_pos(s_dlg_name, 10, 8);
+    lv_obj_set_size(s_dlg_name, 300, 160);
     lv_obj_set_style_bg_color(s_dlg_name, lv_color_hex(0x1e293b), 0);
     lv_obj_set_style_radius(s_dlg_name, 8, 0);
     lv_obj_set_style_border_color(s_dlg_name, lv_color_hex(0x60a5fa), 0);
@@ -481,7 +485,7 @@ static void dlg_build_name(int i)
         lv_obj_add_event_cb(b, dlg_name_quick_cb, LV_EVENT_CLICKED, (void *)QUICK[k]);
     }
 
-    btn_new(s_dlg_name, 12, 190, 276, 34, "确定", 0x0f766e, dlg_name_ok_cb);
+    btn_new(s_dlg_name, 12, 110, 276, 34, "确定", 0x0f766e, dlg_name_ok_cb); /* 快捷行(74~100)下方 10px，键盘弹出也可见 */
 
     s_name_col = i;
 }

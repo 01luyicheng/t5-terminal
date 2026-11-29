@@ -16,6 +16,7 @@
 
 #include "pomo.h"
 #include "audio_app.h"
+#include "sleepbox.h"
 
 #include "cJSON.h"
 #include "tal_fs.h"
@@ -351,7 +352,9 @@ static void __bell_build(void)
 }
 
 /**
- * @brief 响一声。音频被占用或有未保存录音就放弃这一拍，下个节拍点再试
+ * @brief 响一声。音频被占用或有未保存录音就放弃这一拍，下个节拍点再试；
+ *        例外：占通道的是睡眠盒白噪音（4s 块 ~97% 占空比的无缝续播）时
+ *        抢停后本拍直接提交——铃优先于背景声（wave3b §1，kitchen 同款）
  */
 static void __ring_once(void)
 {
@@ -361,8 +364,17 @@ static void __ring_once(void)
         return; /* 无铃声资源：UI 靠 RING 状态闪烁提示，流程不中断 */
     }
     st = audio_app_state();
-    if (AUDIO_APP_RECORDING == st || AUDIO_APP_PLAYING == st) {
-        return; /* 录音中/上一声未完：下个节拍点再试 */
+    if (AUDIO_APP_RECORDING == st) {
+        return; /* 录音中不抢占 */
+    }
+    if (AUDIO_APP_PLAYING == st && !sleepbox_noise_playing()) {
+        return; /* 别人的播放（备忘录/媒体回放等）：下个节拍点再试 */
+    }
+    /* 断噪音续播（含铃在 4s 块间隙插队的场景）。未开噪音时空操作；线程侧
+     * 只断续播不调 stop，本模块下面同步停音。铃播完后噪音不自动恢复 */
+    sleepbox_noise_yield();
+    if (AUDIO_APP_PLAYING == st) {
+        (void)audio_app_stop_play(); /* 停掉在播的噪音块，立即给铃让通道 */
     }
     if (audio_app_rec_pending()) {
         /* S3：缓冲里有未保存录音（媒体页录了还没点保存），play_extern 一响

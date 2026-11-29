@@ -31,6 +31,11 @@
 
 #define LOG_EVERY_TICKS 600 /* 每 10 分钟一条状态日志 */
 
+/* 触摸唤醒轮询周期：OFF/DIM 态 30ms 一查（AWAKE 态只重置 idle 计时，开销为
+ * 几次链表遍历）。旧实现挂在 1s 心跳里，点在按钮上的按下最多迟 1s 才唤醒
+ * ——CLICKED 早已随手指抬起派发，"点亮又误触"无从拦截（wave3b 真机 §2） */
+#define PWR_WAKE_POLL_MS 30
+
 static uint32_t s_idle_min = DEFAULT_IDLE_MIN;
 static uint32_t s_page_override_s = 0; /* 页面级息屏覆盖（秒），0=不覆盖（M2 时钟页接入） */
 static bool s_exempt = true;
@@ -102,6 +107,8 @@ static void __apply_brightness(uint8_t v)
     s_bright = v;
 }
 
+static void __wake_poll_cb(lv_timer_t *t); /* 30ms 唤醒轮询，init 里注册（实现见 tick 段前） */
+
 static void __wake(const char *src, bool src_is_key)
 {
     uint32_t now = (uint32_t)tal_system_get_millisecond();
@@ -111,6 +118,18 @@ static void __wake(const char *src, bool src_is_key)
         s_wake_latency_ms = now - base;
         PR_NOTICE("PWR wake src=%s latency=%ums (from %s)", src, (unsigned)s_wake_latency_ms,
                   (UI_POWER_DIM == s_state) ? "DIM" : "OFF");
+        /* OFF->点亮沿：息屏只是亮度 0，LVGL 照常派发——同一次手势的 PRESSED
+         * 已落在某个对象上，抬起时的 CLICKED 照常执行，"点亮又误触"（wave3b
+         * 真机修复 §2）。在 CLICKED 派发之前 reset 全部输入设备：act_obj 被清
+         * 后抬起不再发 RELEASED/SHORT_CLICKED/CLICKED；对象按压视觉态由 LVGL
+         * 对 LV_EVENT_INDEV_RESET 的默认处理还原（lv_obj.c：移除 PRESSED 态）。
+         * DIM->AWAKE 不 reset（15% 亮度可见，用户点的是真按钮，吞了=点了没反
+         * 应）；物理键唤醒不 reset（键无误触问题，唤醒后紧接的触摸应生效）。
+         * scr_pressed_cb 路径本调用发生在 PRESSED 事件回调内，reset_query 会让
+         * LVGL 中止本轮 indev 处理，是其设计支持的用法 */
+        if (UI_POWER_OFF == s_state && !src_is_key) {
+            lv_indev_reset(NULL, NULL);
+        }
     }
     s_state = UI_POWER_AWAKE;
     s_idle_s = 0;
@@ -312,6 +331,9 @@ void ui_power_init(void)
 
     __button_init();
 
+    /* 触摸唤醒轮询（wave3b 真机修复 §2）：30ms 一拍，与 1s 心跳解耦 */
+    lv_timer_create(__wake_poll_cb, PWR_WAKE_POLL_MS, NULL);
+
     s_inited = true;
     PR_NOTICE("PWR ready: idle=%u min exempt=%d bright=%u", (unsigned)s_idle_min, s_exempt ? 1 : 0,
               (unsigned)s_bright);
@@ -331,10 +353,29 @@ void ui_power_key_activity(void)
     s_key_wake = true;
 }
 
+/* 唤醒轮询（30ms lv_timer，LVGL 线程）：旧兜底在 1s 心跳里，点在按钮上的
+ * 按下最多迟 1s 唤醒——抬起时 CLICKED 已派发，即使 __wake 里的 reset 也救
+ * 不回。提频后按下 -> PRESSED 事件（空白区）/ 本轮询（按钮上）两条路都在
+ * 手势结束前唤醒，OFF 沿的 lv_indev_reset 才真正赶在 CLICKED 之前 */
+static void __wake_poll_cb(lv_timer_t *t)
+{
+    lv_indev_t *indev = NULL;
+
+    (void)t;
+    if (!s_inited) {
+        return;
+    }
+    for (indev = lv_indev_get_next(NULL); indev != NULL; indev = lv_indev_get_next(indev)) {
+        if (LV_INDEV_STATE_PRESSED == lv_indev_get_state(indev)) {
+            __wake("touch", false); /* OFF 沿的误触吞除统一在 __wake 内 */
+            break;
+        }
+    }
+}
+
 void ui_power_tick(void)
 {
     uint32_t limit_s;
-    lv_indev_t *indev = NULL;
 
     if (!s_inited) {
         return;
@@ -346,13 +387,8 @@ void ui_power_tick(void)
         __wake("key", true);
     }
 
-    /* 兜底：短按可能没触发事件，直接轮询 indev 按下状态 */
-    for (indev = lv_indev_get_next(NULL); indev != NULL; indev = lv_indev_get_next(indev)) {
-        if (LV_INDEV_STATE_PRESSED == lv_indev_get_state(indev)) {
-            __wake("touch", false);
-            break;
-        }
-    }
+    /* 触摸兜底轮询已移到 __wake_poll_cb（30ms，见其注释）；AWAKE 态的
+     * idle 重置同样由它覆盖（任何按下都会 __wake -> s_idle_s=0） */
 
     /* 人在用（录音/VNC/注册豁免）：不熄屏，并且不留残余倒计时。
      * v0.12 hold 语义（wave3b §3.1）：hold 命中（渐亮期）→ 在 __wake 之前

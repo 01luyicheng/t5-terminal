@@ -262,6 +262,12 @@ static void overlay_build(const SLP_STATUS_T *st)
     lv_obj_set_style_transform_scale_x(lbl, LV_SCALE_NONE * 3, 0);
     lv_obj_set_style_transform_scale_y(lbl, LV_SCALE_NONE * 3, 0);
     lv_obj_align(lbl, LV_ALIGN_CENTER, 0, -70);
+    /* pivot 补中心（wave3b 真机修复 §6）：v9 transform pivot 默认 (0,0)=对象
+     * 左上角，3x 放大整体甩向右下、半个字出屏。布局落定后取实际宽高的一半
+     * 作为 pivot，缩放围绕自身中心膨胀，视觉中心仍在 -70 处 */
+    lv_obj_update_layout(lbl);
+    lv_obj_set_style_transform_pivot_x(lbl, lv_obj_get_width(lbl) / 2, 0);
+    lv_obj_set_style_transform_pivot_y(lbl, lv_obj_get_height(lbl) / 2, 0);
 
     snprintf(buf, sizeof(buf), "闹钟 %02u:%02u", (unsigned)st->alarm_h, (unsigned)st->alarm_m);
     lbl = label_new(s_overlay, buf, 0xffffff);

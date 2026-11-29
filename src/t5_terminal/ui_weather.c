@@ -139,11 +139,15 @@ void ui_weather_status_time(char *buf, int cap)
         snprintf(buf, (size_t)cap, "--:--");
         return;
     }
-    /* 时区偏移取天气快照（对时成功但首刷天气未回来时 off=0，先按 UTC 显示，
-     * 天气到手后下个 tick 自动跟上目的地时间——与时钟页大字行为一致） */
-    if (weather_client_snapshot(&d)) {
-        off = d.utc_off_sec;
+    /* 时区偏移只认天气快照（wave3b 真机修复 §7）：对时成功但首刷天气未回时
+     * utc_offset 尚未取得，旧代码 off=0 按 UTC 显示、快照到手后再"跳变"到目
+     * 的地时间——观感是时钟走错。改为同窗口显示占位；快照到手后下个 tick
+     * 自动出数（与大字时钟"无快照不动"的行为对齐） */
+    if (!weather_client_snapshot(&d)) {
+        snprintf(buf, (size_t)cap, "--:--");
+        return;
     }
+    off = d.utc_off_sec;
     local = (TIME_T)((TIME_T)tal_time_get_posix() + (TIME_T)off);
     if (NULL == tal_time_gmtime_r(&local, &tm)) {
         snprintf(buf, (size_t)cap, "--:--");

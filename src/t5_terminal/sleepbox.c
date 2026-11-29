@@ -153,6 +153,10 @@ static MUTEX_HANDLE s_lock = NULL;
 static volatile SLP_ST_E s_st = SLP_ST_IDLE;
 static volatile bool s_noise_wanted = false;
 static volatile bool s_noise_blocked = false;
+/* 噪音块已在音频通道上（feed 提交成功置位；__noise_halt / yield 消化清位）。
+ * 跨线程只读查询 sleepbox_noise_playing() 用：PLAYING 不区分谁在播，
+ * kitchen/pomo 铃与备忘录回放靠它判定"占通道的是不是背景噪音" */
+static volatile bool s_noise_out = false;
 static volatile SLP_NOISE_TYPE_E s_noise_type = SLP_NOISE_RAIN;
 static volatile uint8_t s_vol = 1;
 static volatile uint32_t s_sleep_remain_s = 0;
@@ -172,6 +176,7 @@ static bool s_armed = true;
 static volatile bool s_req_noise_start = false;
 static volatile SLP_NOISE_TYPE_E s_req_noise_start_v = SLP_NOISE_RAIN;
 static volatile bool s_req_noise_stop = false;
+static volatile bool s_req_noise_yield = false; /* 外部让路（铃/回放抢占）：只断续播不调 stop */
 static volatile bool s_req_type = false;
 static volatile SLP_NOISE_TYPE_E s_req_type_v = SLP_NOISE_RAIN;
 static volatile bool s_req_vol = false;
@@ -478,6 +483,7 @@ static void __noise_halt(void)
     }
     s_noise_wanted = false;
     s_noise_blocked = false;
+    s_noise_out = false;
 }
 
 /* ---------- 闹钟调度 ---------- */
@@ -666,6 +672,7 @@ static void __noise_feed(void)
         return;
     }
     s_noise_blocked = false;
+    s_noise_out = true; /* 提交成功：通道归噪音，直到 halt / 外部 yield */
 }
 
 /* ---------- 常驻线程 ---------- */
@@ -692,6 +699,16 @@ static void __slp_thread(void *arg)
         if (s_req_noise_stop) {
             s_req_noise_stop = false;
             __noise_halt();
+        }
+        if (s_req_noise_yield) {
+            s_req_noise_yield = false;
+            /* 外部让路（kitchen/pomo 铃、备忘录回放，wave3b 真机修复 §1/§5）：
+             * 调用方已同步 stop_play 并紧接着提交短音——这里只断续播，
+             * 绝不再调 stop_play（会掐掉调用方刚提交的铃/回放）。
+             * 噪音停了就不自动恢复，与本模块闹钟 __goto_ring 的 halt 语义一致 */
+            s_noise_wanted = false;
+            s_noise_blocked = false;
+            s_noise_out = false;
         }
         if (s_req_type) {
             s_req_type = false;
@@ -860,6 +877,16 @@ void sleepbox_noise_start(SLP_NOISE_TYPE_E type)
 void sleepbox_noise_stop(void)
 {
     s_req_noise_stop = true;
+}
+
+bool sleepbox_noise_playing(void)
+{
+    return s_noise_out && (AUDIO_APP_PLAYING == audio_app_state());
+}
+
+void sleepbox_noise_yield(void)
+{
+    s_req_noise_yield = true;
 }
 
 void sleepbox_set_noise_type(SLP_NOISE_TYPE_E type)

@@ -91,6 +91,29 @@ void sleepbox_noise_stop(void);
 void sleepbox_set_noise_type(SLP_NOISE_TYPE_E type);
 void sleepbox_set_vol(uint8_t level); /* 0..2，越界忽略；下一块生效（<=4s） */
 
+/* ---------- 短音优先（wave3b 真机修复 §1/§5） ---------- */
+
+/**
+ * @brief 白噪音是否正在音频通道上出声（s_noise_out 且 PLAYING）
+ *
+ * kitchen/pomo 铃与备忘录回放提交前的"让路 or 抢停"判据：PLAYING 的
+ * 若是 sleepbox 的 4s 噪音块（占空比 ~97% 的无缝续播），被动让路 =
+ * 铃永远抢不上，调用方应先 sleepbox_noise_yield() + audio_app_stop_play()
+ * 再提交自己的铃；PLAYING 若是别人的播放（备忘录/媒体），照旧让路。
+ */
+bool sleepbox_noise_playing(void);
+
+/**
+ * @brief 外部让路：白噪音停止且本次会话不再自动续播（铃优先于背景声）
+ *
+ * 与 sleepbox_noise_stop 的差别：只置"断续播"请求标志（线程下一拍消化，
+ * 置 s_noise_wanted=false），**不调 audio_app_stop_play**——调用方已同步
+ * stop_play 并紧接着提交铃/回放，线程侧再 stop 会掐掉刚提交的短音。
+ * 噪音块间隙插队的铃也覆盖：提交短音前无条件调用本接口即可（未开噪音
+ * 时空操作），铃播完后噪音不自动恢复。LVGL/工作线程均可调用。
+ */
+void sleepbox_noise_yield(void);
+
 /* ---------- 睡前模式 ---------- */
 
 /**

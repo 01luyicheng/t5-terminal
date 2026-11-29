@@ -654,3 +654,14 @@ void ui_settings_on_show(void)
 {
     status_refresh();
 }
+
+void ui_settings_on_hide(void)
+{
+    /* RESIDENT 页切走只做键盘清理（wave3b 真机修复 §3）：键盘是挂在活动
+     * 屏幕根上的全局组件，本页不留 on_hide 时切页后键盘仍显示且 s_ta 悬垂
+     * 指向本页输入框——别的页底部被键盘遮挡、按键字符打进隐藏页。unbind
+     * 同时清 textarea/raw 两种绑定并隐藏；回本页时点输入框 focus 重新
+     * bind（ta_focus_cb），行为不变。TERM/VNC 的 raw 回调在其 on_show 里
+     * 重设（__app_switch_to 先 hide 后 show），此处清理不影响它们 */
+    ui_kbd_unbind();
+}
