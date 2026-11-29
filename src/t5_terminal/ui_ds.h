@@ -213,12 +213,24 @@ typedef struct {
     const char *ok_text;           /* NULL="确定" */
     bool        danger;            /* true：面板描边/确认钮 DANGER 红（删除/放弃/重置） */
     void      (*on_ok)(void *ud);  /* 点确定（回调返回后弹窗自动关闭） */
+    /* prompt 型专用（M3.1 增量）：点确定时组件在关弹窗【前】取输入文本传入
+     * （换行→空格，同 ui_ds_textfield_text 口径）——on_ok 在关闭后执行，
+     * 届时输入框已随遮罩销毁，应用无法再取文本。两者都给时 on_ok_text 优先 */
+    void      (*on_ok_text)(const char *text, void *ud);
     void      (*on_cancel)(void *ud); /* 点取消/点遮罩/返回键（可 NULL=只关闭） */
     void       *ud;
     /* prompt 输入型：非 NULL 时面板改键盘避让布局（挂顶部 y=8，几何写死
      * 键盘顶 256（页内坐标）之下，不依赖键盘 show 时序——§14.4 教训内置） */
     const char *prompt_prefill;    /* 预填（重命名场景），NULL=空 */
     uint32_t    prompt_max;        /* 输入上限字节数 */
+    /* 内容用户区型（M3.1 增量，设计文档 §5.1 ui_dl 行"modal 支持 content
+     * 用户区"）：content_h>0 时面板改"标题+内容区+底部按钮"三段布局（仍居中
+     * y=110，面板高 content_h+92，content_h 上限 210 保证面板底不越页），内容
+     * 容器经 ui_ds_modal_content() 取（列表型弹层把 ui_ds_list 挂进去，如
+     * 下载历史）。底部按钮：on_ok 非空=确定+关闭，否则仅"关闭"（文本取
+     * ok_text，NULL 默认"关闭"）；点遮罩/返回键=关闭（走 on_cancel 通道）。
+     * prompt 字段非空时优先按 prompt 型。 */
+    int         content_h;
 } ui_ds_modal_cfg_t;
 
 typedef struct ui_ds_modal ui_ds_modal_t;
@@ -233,6 +245,8 @@ void ui_ds_modal_close(ui_ds_modal_t *m);    /* 幂等（重复关/已随页销�
 bool ui_ds_modal_active(ui_ds_page_t *pg);   /* 返回键/业务回调先查它 */
 /** prompt 型取输入内容（换行→空格）；非 prompt 弹窗返回 NULL */
 char *ui_ds_modal_text(ui_ds_modal_t *m, char *buf, uint32_t cap);
+/** content 型弹层取内容用户区容器（应用控件挂这里）；非 content 型返回 NULL */
+lv_obj_t *ui_ds_modal_content(ui_ds_modal_t *m);
 
 /* ---------------- 空态 / 加载态（§3.6） ---------------- */
 

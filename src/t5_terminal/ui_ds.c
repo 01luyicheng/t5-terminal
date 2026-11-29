@@ -502,7 +502,8 @@ struct ui_ds_modal {
     ui_ds_page_t *pg;
     ui_ds_modal_cfg_t cfg; /* 引用语义：字符串须静态存储 */
     lv_obj_t *scrim;
-    lv_obj_t *ta;          /* prompt 型输入框，确认型 NULL */
+    lv_obj_t *ta;          /* prompt 型输入框，确认/content 型 NULL */
+    lv_obj_t *content;     /* content 型内容用户区，其余 NULL */
 };
 
 /** modal 结构随 scrim 的 DELETE 释放；先摘 pg->modal（此时 pg 必存活） */
@@ -557,9 +558,23 @@ static void modal_ok_btn_cb(void *user_data)
 {
     ui_ds_modal_t *m = (ui_ds_modal_t *)user_data;
     void (*on_ok)(void *ud) = NULL;
+    void (*on_ok_text)(const char *text, void *ud) = NULL;
     void *ud = NULL;
+    char textbuf[96];
 
     if (NULL == m) {
+        return;
+    }
+    /* prompt 型带 on_ok_text：先取走输入文本（close 后输入框已随遮罩销毁），
+     * 再走"先关弹窗再执行业务"的统一顺序 */
+    if (NULL != m->ta && NULL != m->cfg.on_ok_text) {
+        ui_ds_textfield_text(m->ta, textbuf, sizeof(textbuf));
+        on_ok_text = m->cfg.on_ok_text;
+        ud = m->cfg.ud;
+        ui_ds_modal_close(m); /* settings 先例：先关弹窗再执行业务 */
+        if (NULL != on_ok_text) {
+            on_ok_text(textbuf, ud);
+        }
         return;
     }
     on_ok = m->cfg.on_ok; /* 先取走回调（close 后 m 已释放） */
@@ -602,8 +617,9 @@ ui_ds_modal_t *ui_ds_modal_open(ui_ds_page_t *pg, const ui_ds_modal_cfg_t *cfg)
     ui_ds_modal_t *m = NULL;
     lv_obj_t *panel = NULL;
     bool prompt = (NULL != cfg->prompt_prefill || 0 != cfg->prompt_max);
+    bool content_mode = (!prompt && cfg->content_h > 0);
     int panel_y = prompt ? 8 : 110;
-    int panel_h = prompt ? 170 : 150;
+    int panel_h = prompt ? 170 : (content_mode ? (cfg->content_h + 92) : 150);
     lv_obj_t *ok = NULL;
     lv_obj_t *cancel = NULL;
     lv_obj_t *clbl = NULL;
@@ -650,16 +666,23 @@ ui_ds_modal_t *ui_ds_modal_open(ui_ds_page_t *pg, const ui_ds_modal_cfg_t *cfg)
         if (NULL != cfg->prompt_prefill) {
             lv_textarea_set_text(m->ta, cfg->prompt_prefill);
         }
+    } else if (content_mode) {
+        /* 内容用户区型（M3.1）：标题下留整块内容区（列表弹层挂 ui_ds_list） */
+        m->content = ds_deco(panel, 10, 30, UI_MODAL_PANEL_W - 20, cfg->content_h);
     } else if (NULL != cfg->msg) {
         ds_label(panel, 10, 46, 280, cfg->msg,
                  cfg->danger ? UI_COL_ERR_TEXT : UI_COL_TEXT_MID);
     }
 
-    ok = ui_ds_btn_at(panel, 130, panel_h - 48, UI_MODAL_BTN_W,
-                      (NULL != cfg->ok_text) ? cfg->ok_text : "确定",
-                      cfg->danger ? UI_DS_BTN_DANGER : UI_DS_BTN_PRIMARY, modal_ok_btn_cb);
-    lv_obj_set_user_data(ok, m);
-    cancel = ui_ds_btn_at(panel, 210, panel_h - 48, UI_MODAL_BTN_W, "取消",
+    if (!content_mode || NULL != cfg->on_ok) {
+        ok = ui_ds_btn_at(panel, 130, panel_h - 48, UI_MODAL_BTN_W,
+                          (NULL != cfg->ok_text) ? cfg->ok_text : "确定",
+                          cfg->danger ? UI_DS_BTN_DANGER : UI_DS_BTN_PRIMARY, modal_ok_btn_cb);
+        lv_obj_set_user_data(ok, m);
+    }
+    cancel = ui_ds_btn_at(panel, 210, panel_h - 48, UI_MODAL_BTN_W,
+                          (content_mode && NULL == cfg->on_ok)
+                              ? ((NULL != cfg->ok_text) ? cfg->ok_text : "关闭") : "取消",
                           UI_DS_BTN_SECONDARY, modal_cancel_btn_cb);
     lv_obj_set_user_data(cancel, m);
     /* 取消钮不走 style 表的白字：规范=禁用灰底（UI_COL_MODAL_CANCEL）+ 白字 */
@@ -695,6 +718,11 @@ char *ui_ds_modal_text(ui_ds_modal_t *m, char *buf, uint32_t cap)
         return NULL;
     }
     return ui_ds_textfield_text(m->ta, buf, cap);
+}
+
+lv_obj_t *ui_ds_modal_content(ui_ds_modal_t *m)
+{
+    return (NULL != m) ? m->content : NULL;
 }
 
 /* =========================================================
@@ -1385,6 +1413,24 @@ void ui_ds_selftest(lv_obj_t *parent)
         PR_NOTICE("[ds-selftest] modal active=%d scrim_w=%d panel_w=%d",
                   (int)ui_ds_modal_active(pg), (int)lv_obj_get_width(scrim),
                   (int)lv_obj_get_width(panel));
+    }
+    /* modal content 型（M3.1）：内容用户区几何断言（列表弹层用，dl 历史） */
+    {
+        ui_ds_modal_cfg_t ccfg = {0};
+        ui_ds_modal_t *cm = NULL;
+        lv_obj_t *ct = NULL;
+
+        ccfg.title = "自测内容弹层";
+        ccfg.content_h = 100;
+        cm = ui_ds_modal_open(pg, &ccfg);
+        ct = ui_ds_modal_content(cm);
+
+        PR_NOTICE("[ds-selftest] modal content w=%d h=%d %s",
+                  (NULL != ct) ? (int)lv_obj_get_width(ct) : -1,
+                  (NULL != ct) ? (int)lv_obj_get_height(ct) : -1,
+                  (NULL != ct && 280 == (int)lv_obj_get_width(ct) &&
+                   100 == (int)lv_obj_get_height(ct))
+                      ? "OK" : "FAIL");
     }
     PR_NOTICE("[ds-selftest] done");
 }
