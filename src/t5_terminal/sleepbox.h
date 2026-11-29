@@ -134,7 +134,16 @@ bool sleepbox_power_busy(void);
  *  其余 false */
 bool sleepbox_power_hold(void);
 
-/** 响铃待停止（供 ui_app.c 1s 心跳可选钩子：任何页面自动弹回睡眠页） */
+/**
+ * @brief 响铃待停止只读查询（sleepbox.c 的 RING 态判定直读枚举，锁外单值
+ *        读——读侧只见旧态/新态二值，无撕裂）：
+ *        - ui_app.c 1s 心跳可选钩子用：任何页面自动弹回睡眠页；
+ *        - soak_app_tick 轮切让路也用（v0.12 审查一般项）：响铃期 soak 切页
+ *          会被心跳拽回、每秒拉锯抖动，RING 期跳过本轮轮切。
+ *        审查报告曾建议另名 sleepbox_ring_active()，与本接口判定同一 RING
+ *        态，复用既有接口、不新增重复 API（T5_SOAK_ENABLE=0 时 soak 为空
+ *        实现不引用本符号，sleepbox.c 始终编译，两形态链接均成立）。
+ */
 bool sleepbox_alarm_ring_active(void);
 
 #ifdef __cplusplus

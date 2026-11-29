@@ -26,6 +26,8 @@
 #include "key_app.h"
 #include "ui_app.h"
 #include "ui_power.h"
+#include "sleepbox.h" /* sleepbox_alarm_ring_active：响铃期轮切让路（本 tick 唯一
+                       * 用途，调用点在下方 #if 体内；=0 空实现不引用，链接无忧） */
 #include "vnc_client.h"
 #include "soak_cfg.h"
 
@@ -399,6 +401,15 @@ void soak_app_tick(void)
     int req;
 
     if (!s_page_req_pending) {
+        return;
+    }
+    /* 响铃期让路（v0.12 审查一般项）：ui_app 1s 心跳钩子正每秒把前台拽回
+     * 睡眠页，此刻照常切页会被立刻拽回——soak 切走/心跳拽回每秒拉锯、页面
+     * 抖动。丢弃本轮切页请求（巡检少切一页可接受，下轮 30min 周期照常），
+     * 响铃结束后不补切：刚停铃人还停在睡眠页，立刻切走同样突兀 */
+    if (sleepbox_alarm_ring_active()) {
+        s_page_req_pending = false;
+        PR_NOTICE("SOAK page skip (alarm ring)");
         return;
     }
     req = s_page_req;

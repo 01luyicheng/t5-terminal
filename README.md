@@ -12,20 +12,45 @@
 |---|---|---|
 | P0/P1 | 硬件摸底、串口通道、原厂固件备份、编译烧录回滚闭环 | 完成 |
 | **P2** | **LVGL 主界面 + 触摸软键盘（4 页面、数字/字母/大小写/符号输入）** | **完成（已烧录验证）** |
-| P3 | 录音 16kHz + 回放、相机拍照、TF/LittleFS 文件浏览与增删改 | 部分完成：录音/回放跑通；相机与落盘受缺件限制（见下） |
+| P3 | 录音 16kHz + 回放、相机拍照、TF/LittleFS 文件浏览与增删改 | 部分完成：录音/回放跑通；相机缺件不应答；落盘受 TF 卡判死阻塞（见硬件故障记录） |
 | P4 | SSH 客户端 + VT100/ANSI + 软键盘输入（密码/密钥认证） | **完成（已烧录验证，v0.6.2）** |
 | **P5** | **VNC/RFB 客户端（RFB 3.3/3.7/3.8，None + VNC auth，raw/copyrect，指针/键盘）** | **完成（交付基线 v0.7.9，已烧录验证）** |
+| P7 | TF 打通（巡检防抖、tf_check 体检/端到端自测/格式化救卡流程） | 代码完成 + 巡检/热插拔真机验证；端到端被 TF 卡判死阻塞，**换卡待办**（见硬件故障记录） |
+| **P8** | **应用扩展：M1 注册表重构 / M2 启动器 / v0.10 下载+番茄钟 / v0.11 备忘录+电子书+留言机 / v0.12 睡眠盒+计时器** | **编译通过 + 真机启动验证（v0.11/v0.12 镜像已烧录）；触摸交互回归待用户** |
 | P6 | 电源/电池/外壳（硬件待办，见下） | 未开始 |
+
+## v0.12 功能清单（14 应用注册表，面向使用者）
+
+界面结构：**5 个固定标签（时钟 / 终端 / 远程 / 应用 / 配置）+ 启动器"应用"页（工具/生活两组 9 格）**。
+注册表共 14 应用（`ui_app.h` 的 `UI_APP_ID_COUNT=14`），无标签的应用从启动器格子进入。
+
+| 应用 | 入口 | 一句话说明 |
+|---|---|---|
+| 时钟 | 标签 1 | 大字时间 + 天气（SNTP 对时 → HTTPS 天气接口，温度/湿度/风速/三日预报）+ 状态栏时钟 |
+| 终端 | 标签 2 | SSH 客户端（P4，40×22 VT100/ANSI） |
+| 远程 | 标签 3 | VNC/RFB 客户端（P5，16～20 fps） |
+| 应用 | 标签 4 | 启动器：分组滚动网格（工具 6 格 / 生活 3 格） |
+| 配置 | 标签 5 | Wi-Fi / SSH 等设置 |
+| 媒体 | 启动器·工具 | 录音 16kHz 与回放（P3 能力入口） |
+| 文件 | 启动器·工具 | TF/LittleFS 文件浏览与增删改 |
+| 下载 | 启动器·工具 | HTTP 局域网下载：URL 历史、进度/速率、`.part` 断点保留 |
+| 番茄钟 | 启动器·生活 | 25/5/15 分钟状态机 + 7 段数码管大倒计时 + 柱状统计（JSON 存卡） |
+| 备忘录 | 启动器·工具 | 语音备忘录：录音列表 / 回放 / 管理 |
+| 电子书 | 启动器·工具 | txt 分页阅读：快扫描页表 / 3 槽页缓存 / 断点续读 |
+| 留言机 | 启动器·生活 | 玄关语音留言：留言列表 / 录放（目录参数化） |
+| 睡眠盒 | 启动器·生活 | 床头白噪音 + 渐亮闹钟（RAMP 唤醒） |
+| 厨房计时器 | 启动器·工具 | 多路并行倒计时 + 响铃 |
 
 ## 构建与烧录
 
 ```bash
 cd src/TuyaOpen && source ./export.sh
 cd apps/t5_terminal && tos.py build
-# 产物：dist/t5_terminal_0.1.0/t5_terminal_QIO_0.1.0.bin
+# 测试开关可用环境变量覆盖：T5_SOAK_ENABLE=1 T5_NOCARD_TEST=1 T5_TF_FORMAT_ENABLE=1 ../../.venv/bin/python ../../tos.py build
+# 产物：dist/t5_terminal_0.12.0/t5_terminal_QIO_0.12.0.bin
 
-cd /home/luyicheng/Documents/Trae-CN/temp_20261107_07/t5-board
-./tools/tyutool_cli --plain write -d t5ai -p /dev/ttyACM0 -f firmware/p2_ui_v0.1.0.bin
+cd /home/luyicheng/Documents/projects/t5-board
+./tools/tyutool_cli --plain write -d t5ai -p /dev/ttyACM0 -f firmware/t5_terminal_QIO_0.12.0.bin
 ```
 
 日志口 `/dev/ttyACM1` @ **460800 8N1**；CLI/烧录口 `/dev/ttyACM0` @115200，DTR 低 250ms 再高 = 硬件复位。
@@ -42,6 +67,30 @@ P2 烧录前的可回滚副本：`firmware/pre_p2_original_dump.bin`（同一份
 
 已实测：该命令 97.2s 完成，回滚后原厂 `DuckyClaw` 正常启动，LittleFS 12 个文件原样保留。
 
+### USB 间歇断连时的分段烧录法（P7/P8 起的常态手法）
+
+板载 USB 有间歇断连问题（见硬件故障记录），整包一次烧录易在中途被打断。改用 `dd`
+把 QIO 整包按分区对齐切三段，逐段独立烧录，每段失败就地重试：
+
+```bash
+# 1) dd 切三段（偏移对齐分区表；以 v0.12 为例）
+dd if=t5_terminal_QIO_0.12.0.bin of=seg1_boot.bin bs=1 count=$((0x22000))            # 0x0      139,264 B
+dd if=t5_terminal_QIO_0.12.0.bin of=seg2_cp.bin  bs=1 skip=$((0x22000)) \
+    count=$((0x132000-0x22000))                                                      # 0x22000  1,114,112 B
+dd if=t5_terminal_QIO_0.12.0.bin of=seg3_ap.bin  bs=1 skip=$((0x132000))             # 0x132000 起到包尾（AP 段）
+
+# 2) 逐段烧录，每段独立校验，失败重试到成功
+./tools/tyutool_cli --plain write -d t5ai -p /dev/ttyACM0 -f seg1_boot.bin -s 0x0
+./tools/tyutool_cli --plain write -d t5ai -p /dev/ttyACM0 -f seg2_cp.bin  -s 0x22000
+./tools/tyutool_cli --plain write -d t5ai -p /dev/ttyACM0 -f seg3_ap.bin  -s 0x132000
+```
+
+- AP 段偏大时可再切子段（如 0x132000 / 0x261000 两子段）；重试记录见 `logs/t5_ap_flash.log`
+  （`try#1 failed → try#2 OK → AP SEGMENTS DONE`）。
+- 实例：`firmware/p9_tlsfix_seg_ap.bin`（2,083,456 B）即 v0.12 TLS 修复版的 AP 段切片，
+  分段烧录真机验证无回归（commit 05ae48e）。
+- 校验可用各段字节数 + 烧录工具回读，或整包烧完后再做一次启动日志核对（`FONT CHECK` 等）。
+
 ## flash 预算（8MB = 8,388,608 B）
 
 | 分区 | 偏移 | 容量 | 当前占用 |
@@ -49,14 +98,16 @@ P2 烧录前的可回滚副本：`firmware/pre_p2_original_dump.bin`（同一份
 | bootloader | 0x000000 | 68 KB | — |
 | tuyaboot | 0x011000 | 68 KB | — |
 | cp_app（Wi-Fi/BT/音频协处理） | 0x022000 | 1088 KB | **946 KB（86.9%）** |
-| ap_app（应用 + LVGL） | 0x132000 | 3808 KB（上限 3584 KB） | **1,544 KB（v0.7.9，含 263 KB 中文字体，余 ~2,040 KB）** |
+| ap_app（应用 + LVGL） | 0x132000 | 3808 KB（上限 3584 KB） | **2,035 KB（v0.12.0，AP 段切片实测 2,083,456 B，含 263 KB 中文字体，余 ≈1.73 MB / 46.5%）** |
 | ota | 0x4EA000 | 2940 KB | 空（OTA 暂存） |
 | ota_mgr / usr_config | 0x7C9000 / 0x7CB000 | 8 KB / 8 KB | — |
 | tuya_data（LittleFS） | 0x7CD000 | **196 KB** | 原厂 12 个文件 |
 | sys_rf / sys_net | 0x7FE000 / 0x7FF000 | 4 KB / 4 KB | — |
 
-- P3 整包 `p3_media_v0.1.4.bin` = **2,509,024 B**（含 bootloader/tuyaboot/cp/ap）。
-- 应用分区余量 ~2.65 MB。P4 的 SSH + P5 的 VNC 主要是代码，预计各占几十 KB～百 KB 级；
+- P3 整包 `p3_media_v0.1.4.bin` = **2,509,024 B**（含 bootloader/tuyaboot/cp/ap）；
+  v0.12 整包 `t5_terminal_QIO_0.12.0.bin` = **3,336,864 B**（实测文件字节数）。
+- 应用分区余量以 **P7/P8 实测数据节的 flash 占用表为准（v0.12 余 ≈1.73 MB）**；
+  旧档 ~2.65 MB（P3 期）/~2,040 KB（v0.7.9）已过时。
   **主要存储瓶颈在内部 flash**：`usr_config` 实测挂载会断言重启（见下），音频/照片只能走 TF 卡。
 
 ## P3 实测数据（v0.1.4，已烧录）
@@ -91,7 +142,7 @@ P2 烧录前的可回滚副本：`firmware/pre_p2_original_dump.bin`（同一份
 | 窗口尺寸 | **服务端 `stty size` 返回 `22 40`** | 界面固定 40×22，pty 自适应生效 |
 | 断线检测 | 远端退出后 **<3 s** 进入 ERROR | 终端页可见时按 3 s 退避自动重连 |
 | 内存 | SRAM 空闲 158,048 B；PSRAM 空闲 6,392,808 B | 终端页 + 会话运行时 |
-| 缓冲 | VT 40×22，单通道，SSH 收发缓冲各 8 KB | 应用分区余量 ~2.5 MB |
+| 缓冲 | VT 40×22，单通道，SSH 收发缓冲各 8 KB | 应用分区余量 ~2.5 MB（P4 当时口径；现值见 flash 占用更新） |
 
 ### P4 协议支持矩阵
 
@@ -117,7 +168,7 @@ P2 烧录前的可回滚副本：`firmware/pre_p2_original_dump.bin`（同一份
 
 ## P5 实测数据（v0.7.4，已烧录）
 
-VNC 页在标签栏第 5 个（`VNC`）。顶部信息条显示状态/远端分辨率/帧率/速率，
+VNC 页在标签栏第 3 个（`远程`；M2 改版前曾是第 5 个 `VNC`）。顶部信息条显示状态/远端分辨率/帧率/速率，
 右侧 `CFG` 填主机与口令，`CONN` 发起连接；画布 320×352，底部 9 个特殊键
 （`^C ^D ESC TAB < ^ v > KBD`），`KBD` 打开软键盘，按键以 X11 keysym 发给远端。
 
@@ -189,6 +240,70 @@ RDP 需要 TLS + CredSSP/NLA + `X.224`/`MCS`/`GCC` 私有 PDU 栈 + RemoteFX/NSC
 3. 烧录 `firmware/p5_vnc_v0.7.4.bin` → 复位 → 日志出现 `P5 SELFTEST PASS`。
 4. 手动使用时把 `VNC` 页 `CFG` 里的 HOST 填成 `IP:端口` 即可。
 
+## P7/P8 实测数据（v0.9～v0.12）
+
+### P7 TF 打通（代码完成，巡检/热插拔逻辑真机验证）
+
+- 巡检防抖修复（`fs_app.c`：探测失败**连续 3 次、间隔 1 s** 才判拔卡）真机验证通过：
+  日志出现 `fs_app TF removed after 3 probe fails, wait hotplug` → 回插后
+  `hotplug mount ok after=2000ms`、挂载耗时 **117～118 ms**（此前"无卡挂载超时 2,385 ms，
+  插卡后应显著缩短"的假设实测成立）。日志 `logs/p7_tf_check_dyn.log`。
+- `tf_check.c`：TF 体检（列目录+容量）、端到端自测、`T5_TF_FORMAT_ENABLE=1` 格式化救卡流程
+  已收编（编译开关照抄 `T5_SOAK_ENABLE` 惯例，见 `src/t5_terminal/CMakeLists.txt`）。
+  端到端体检因手头卡判死未跑通（`TF CHECK FAIL: root not accessible in 45s`），
+  **换卡后执行**。
+- 镜像 `firmware/p7_tf_v0.9.0_check.bin`（烧录 Flash OK 58s，commit 7755ff8）。
+
+### P8 应用扩展（v0.10～v0.12：编译通过 + 真机启动验证）
+
+v0.11/v0.12 镜像已分段烧录上板；启动日志层面页面建成、自检通过，触摸交互回归待用户。
+
+| 项 | 实测 | 来源 |
+|---|---|---|
+| 启动器 | `launcher built: 2 groups, 9 cells`（工具 6 格 + 生活 3 格；v0.11 为 7 格） | `logs/p9_tlsfix.log` / `logs/p8_v011_selftest.log` |
+| 字体自检 | `FONT CHECK: labels=212 chars=843 missing=0 (no box glyph)`（v0.11 为 208/835） | 同上 |
+| 息屏策略 | 时钟页前台 `PWR page idle override: 60s`（页面级息屏覆盖）；dim=60s bright=15、off=120s | 同上 / `logs/p8_format_v011.log` |
+| 终端页无回归 | `TERM page: canvas 320x352, 40x22 cells` | `logs/p9_tlsfix.log` |
+| 时钟页天气 | `weather page built (big font line=52)` | `logs/p8_v012_boot.log` |
+| 内存 | 启动后 `sram_free=115672 psram_free=6911320` | 同上 |
+
+### 天气全链路首次打通（SNTP → TLS → JSON，2026-11-29）
+
+`logs/p9_tlsfix.log`（v0.12 TLS 修复版，分段烧录）：
+
+1. SNTP 对时成功：`weather sntp: 1795918774 (utc)`（= 2026-11-29 10:19:34 CST）。
+2. TLS 证书钉扎 + 握手成功（修复 -0x7680 后）。
+3. JSON 解析成功：`weather ok: 2C 晴 wind=1km hum=42? days=3 off=28800s`
+   ——温度 2°C、晴、风速 1 km/h、湿度 42%（`?` 为串口转义噪声，疑为 `%`）、三日预报、UTC+8 时区。
+
+此前 v0.12 首烧的失败过程留档：`logs/p8_v012_boot.log` / `logs/p8_tls16k.log` 中
+`weather tls: handshake failed: -0x7680`，60 s 退避重试同样失败（见已知限制的真机 bug 2）。
+llm 客户端挂同款 TLS 修复重新编译，真机对话链路尚未实测（日志无 llm 记录）。
+
+### flash 占用更新（v0.12 实测）
+
+| 项 | 数值 | 口径 |
+|---|---|---|
+| QIO 整包 `t5_terminal_QIO_0.12.0.bin` | 3,336,864 B | git 收录文件实测字节数 |
+| 其中 AP 段 | 2,083,456 B | `firmware/p9_tlsfix_seg_ap.bin` 分段切片实测 |
+| AP 分区（0x132000–0x4EA000） | 3,895,296 B | 分区表推算 |
+| **AP 余量** | **≈1,811,840 B ≈1.73 MB（约 46.5%）** | 上两行相减 |
+
+> 修正：v0.7.9 时期的"占用 1,544 KB / 余 ~2,040 KB"与本档早期"P4 余 ~2.5 MB / P3 余 ~2.65 MB"
+> 均为旧估算；v0.10/M2 批次提交时的口径（3,242,784 B / 余 ~48.9%、3,225,024 B / 余 ~1.79 MB）
+> 与本表同源可复核。审查复核确认 AP 实际余量在 1.7 MB 量级——更早手记"AP 余 860 KB"的估算有误。
+
+### 开发 → 审查 → 修复 → 复审闭环（各批次统计）
+
+| 批次 | 内容 | 轮次与问题数（全部修复并复审） |
+|---|---|---|
+| wip_weather | 时钟页天气 | 自查修 8 项 → 二轮外部审查 16 项（13 代码 + 3 文档）修复复验 → P9 真机 2 bug 修复 |
+| M2 | 启动器 + 5 tab 重构 | 审查 8 项修复（commit 832c037） |
+| wip_wave2 | v0.10 下载 + 番茄钟 | 外部审查 5 项全修；拷入保真零 diff（commit 7a2ee0e） |
+| wip_wave2b | v0.11 备忘录 + 电子书 | 自查修 10 项 → 二轮审查 18 项（致命 3 / 严重 3 / 一般 5 / 建议 7）全修 |
+| wip_wave3 | v0.11 留言机 | 审查 11 项（严重 3 / 一般 5 / 建议 3）全修；v0.11 集成审查 1 项（P9.2 自清窗口） |
+| wip_wave3b | v0.12 睡眠盒 + 计时器 | 自查修 11 项 → 三轮审查 13 项全修；P8.4 五项销毁往返验证 |
+
 ## PSRAM（16MB）与内存实测
 
 - 物理 16MB PSRAM；SDK 划分 PSRAM heap **8832 KB**，其余留给帧缓冲/缓存。
@@ -213,10 +328,17 @@ RDP 需要 TLS + CredSSP/NLA + `X.224`/`MCS`/`GCC` 私有 PDU 栈 + RemoteFX/NSC
 - **内部 LittleFS 兜底做不了**：`usr_config` 只有 8 KB，挂载即 `Assert at vPortFree_cm:1739` 重启
   （证据 `logs/p3_boot_v0.1.0_assert.log`）。原计划的"无 TF 时用内部 flash"已取消，
   无卡时状态栏为 `NONE`，录音/照片只留 PSRAM 并标注未保存。
-- **无 TF 卡时启动慢 2.4 s**：`tkl_fs_mount("/sdcard")` 失败重试耗时 2,385 ms，属 SD 初始化超时，
-  插卡后应显著缩短（需实测补充）。挂载失败后按 2/4/8/16/32/60 s 退避重探，**不阻塞启动**。
+- **无 TF 卡时启动慢 2.4 s**：`tkl_fs_mount("/sdcard")` 失败重试耗时 2,385 ms，属 SD 初始化超时。
+  P7 插卡实测挂载 117～118 ms（`logs/p7_tf_check_dyn.log`），"插卡后显著缩短"实测成立；
+  无卡时仍按 2/4/8/16/32/60 s 退避重探，**不阻塞启动**。
 - **TF 卡扩展（`/sdcard/t5_term/ext.conf`）**：`wifi_ssid` / `wifi_pass` / `vnc_host` / `vnc_port` / `vnc_pass`
-  只在 KV 为空时填充；卡缺失、坏格式、热插拔都不影响启动。**本轮手头无 TF 卡，热插拔与坏格式未做真机实测**。
+  只在 KV 为空时填充；卡缺失、坏格式、热插拔都不影响启动。热插拔已真机实测（拔卡连续 3 次探测
+  失败判离、回插 2 s 重挂载成功）；坏格式案例即本次卡判死（见硬件故障记录）。
+- **TF 卡判死，存储功能整体受阻**：录音落盘 / 文件管理 / 下载 / 番茄钟统计等依赖 `/sdcard` 的功能
+  在真机上暂不可用（代码与自测链路已就绪，换卡即验证，见硬件故障记录）。
+- **触摸交互回归待用户**：v0.9～v0.12 新页面（时钟天气 / 启动器 / 下载 / 番茄钟 / 备忘录 /
+  电子书 / 留言机 / 睡眠盒 / 计时器）已随镜像真机启动（页面建成、`FONT CHECK` / `launcher built`
+  自检通过），但手指点按、软键盘、滑动等交互未做人工回归。
 - **无蜂窝模组**：`CONFIG_ENABLE_T5AI_BOARD_CELLULAR_USB` 未启用，固件内蜂窝代码为 0 行。
   "不插 SIM 卡"是默认运行形态，配置页只显示 `蜂窝: 未启用(无模组)`，不弹错、不阻塞。
 - **功耗数据只能给背光档位**：无电池、无充电芯片、无电流计，**不给 mA 估算数字**；
@@ -224,6 +346,21 @@ RDP 需要 TLS + CredSSP/NLA + `X.224`/`MCS`/`GCC` 私有 PDU 栈 + RemoteFX/NSC
 - **相机模组不应答**：GC2145 I2C 0x2C 无 ACK，预览 0 帧；代码与自动重试已就绪，硬件到位即可通过。
 - **文件管理未端到端验证**：FILES 页的新建/重命名/删除依赖真实存储，无卡时无法上板验证，
   仅有编译期与自测代码链路检查。
+
+### 两个真机 bug 记录（2026-11-29 修复，有教学价值）
+
+1. **`tal_thread_create` 不接受 NULL handle**：weather/llm 工作线程创建时传了 NULL 句柄指针，
+   `tal_thread.c:180 Para null` 静默返回——**线程从未启动，编译期无任何警告**，只有真机日志里
+   一行 `weather: thread create failed` 能看出来（证据 `logs/p8_v011_boot.log:48-49`）。
+   修复：改传真实句柄指针（`tal_thread_create(&s_thread, ...)`），修复后日志可见
+   `Thread:weather_cli Exec Start`（`logs/p8_v012_boot.log:93-95`）。
+2. **mbedtls 3.1.0 在 VERIFY_REQUIRED 且未挂 CA 链时无条件拒绝**：证书钉扎（TOFU 指纹回调）
+   场景下 `ca_chain == NULL`，握手本地直接返回 **-0x7680 = `MBEDTLS_ERR_SSL_CA_CHAIN_REQUIRED`**
+   （`src/TuyaOpen/src/libtls/mbedtls-3.1.0/include/mbedtls/ssl.h:89`）。这是**本地校验拒绝，
+   不是对端 fatal alert**——按 alert 对照表排查会走弯路，先查 ssl.h 错误码定义
+   （失败证据 `logs/p8_v012_boot.log:177`、`logs/p8_tls16k.log:183/214`）。
+   修复：weather/llm 挂模块级哑 CA 空链（永不参与 parse），TOFU 指纹校验与安全语义不变
+   （commit 05ae48e）。
 
 ## 硬件待办（明确，不在软件里假装）
 
@@ -234,10 +371,36 @@ RDP 需要 TLS + CredSSP/NLA + `X.224`/`MCS`/`GCC` 私有 PDU 栈 + RemoteFX/NSC
 | 电池 + 充电 | 必须外加：3.7V 锂电 + TP4056 或 IP5306 充电/升压模块（USB-C 5V@1A 供电现状只能桌面用） |
 | 电量计（可选） | 若要显示电量：MAX17048（I2C）或 CW2015；接入后 P6 再做 UI |
 | 外壳 | 3D 打印；单手可握目标尺寸约 150×90×20 mm |
-| TF 卡 | **缺件（实测未插卡）**：Class10 microSD；录音/拍照/文件管理的实际存储介质 |
+| TF 卡 | **判死换卡待办**：原 32GB 莹石卡已损坏（见硬件故障记录）；换普通 Class 10 microSD，
+录音/拍照/文件管理/下载的实际存储介质（换卡收编见下方指引） |
 | 摄像头模组 | **缺件/不应答**：GC2145 DVP 模组（I2C 0x2C 无 ACK，原厂固件同样报错）；
 装好后固件会自动重试，无需改代码 |
 | 散热 | 连续高负载会发热，测试按"短时、间歇"执行 |
+
+## 硬件故障记录（如实写）
+
+| 项 | 现象 | 判定 | 处置 |
+|---|---|---|---|
+| **TF 卡（32GB 莹石）** | 可挂载但随即被巡检判离（`TF removed after 3 probe fails` 循环）；格式化救卡 `mkfs rc=0`
+（cost 1,141～1,158 ms）后 FAT 区读取仍不可靠，`CMD13 SEND_STATUS err:-3902` 反复出现
+（`logs/p8_format_v011.log`、`_r2/_r3.log`） | **卡体损坏，判死**——mkfs 返回成功救不活，
+格式化工具不报错但介质已不可靠 | 待换普通 Class 10 卡（收编见下方指引） |
+| **板载 USB 间歇断连** | 烧录/运行期每 10～40 s 整树断连并循环复位；烧回 v0.8.1 对照实验复现，
+**与固件无关**，纯硬件/电源问题（commit 7755ff8） | USB 供电/连接器间歇故障 | 换线后断连频率下降
+（定性观察，未量化）；固件操作改用**分段烧录法**规避（见构建与烧录节），烧录期间不做长传输 |
+
+### TF 换卡与收编指引
+
+换普通 Class 10 卡后两条路任选其一：
+
+1. **烧"格式化救卡"镜像自动收编**：在 v0.12 树上重新编译 format 镜像——
+   `T5_TF_FORMAT_ENABLE=1 ../../.venv/bin/python ../../tos.py build`
+   （编译开关：开机 15 s 体检 → 警告 10 s → 自动 mkfs → 跑全量端到端自测）。
+2. **PC 直接格式化 FAT32 后插入**：fs_app 巡检自动挂载收编（P7 热插拔逻辑已真机验证）。
+
+镜像范例：`firmware/t5_terminal_QIO_0.11.0_format.bin`（3,270,432 B，救卡镜像）。
+**注意：它基于 v0.11 树构建（且未入库），换卡后建议按上面第 1 条在 v0.12 树重新编译 format 镜像**
+——应用代码与 tf_check 自 v0.11 起均有更新。
 
 ## 目录
 
@@ -247,10 +410,12 @@ t5-board/
 ├── FEASIBILITY_REPORT.md     硬件/协议可行性评估（P0/P1 实测）
 ├── spec.md / tasks.md        P2 规格与任务
 ├── backup/original_flash_acm0.bin   原厂 8MB 整片 dump
-├── firmware/                 各阶段镜像 + 烧录前可回滚镜像
-├── logs/                     启动日志、CLI 抓取
+├── firmware/                 各阶段镜像 + 分段烧录切片 + 烧录前可回滚镜像
+├── logs/                     启动日志、CLI 抓取（p7_/p8_/p9_ 为 v0.9～v0.12 真机日志）
 ├── tools/tyutool_cli         tyutool v3.2.10 CLI
-└── src/TuyaOpen/             SDK（apps/t5_terminal 为本次应用）
+├── src/t5_terminal/          应用源码（14 应用注册表，M1/M2 重构后）
+├── wip_weather|wave2|wave2b|wave3|wave3b/   各批次交付与审查档案（INTEGRATION/SELF_REVIEW + 源码快照）
+└── src/TuyaOpen/             SDK（不入库，见仓库收录范围）
 ```
 
 ---

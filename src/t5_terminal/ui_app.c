@@ -2054,8 +2054,12 @@ void ui_selftest(void)
         kitchen_init(); /* 幂等；若页面已建（P8 8.4 relaunch 过）模块必已 init */
         {
             KTC_TIMER_T lanes[KTC_TIMER_MAX];
-            uint32_t rec0[KTC_RECENT_N];
-            uint32_t rec1[KTC_RECENT_N];
+            /* v0.12 审查建议项：快照缓冲先清零。kitchen_recent 现行实现全量
+             * 填 KTC_RECENT_N（kitchen.c，非报告所称"只填前 n 项"），但探针
+             * (void) 忽略返回值——防御其提前 return -1 或未来改为只填 n 项时
+             * memcmp(sizeof) 读未初始化尾 */
+            uint32_t rec0[KTC_RECENT_N] = {0};
+            uint32_t rec1[KTC_RECENT_N] = {0};
             int rec0_n = 0;
             int rec1_n = 0;
 

@@ -389,10 +389,16 @@ static void __tick_cb(lv_timer_t *t)
         if (KTC_ST_RUN != ln->st) {
             continue;
         }
-        /* 用到点时刻反算剩余：timer 抖动不漂移，跨分钟/小时天然正确 */
+        /* 用到点时刻反算剩余：timer 抖动不漂移，跨分钟/小时天然正确。
+         * 入队先于 st=RING 发布（同 kitchen_start 写序纪律：数据先写、
+         * st 最后）：__ring_push 不防重，若先置 RING 后入队，跨线程读侧
+         * （P9d 探针）会见 RING 却 ring_count 不含本路；cancel 撕裂在两
+         * 写之间时 remove 落空、随后入队成幽灵铃（lane 已 IDLE 无 ack 路
+         * 径）。入队在前，见 RING 时队列必已登记，cancel 的 remove 必能
+         * 摘除 */
         if ((int32_t)(now - ln->end_ms) >= 0) {
-            ln->st = KTC_ST_RING;
             __ring_push(i);
+            ln->st = KTC_ST_RING;
             PR_NOTICE("ktc lane %d done (%s)", i, ln->name[0] ? ln->name : "-");
         }
     }
@@ -470,7 +476,12 @@ void kitchen_start(int idx, uint32_t minutes, const char *name)
         minutes = KTC_MAX_MIN;
     }
 
-    ln->st = KTC_ST_RUN;
+    /* 写序纪律（v0.12 审查一般项）：set_ms/end_ms/name 等数据字段先写，
+     * st=KTC_ST_RUN 最后写（以 st 为发布屏障）。P9d 探针自测线程调本函数
+     * 与 LVGL 线程 __tick_cb 并发：若 st 先写、end_ms 后写，tick 可读到
+     * RUN + end_ms=0（IDLE 清零残留），(now-0)>=0 恒真 → 误判到点立即转
+     * RING，探针 st 检查 FAIL 且响幽灵铃。st 发布时数据必已就绪，读侧
+     * 所见状态自洽 */
     ln->set_ms = minutes * 60000u;
     ln->end_ms = (uint32_t)tal_system_get_millisecond() + ln->set_ms;
 
@@ -485,6 +496,8 @@ void kitchen_start(int idx, uint32_t minutes, const char *name)
     }
 
     __recent_add(idx, minutes);
+
+    ln->st = KTC_ST_RUN;
 
     PR_NOTICE("ktc lane %d start %u min (%s)", idx, (unsigned)minutes,
               ln->name[0] ? ln->name : "-");

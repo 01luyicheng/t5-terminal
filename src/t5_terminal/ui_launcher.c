@@ -16,7 +16,8 @@
  * 字体：格子中文名与分组标题全部经 lv_font_cjk_16 字表核对（工具/媒体/文件
  * 为 M2 核对；v0.10 追加的 生活/下载/番茄钟 静态脚本核对通过）；
  * 图标用 LV_SYMBOL_*（FontAwesome 区段，随 montserrat 24px 字模编译进固件，
- * app_default.config 已开 24px）。
+ * 24px 来自 Fonts_Kconfig 的 CONFIG_LV_FONT_MONTSERRAT_24 default y，
+ * app_default.config 未显式列出——v0.12 审查纠正原"config 已开 24px"失实表述）。
  */
 
 #include "ui_launcher.h"
