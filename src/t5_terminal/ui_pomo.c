@@ -10,21 +10,30 @@
  * 线程约定：本文件全在 LVGL 线程；倒计时/铃声/统计在 pomo.c 工作线程，
  * UI 每 250ms 用 pomo_status() 拉快照刷新。
  *
- * 波 2a 打磨：
- * - "放弃"加二次确认弹窗（厨房"取消计时"同款卡片规范：280x120 + 边框 +
- *   双按钮）——误触即作废整轮，痛感最高的单点；
- * - 顶行 y=2 → y=8（UI_PAD_PAGE 节奏），返回键 50x24 → 60x36（触控达标），
- *   下方数码管/进度条/按钮/柱图整链下移对齐；
- * - 长休段色 0x34d399（与休息 0x4ade80 难分）→ UI_COL_ACCENT，配合
- *   "长休"文字双通道区分；全页硬编码色并入 ui_theme.h 令牌。
- * - RING 全局事件波 1 已接（pomo.c ui_notify_post），本页无需重复。
+ * M3.2 设计系统迁移（docs/design_system_v2.md §4.1 仪表型模板）：
+ * - 骨架：ui_ds_page_shell(BACK_LAUNCHER)——页头标题/返回键组件拥有；
+ *   仪表主体（7 段管/段进度条/柱图）保留手写，色值全为 ui_theme 令牌；
+ * - 按钮：ui_ds_btn_at 3 键（主钮三态 开始=PRIMARY/暂停=WARN/继续=SECONDARY、
+ *   放弃=DANGER、确认=SUCCESS），三态经 ui_ds_btn_set_text + set_style；
+ * - 放弃二次确认弹窗迁 ui_ds_modal（danger 型，遮罩/面板/按钮几何组件内定）；
+ * - 顶行状态/副行/统计行迁 ui_ds_status_line（语义色 st 枚举驱动，
+ *   §4.1 状态语义色：专注=ACCENT、休息=OK、暂停/响铃=WARN）。
+ *
+ * 保留的既有成果（一条不丢）：
+ * - RING 全局事件波 1 已接（pomo.c ui_notify_post，数据层）；
+ * - 整页 overlay 态机：空闲=点哪都开始 / RING=点哪都确认（250ms 一闪）；
+ *   迁移后 overlay 挂 shell body 垫底，页头返回键不受影响；
+ * - RING 态按钮显隐态机（主/放弃先藏，避免"可点但无效"）；
+ * - 放弃弹窗期间会话跑完进 RING 的守卫（只有 RUN 态才执行放弃）；
+ * - 息屏豁免注册（pomo_hold_screen 运行期常亮）、destroy 幂等。
  */
 
 #include "ui_pomo.h"
 #include "ui_font.h"
 #include "ui_app.h"
 #include "ui_power.h" /* 息屏豁免注册表：pomo_hold_screen 运行期常亮 */
-#include "ui_theme.h" /* 波 2a：设计令牌 */
+#include "ui_theme.h" /* 设计令牌 */
+#include "ui_ds.h"    /* M3.2：设计系统组件库 */
 
 #include "pomo.h"
 
@@ -33,13 +42,18 @@
 #include <stdio.h>
 #include <string.h>
 
-/* 数码管几何：单体 40x80，笔画厚 12，四位数 + 1 个冒号 */
+/* 数码管几何：单体 40x80，笔画厚 12，四位数 + 1 个冒号（body 内坐标） */
 #define SEG_W      40
 #define SEG_H      80
 #define DIGIT_GAP  6
 #define COLON_W    12
 #define CLOCK_X0   62
-#define CLOCK_Y0   52 /* 波 2a：顶行下移后整链顺延（原 36，phase 行让位） */
+#define CLOCK_Y0   44  /* M3.2：shell body（y44 起）内重排，原页 y52 整链平移 */
+#define BAR_Y      132 /* 段进度条 */
+#define BTN_Y      152 /* 按钮行 */
+#define TODAY_Y    200 /* 统计行 */
+#define BARS_BASE_Y 288 /* 柱图底座底边（底座顶 = 本值 - BARS_MAX_H） */
+#define BARS_LBL_Y  290 /* 柱图日期标签 */
 #define BARS_MAX_H 64
 
 /* 7 段位图：bit0=a(顶) 1=b(右上) 2=c(右下) 3=d(底) 4=e(左下) 5=f(左上) 6=g(中) */
@@ -58,16 +72,18 @@ static const lv_area_t SEG_GEO[7] = {
     {6, 34, 33, 45},  /* g: 中 */
 };
 
-static lv_obj_t *s_page = NULL;
+/* ---------- 页对象（shell 拥有根，destroy 删页根即可） ---------- */
+
+static ui_ds_page_t *s_pg = NULL;
 static lv_obj_t *s_digits[4][7] = {{0}};
 static lv_obj_t *s_colon[2] = {0};
-static lv_obj_t *s_lbl_status = NULL;
-static lv_obj_t *s_lbl_phase = NULL;
+static lv_obj_t *s_lbl_status = NULL; /* 顶行（语义色随 phase） */
+static lv_obj_t *s_lbl_phase = NULL;  /* 副行（响铃中/暂停，WARN） */
 static lv_obj_t *s_bar = NULL;
-static lv_obj_t *s_btn_main = NULL;  /* 开始/暂停/继续 复用 */
+static lv_obj_t *s_btn_main = NULL;  /* 开始/暂停/继续 复用（三态钮） */
 static lv_obj_t *s_btn_giveup = NULL;
 static lv_obj_t *s_btn_ack = NULL;
-static lv_obj_t *s_overlay = NULL;   /* 整页点击层：空闲=开始 / RING=确认 */
+static lv_obj_t *s_overlay = NULL;   /* body 整页点击层：空闲=开始 / RING=确认 */
 static lv_obj_t *s_lbl_today = NULL;
 static lv_obj_t *s_bar_fills[7] = {0};
 static lv_obj_t *s_bar_lbls[7] = {0};
@@ -76,7 +92,10 @@ static bool s_blink = false;
 static uint32_t s_tick = 0;
 static lv_timer_t *s_timer = NULL;   /* G8：刷新定时器句柄，destroy 时删除 */
 static POMO_PHASE_E s_seg_color_phase = (POMO_PHASE_E)-1;
-static lv_obj_t *s_dlg_giveup = NULL; /* 波 2a：放弃二次确认弹窗（挂 s_page） */
+
+/* 语义行动态文案缓冲（ui_ds_status_line_set 是引用语义，弹刷新窗口期须持久） */
+static char s_st_buf[64];    /* 顶行状态 */
+static char s_today_buf[96]; /* 统计行 */
 
 /* ---------- 基础控件 ---------- */
 
@@ -92,30 +111,6 @@ static lv_obj_t *label_new(lv_obj_t *parent, const char *text, uint32_t color)
     return lbl;
 }
 
-static lv_obj_t *btn_new(lv_obj_t *parent, int x, int y, int w, int h, const char *text,
-                         uint32_t bg, lv_event_cb_t cb)
-{
-    lv_obj_t *btn = lv_button_create(parent);
-
-    lv_obj_set_pos(btn, x, y);
-    lv_obj_set_size(btn, w, h);
-    lv_obj_set_style_bg_color(btn, lv_color_hex(bg), 0);
-    lv_obj_set_style_bg_color(btn, lv_color_hex(UI_COL_PRESSED), LV_STATE_PRESSED);
-    lv_obj_set_style_radius(btn, UI_RADIUS, 0);
-    lv_obj_set_style_border_width(btn, 0, 0);
-    lv_obj_set_style_shadow_width(btn, 0, 0);
-    lv_obj_set_style_pad_all(btn, 0, 0);
-
-    lv_obj_t *lbl = label_new(btn, text, 0xffffff);
-
-    lv_obj_center(lbl);
-    if (NULL != cb) {
-        lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
-    }
-
-    return btn;
-}
-
 /* 非交互容器的公共样式清理：不点亮、不接收点击（点击要透给整页 overlay） */
 static void deco_obj(lv_obj_t *obj, int w, int h, uint32_t bg, int radius)
 {
@@ -127,7 +122,7 @@ static void deco_obj(lv_obj_t *obj, int w, int h, uint32_t bg, int radius)
     lv_obj_clear_flag(obj, LV_OBJ_FLAG_CLICKABLE);
 }
 
-/* ---------- 数码管 ---------- */
+/* ---------- 数码管（仪表主体，手写保留；色值全为 ui_theme 令牌） ---------- */
 
 static void seg_rect_new(lv_obj_t *parent, lv_obj_t *out[7])
 {
@@ -179,7 +174,7 @@ static void clock_show(uint32_t sec, bool colon_on)
     seg_set_digit(s_digits[0], m / 10);
     seg_set_digit(s_digits[1], m % 10);
     seg_set_digit(s_digits[2], s / 10);
-    seg_set_digit(s_digits[3], s % 10);
+    seg_set_digit(s_digits[3], s % 60);
 
     for (int i = 0; i < 2; i++) {
         if (colon_on) {
@@ -212,51 +207,55 @@ static void refresh_bars(const POMO_STATUS_T *st)
     }
 }
 
+/* 语义色映射（§4.1：运行/专注=ACCENT、休息/完成=OK），段色与状态行共用 */
+static uint32_t phase_seg_color(POMO_PHASE_E phase)
+{
+    /* 长休与休息原 0x34d399 与休息绿难分：长休=ACCENT + "长休"文字双通道 */
+    return (POMO_PHASE_BREAK == phase) ? UI_COL_OK : UI_COL_ACCENT;
+}
+
 static void refresh(const POMO_STATUS_T *st)
 {
-    uint32_t color = UI_COL_ACCENT;
     const char *phase_txt = "专注";
 
     switch (st->phase) {
-    case POMO_PHASE_FOCUS:
-        phase_txt = "专注";
-        color = UI_COL_ACCENT;
-        break;
     case POMO_PHASE_BREAK:
         phase_txt = "休息";
-        color = UI_COL_OK; /* 0x4ade80，收编进色板 */
         break;
     case POMO_PHASE_LBREAK:
-        phase_txt = "长休"; /* 波 2a：原 0x34d399 与休息绿难分——色改浅蓝主强调
-                             * + "长休"文字，颜色/文字双通道区分 */
-        color = UI_COL_ACCENT;
+        phase_txt = "长休";
+        break;
+    default:
         break;
     }
     if (s_seg_color_phase != st->phase) {
         s_seg_color_phase = st->phase;
-        seg_set_color(color); /* 只在段切换时改色，避免每拍全量刷样式 */
+        seg_set_color(phase_seg_color(st->phase)); /* 只在段切换时改色，避免每拍全量刷样式 */
     }
 
-    /* 状态行 */
+    /* 状态行（§4.1 状态语义色：运行随 phase=ACCENT/OK、暂停=WARN、响铃=ERR） */
     if (POMO_ST_IDLE == st->st) {
-        lv_label_set_text(s_lbl_status, "点屏幕任意处 = 开始专注");
+        ui_ds_status_line_set(s_lbl_status, "点屏幕任意处 = 开始专注", UI_DS_ST_ACCENT);
     } else if (POMO_ST_RING == st->st) {
-        lv_label_set_text_fmt(s_lbl_status, "%s完成！点屏幕确认", phase_txt);
+        snprintf(s_st_buf, sizeof(s_st_buf), "%s完成！点屏幕确认", phase_txt);
+        ui_ds_status_line_set(s_lbl_status, s_st_buf, UI_DS_ST_ERR);
     } else if (st->paused) {
-        lv_label_set_text_fmt(s_lbl_status, "已暂停 · 第 %u 轮", (unsigned)(st->round + 1));
+        snprintf(s_st_buf, sizeof(s_st_buf), "已暂停 · 第 %u 轮", (unsigned)(st->round + 1));
+        ui_ds_status_line_set(s_lbl_status, s_st_buf, UI_DS_ST_WARN);
     } else {
-        lv_label_set_text_fmt(s_lbl_status, "%s中 · 第 %u / %u 轮", phase_txt,
-                              (unsigned)(st->round + 1), (unsigned)POMO_ROUNDS);
+        snprintf(s_st_buf, sizeof(s_st_buf), "%s中 · 第 %u / %u 轮", phase_txt,
+                 (unsigned)(st->round + 1), (unsigned)POMO_ROUNDS);
+        ui_ds_status_line_set(s_lbl_status, s_st_buf,
+                              (POMO_PHASE_BREAK == st->phase) ? UI_DS_ST_OK : UI_DS_ST_ACCENT);
     }
-    lv_obj_set_style_text_color(s_lbl_status, lv_color_hex(color), 0);
 
-    /* 副行 */
+    /* 副行（暂停/响铃=WARN） */
     if (POMO_ST_RING == st->st) {
-        lv_label_set_text(s_lbl_phase, "响铃中（3 声一组，响到确认为止）");
+        ui_ds_status_line_set(s_lbl_phase, "响铃中（3 声一组，响到确认为止）", UI_DS_ST_WARN);
     } else if (st->paused) {
-        lv_label_set_text(s_lbl_phase, "暂停");
+        ui_ds_status_line_set(s_lbl_phase, "暂停", UI_DS_ST_WARN);
     } else {
-        lv_label_set_text(s_lbl_phase, "");
+        ui_ds_status_line_set(s_lbl_phase, "", UI_DS_ST_WARN);
     }
 
     /* 时钟：空闲静置显示 25:00（无冒号），运行时冒号每 500ms 闪 */
@@ -275,29 +274,24 @@ static void refresh(const POMO_STATUS_T *st)
         lv_bar_set_value(s_bar, 0, LV_ANIM_OFF);
     }
 
-    /* 按钮态机：RING 态只留 确认 + 返回（主/放弃按钮先藏，避免"可点但无效"） */
-    {
-        lv_obj_t *main_lbl = lv_obj_get_child(s_btn_main, 0);
-
-        if (POMO_ST_IDLE == st->st) {
-            lv_label_set_text(main_lbl, "开始");
-            lv_obj_set_style_bg_color(s_btn_main, lv_color_hex(UI_COL_PRIMARY), 0);
-            lv_obj_add_flag(s_btn_giveup, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_add_flag(s_btn_ack, LV_OBJ_FLAG_HIDDEN);
-        } else if (POMO_ST_RING == st->st) {
-            lv_obj_add_flag(s_btn_main, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_add_flag(s_btn_giveup, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_remove_flag(s_btn_ack, LV_OBJ_FLAG_HIDDEN);
-        } else {
-            lv_obj_remove_flag(s_btn_main, LV_OBJ_FLAG_HIDDEN);
-            lv_label_set_text(main_lbl, st->paused ? "继续" : "暂停");
-            /* 继续=UI_COL_TEAL（次操作）/暂停=UI_COL_AMBER（暂停/忙碌）：
-             * 波 2c 色板补齐后收编原 0x0f766e/0xb45309 字面量 */
-            lv_obj_set_style_bg_color(s_btn_main,
-                                      lv_color_hex(st->paused ? UI_COL_TEAL : UI_COL_AMBER), 0);
-            lv_obj_remove_flag(s_btn_giveup, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_add_flag(s_btn_ack, LV_OBJ_FLAG_HIDDEN);
-        }
+    /* 按钮态机：RING 态只留 确认 + 返回（主/放弃按钮先藏，避免"可点但无效"）。
+     * 主钮三态：开始=PRIMARY / 暂停=WARN（暂停/忙碌警示）/ 继续=SECONDARY */
+    if (POMO_ST_IDLE == st->st) {
+        ui_ds_btn_set_text(s_btn_main, "开始");
+        ui_ds_btn_set_style(s_btn_main, UI_DS_BTN_PRIMARY);
+        lv_obj_add_flag(s_btn_giveup, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(s_btn_ack, LV_OBJ_FLAG_HIDDEN);
+    } else if (POMO_ST_RING == st->st) {
+        lv_obj_add_flag(s_btn_main, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(s_btn_giveup, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(s_btn_ack, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_remove_flag(s_btn_main, LV_OBJ_FLAG_HIDDEN);
+        ui_ds_btn_set_text(s_btn_main, st->paused ? "继续" : "暂停");
+        ui_ds_btn_set_style(s_btn_main,
+                            st->paused ? UI_DS_BTN_SECONDARY : UI_DS_BTN_WARN);
+        lv_obj_remove_flag(s_btn_giveup, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(s_btn_ack, LV_OBJ_FLAG_HIDDEN);
     }
 
     /* 整页 overlay：空闲与 RING 常驻（空闲=点哪都能开始，RING=点哪都算确认）；
@@ -313,16 +307,17 @@ static void refresh(const POMO_STATUS_T *st)
     if (0 == (s_tick & 0x07)) {
         if (st->stats_dirty) {
             /* 建议7：拔卡等导致统计写盘失败，明示"未落盘"，否则丢数据无感 */
-            lv_label_set_text_fmt(s_lbl_today,
-                                  "今日 %u 轮（放弃 %u）· 本周 %u 轮 · 统计未落盘（TF 卡？）",
-                                  (unsigned)st->today_ok, (unsigned)st->today_fail,
-                                  (unsigned)st->week_ok);
-            lv_obj_set_style_text_color(s_lbl_today, lv_color_hex(UI_COL_WARN), 0);
+            snprintf(s_today_buf, sizeof(s_today_buf),
+                     "今日 %u 轮（放弃 %u）· 本周 %u 轮 · 统计未落盘（TF 卡？）",
+                     (unsigned)st->today_ok, (unsigned)st->today_fail,
+                     (unsigned)st->week_ok);
+            ui_ds_status_line_set(s_lbl_today, s_today_buf, UI_DS_ST_WARN);
         } else {
-            lv_label_set_text_fmt(s_lbl_today, "今日 %u 轮（放弃 %u）· 本周 %u 轮",
-                                  (unsigned)st->today_ok, (unsigned)st->today_fail,
-                                  (unsigned)st->week_ok);
-            lv_obj_set_style_text_color(s_lbl_today, lv_color_hex(UI_COL_TEXT_MID), 0);
+            snprintf(s_today_buf, sizeof(s_today_buf),
+                     "今日 %u 轮（放弃 %u）· 本周 %u 轮",
+                     (unsigned)st->today_ok, (unsigned)st->today_fail,
+                     (unsigned)st->week_ok);
+            ui_ds_status_line_set(s_lbl_today, s_today_buf, UI_DS_ST_INFO);
         }
         refresh_bars(st);
     }
@@ -333,7 +328,7 @@ static void timer_cb(lv_timer_t *t)
     POMO_STATUS_T st;
     (void)t;
 
-    if (NULL == s_page) {
+    if (NULL == s_pg) {
         return;
     }
     s_tick++;
@@ -344,13 +339,12 @@ static void timer_cb(lv_timer_t *t)
     }
 }
 
-/* ---------- 事件 ---------- */
+/* ---------- 事件（组件回调签名 void(*)(void*)） ---------- */
 
-static void main_btn_cb(lv_event_t *e)
+static void main_btn_cb(void *user_data)
 {
-    (void)e;
-
     POMO_STATUS_T st;
+    (void)user_data;
 
     if (!pomo_status(&st)) {
         return;
@@ -363,87 +357,44 @@ static void main_btn_cb(lv_event_t *e)
     /* RING 态主按钮已隐藏；确认必须走 ack（显式按钮或整页点击） */
 }
 
-/* ---------- 放弃二次确认（波 2a，厨房"取消计时"同款卡片规范） ---------- */
+/* ---------- 放弃二次确认（danger 型 modal，M3.2 迁移） ---------- */
 
-static void dlg_giveup_close(void)
-{
-    if (NULL != s_dlg_giveup) {
-        lv_obj_del(s_dlg_giveup);
-        s_dlg_giveup = NULL;
-    }
-}
-
-static void dlg_giveup_ok_cb(lv_event_t *e)
+static void giveup_ok_cb(void *ud)
 {
     POMO_STATUS_T st;
-    (void)e;
+    (void)ud;
 
-    /* 弹窗期间会话可能自己跑完进 RING（giveup 按钮已被 refresh 藏起）：
-     * 只有运行态（含暂停，paused 是 RUN 下的标志）才执行放弃，RING 态直接
-     * 关弹窗（确认响铃走整页点击） */
+    /* 弹窗已由组件先关（on_ok 先关弹窗再执行业务）。弹窗期间会话可能自己
+     * 跑完进 RING（giveup 按钮已被 refresh 藏起）：只有运行态（含暂停，
+     * paused 是 RUN 下的标志）才执行放弃，RING 态不执行（确认响铃走整页
+     * 点击，铃优先，行为可预期） */
     if (pomo_status(&st) && POMO_ST_RUN == st.st) {
         pomo_giveup(); /* UI 已确认，数据层直接执行（厨房同款） */
     }
-    dlg_giveup_close();
 }
 
-static void dlg_giveup_no_cb(lv_event_t *e)
+/* "放弃"不再一键执行：先弹确认（误触即作废整轮，代价高）。弹窗挂 pg 根
+ * （M1 规矩，组件内定）；遮罩 CLICKABLE 吃掉下层点击，运行中本页 overlay
+ * 隐藏、遮罩外点击不误触；弹窗打开时按返回=先关弹窗（shell 统一语义） */
+static void giveup_btn_cb(void *user_data)
 {
-    (void)e;
-    dlg_giveup_close();
+    static const ui_ds_modal_cfg_t k_dlg = {
+        .title = "确认放弃本次专注？",
+        .msg = "当前进度将作废",
+        .ok_text = "放弃",
+        .danger = true, /* 危险动作红色识别（§6.2-B3） */
+        .on_ok = giveup_ok_cb,
+        .on_cancel = NULL, /* 点遮罩/取消=只关弹窗 */
+        .ud = NULL,
+    };
+
+    (void)user_data;
+    ui_ds_modal_open(s_pg, &k_dlg); /* 组件防重入：先关旧弹窗 */
 }
 
-/* "放弃"不再一键执行：先弹确认（误触即作废整轮，代价高，厨房同款）。
- * 弹窗挂 s_page（M1 规矩：按需页弹层不得挂 screen）。波 2c 对齐 UI_MODAL
- * 规范：补全屏黑 60% 遮罩层（原裸面板浮在页上、四周点击穿透），面板
- * 280 → 300（UI_MODAL_PANEL_W）。运行中本页 overlay 隐藏，点遮罩外/遮罩
- * 本身不会误触"点哪都行"层（遮罩 CLICKABLE 吃掉点击）；若弹窗期间段恰好
- * 跑完进 RING，overlay 恢复且垫底，点空白 = 确认响铃（铃优先，行为可预期） */
-static void giveup_btn_cb(lv_event_t *e)
+static void ack_btn_cb(void *user_data)
 {
-    lv_obj_t *panel = NULL;
-    lv_obj_t *lbl = NULL;
-
-    (void)e;
-    dlg_giveup_close(); /* 幂等：重复触发先关旧的 */
-
-    /* 全屏遮罩层（dlg_giveup_close 删它即整组回收） */
-    s_dlg_giveup = lv_obj_create(s_page);
-    lv_obj_remove_style_all(s_dlg_giveup);
-    lv_obj_set_pos(s_dlg_giveup, 0, 0);
-    lv_obj_set_size(s_dlg_giveup, 320, 412);
-    lv_obj_set_style_bg_color(s_dlg_giveup, lv_color_hex(0x000000), 0);
-    lv_obj_set_style_bg_opa(s_dlg_giveup, UI_MODAL_SCRIM_OPA, 0);
-    lv_obj_remove_flag(s_dlg_giveup, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_add_flag(s_dlg_giveup, LV_OBJ_FLAG_CLICKABLE); /* 吃掉下层点击 */
-
-    panel = lv_obj_create(s_dlg_giveup);
-    lv_obj_set_pos(panel, 10, 130);
-    lv_obj_set_size(panel, UI_MODAL_PANEL_W, 120);
-    lv_obj_set_style_bg_color(panel, lv_color_hex(UI_COL_CARD), 0);
-    lv_obj_set_style_radius(panel, UI_RADIUS_MODAL, 0);
-    lv_obj_set_style_border_color(panel, lv_color_hex(UI_COL_WARN), 0);
-    lv_obj_set_style_border_width(panel, 1, 0);
-    lv_obj_remove_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
-
-    lbl = label_new(panel, "确认放弃本次专注？当前进度将作废", UI_COL_WARN);
-    lv_obj_set_pos(lbl, 12, 14);
-    lv_obj_set_width(lbl, 276);
-    lv_label_set_long_mode(lbl, LV_LABEL_LONG_WRAP);
-
-    {
-        lv_obj_t *ok = btn_new(panel, 12, 70, 120, 40, "放弃", UI_COL_DANGER,
-                               dlg_giveup_ok_cb);
-
-        (void)ok;
-        (void)btn_new(panel, 148, 70, 120, 40, "继续", UI_COL_MODAL_CANCEL,
-                      dlg_giveup_no_cb);
-    }
-}
-
-static void ack_btn_cb(lv_event_t *e)
-{
-    (void)e;
+    (void)user_data;
     pomo_ack();
 }
 
@@ -463,20 +414,12 @@ static void overlay_cb(lv_event_t *e)
     }
 }
 
-static void back_btn_cb(lv_event_t *e)
-{
-    (void)e;
-    /* 不停止会话：专注盒的核心价值就是"人走了表还在走"。
-     * M2 适配：UI_PAGE_HOME 已随 5 tab 改版废弃，入口在启动器"生活"组，
-     * 返回即回启动器（ui_app_launch，与格子进入同一接口）。 */
-    ui_app_launch(UI_APP_ID_LAUNCHER);
-}
-
 /* ---------- 页面构建 ---------- */
 
 void ui_pomo_create(lv_obj_t *parent)
 {
-    s_page = parent;
+    ui_ds_page_cfg_t pcfg = {0};
+    lv_obj_t *body = NULL;
 
     (void)pomo_init(); /* 幂等：线程/铃声/统计在这里拉起 */
 
@@ -489,42 +432,43 @@ void ui_pomo_create(lv_obj_t *parent)
         PR_DEBUG("pomo power exempt already registered (or table full)");
     }
 
-    /* 整页点击层最先建（垫底）：控件后建自然压在其上，点击优先级正确；
-     * 空白区域点击落到它身上，实现"点哪都行" */
-    s_overlay = lv_obj_create(parent);
+    /* 页骨架：标题/右上返回（BACK_LAUNCHER，"返回不停止会话"——专注盒的
+     * 核心价值就是"人走了表还在走"，on_hide 由注册表链自然执行） */
+    pcfg.title = "番茄钟";
+    pcfg.back = UI_DS_BACK_LAUNCHER;
+    s_pg = ui_ds_page_shell(parent, &pcfg);
+    body = ui_ds_page_body(s_pg);
+
+    /* 整页点击层最先建（body 内垫底）：控件后建自然压在其上，点击优先级
+     * 正确；空白区域点击落到它身上，实现"点哪都行"。页头返回键在 header
+     * 层不受 overlay 影响（shell 统一返回语义） */
+    s_overlay = lv_obj_create(body);
     lv_obj_remove_style_all(s_overlay);
     lv_obj_set_pos(s_overlay, 0, 0);
-    lv_obj_set_size(s_overlay, 320, 412);
+    lv_obj_set_size(s_overlay, 320, 332);
     lv_obj_set_style_bg_color(s_overlay, lv_color_hex(UI_COL_PRIMARY), 0);
     lv_obj_set_style_bg_opa(s_overlay, LV_OPA_TRANSP, 0);
     lv_obj_add_flag(s_overlay, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(s_overlay, overlay_cb, LV_EVENT_CLICKED, NULL);
 
-    /* 顶行（波 2a：y=2 → y=8，对齐 UI_PAD_PAGE 节奏；返回键加高触控达标） */
-    s_lbl_status = label_new(parent, "点屏幕任意处 = 开始专注", UI_COL_ACCENT);
-    lv_obj_set_pos(s_lbl_status, 8, 8);
-    lv_obj_set_width(s_lbl_status, 240);
-    lv_label_set_long_mode(s_lbl_status, LV_LABEL_LONG_DOT);
+    /* 状态行/副行（语义色 st 枚举，DOT 截断） */
+    s_lbl_status = ui_ds_status_line(body, 8, 2, 304, "点屏幕任意处 = 开始专注",
+                                     UI_DS_ST_ACCENT);
+    s_lbl_phase = ui_ds_status_line(body, 8, 22, 304, "", UI_DS_ST_WARN);
 
-    btn_new(parent, 252, 0, 60, 40, "返回", UI_COL_BORDER, back_btn_cb);
-
-    s_lbl_phase = label_new(parent, "", UI_COL_WARN);
-    lv_obj_set_pos(s_lbl_phase, 8, 28);
-    lv_obj_set_width(s_lbl_phase, 240); /* 限宽避让加高后的返回键（x 方向分离） */
-    lv_label_set_long_mode(s_lbl_phase, LV_LABEL_LONG_DOT);
-
-    /* 数码管时钟：4 位数 + 冒号（第 2、3 位之间） */
+    /* 数码管时钟：4 位数 + 冒号（第 2、3 位之间）——仪表主体手写保留 */
     for (int d = 0; d < 4; d++) {
-        lv_obj_t *cell = lv_obj_create(parent);
+        lv_obj_t *cell = lv_obj_create(body);
 
         lv_obj_remove_style_all(cell);
         lv_obj_clear_flag(cell, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_set_pos(cell, CLOCK_X0 + d * (SEG_W + DIGIT_GAP) + (d >= 2 ? COLON_W : 0), CLOCK_Y0);
+        lv_obj_set_pos(cell, CLOCK_X0 + d * (SEG_W + DIGIT_GAP) + (d >= 2 ? COLON_W : 0),
+                       CLOCK_Y0);
         lv_obj_set_size(cell, SEG_W, SEG_H);
         seg_rect_new(cell, s_digits[d]);
     }
     for (int i = 0; i < 2; i++) {
-        s_colon[i] = lv_obj_create(parent);
+        s_colon[i] = lv_obj_create(body);
 
         deco_obj(s_colon[i], COLON_W - 2, COLON_W - 2, UI_COL_ACCENT, LV_RADIUS_CIRCLE);
         lv_obj_set_pos(s_colon[i], CLOCK_X0 + 2 * (SEG_W + DIGIT_GAP) + 1,
@@ -533,39 +477,38 @@ void ui_pomo_create(lv_obj_t *parent)
     }
     s_seg_color_phase = (POMO_PHASE_E)-1;
 
-    /* 段进度条（波 2a：随数码管下移） */
-    s_bar = lv_bar_create(parent);
-    lv_obj_set_pos(s_bar, 16, 140);
+    /* 段进度条 */
+    s_bar = lv_bar_create(body);
+    lv_obj_set_pos(s_bar, 16, BAR_Y);
     lv_obj_set_size(s_bar, 288, 10);
     lv_bar_set_range(s_bar, 0, 100);
     lv_bar_set_value(s_bar, 0, LV_ANIM_OFF);
     lv_obj_set_style_bg_color(s_bar, lv_color_hex(UI_COL_CARD), 0);
     lv_obj_set_style_bg_color(s_bar, lv_color_hex(UI_COL_PRIMARY), LV_PART_INDICATOR);
 
-    /* 按钮行（波 2a：下移 + 高度 38 → 40 触控达标；放弃键改危险红令牌，
-     * 确认绿波 2c 收编 UI_COL_OK_DEEP（止铃确认语义）） */
-    s_btn_main = btn_new(parent, 16, 160, 92, 40, "开始", UI_COL_PRIMARY, main_btn_cb);
-    s_btn_giveup = btn_new(parent, 114, 160, 92, 40, "放弃", UI_COL_DANGER, giveup_btn_cb);
-    s_btn_ack = btn_new(parent, 212, 160, 92, 40, "确认", UI_COL_OK_DEEP, ack_btn_cb);
+    /* 按钮行 3 键（组件化）：主钮三态（开始/暂停/继续）经 set_text+set_style、
+     * 放弃 DANGER、确认 SUCCESS（止铃确认语义） */
+    s_btn_main = ui_ds_btn_at(body, 16, BTN_Y, 92, "开始", UI_DS_BTN_PRIMARY, main_btn_cb);
+    s_btn_giveup = ui_ds_btn_at(body, 114, BTN_Y, 92, "放弃", UI_DS_BTN_DANGER,
+                                giveup_btn_cb);
+    s_btn_ack = ui_ds_btn_at(body, 212, BTN_Y, 92, "确认", UI_DS_BTN_SUCCESS, ack_btn_cb);
     lv_obj_add_flag(s_btn_giveup, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(s_btn_ack, LV_OBJ_FLAG_HIDDEN);
 
     /* 统计行。建议3：固定宽度 + DOT 截断——文字里有动态数字，不固定宽度时
      * "统计未落盘"等长文案可能把柱图区顶乱 */
-    s_lbl_today = label_new(parent, "今日 0 轮（放弃 0）· 本周 0 轮", UI_COL_TEXT_MID);
-    lv_obj_set_pos(s_lbl_today, 16, 208);
-    lv_obj_set_width(s_lbl_today, 288);
-    lv_label_set_long_mode(s_lbl_today, LV_LABEL_LONG_DOT);
+    s_lbl_today = ui_ds_status_line(body, 16, TODAY_Y, 288, "今日 0 轮（放弃 0）· 本周 0 轮",
+                                    UI_DS_ST_INFO);
 
-    /* 7 天柱图：底座 + 按值填充 + 日期标签（波 2a：整体下移 8px） */
+    /* 7 天柱图：底座 + 按值填充 + 日期标签（仪表主体手写保留） */
     for (int i = 0; i < 7; i++) {
         int x = 52 + i * 32;
 
         {
-            lv_obj_t *col = lv_obj_create(parent);
+            lv_obj_t *col = lv_obj_create(body);
 
             deco_obj(col, 24, BARS_MAX_H, UI_COL_CARD, 3);
-            lv_obj_set_pos(col, x, 304 - BARS_MAX_H);
+            lv_obj_set_pos(col, x, BARS_BASE_Y - BARS_MAX_H);
 
             s_bar_fills[i] = lv_obj_create(col);
             deco_obj(s_bar_fills[i], 24, 0, UI_COL_PRIMARY, 3);
@@ -573,28 +516,33 @@ void ui_pomo_create(lv_obj_t *parent)
             lv_obj_add_flag(s_bar_fills[i], LV_OBJ_FLAG_HIDDEN);
         }
 
-        s_bar_lbls[i] = label_new(parent, "-", UI_COL_TEXT_LO);
-        lv_obj_set_pos(s_bar_lbls[i], x, 306);
+        s_bar_lbls[i] = label_new(body, "-", UI_COL_TEXT_LO);
+        lv_obj_set_pos(s_bar_lbls[i], x, BARS_LBL_Y);
     }
 
     s_timer = lv_timer_create(timer_cb, 250, NULL);
 
-    PR_NOTICE("POMO page ready");
+    PR_NOTICE("POMO page ready (ui_ds)");
 }
 
 void ui_pomo_on_show(void)
 {
     s_visible = true;
+    /* shell 生命周期：状态行复位（本页状态展示在 body 内自绘行，shell 状态
+     * 行未用） */
+    ui_ds_page_on_show(s_pg);
 }
 
 void ui_pomo_on_hide(void)
 {
+    /* shell 生命周期：关本页弹窗（放弃确认）。会话照跑：专注盒的核心价值
+     * 就是"人离开屏幕，表还在走" */
+    ui_ds_page_on_hide(s_pg);
     s_visible = false;
-    /* 会话照跑：专注盒的核心价值就是"人离开屏幕，表还在走" */
 }
 
 /**
- * @brief G8 销毁回调：删定时器 + 清全部 static 指针（规矩见 ui_app.h 注释）
+ * @brief G8 销毁回调：删定时器 + 删页根 + 清全部 static 指针（规矩见 ui_app.h 注释）
  *
  * 定时器回调触碰本页全部控件，必须在控件销毁前摘除（同 ui_dl_destroy）。
  * 幂等；RESIDENT 阶段不会被调，转 ON_DEMAND 时把注册表 destroy 指到这里。
@@ -606,8 +554,9 @@ void ui_pomo_destroy(void)
         lv_timer_del(s_timer);
         s_timer = NULL;
     }
-    s_page = NULL;
-    s_dlg_giveup = NULL; /* 弹窗挂 s_page，随对象树连带回收，只清指针 */
+    /* 删页根即整页回收：overlay/数码管/柱图/按钮/弹窗全是 shell 根的子孙件 */
+    ui_ds_page_delete(s_pg);
+    s_pg = NULL;
     memset(s_digits, 0, sizeof(s_digits));
     s_colon[0] = NULL;
     s_colon[1] = NULL;
@@ -624,6 +573,8 @@ void ui_pomo_destroy(void)
         s_bar_lbls[i] = NULL;
     }
     s_visible = false;
+    s_blink = false;
+    s_tick = 0;
     s_seg_color_phase = (POMO_PHASE_E)-1;
     PR_NOTICE("POMO page destroyed");
 }

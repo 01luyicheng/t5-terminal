@@ -44,6 +44,13 @@
 #define UI_COL_OK_DEEP   0x15803d /* 深绿：止铃确认（响铃页"知道了/确认"按钮底） */
 #define UI_COL_BTN_TEXT  0xffffff /* 按钮白字：实底按钮上的文字色（统一取值防散值） */
 
+/* 到点/响铃仪表对色（M3.2 仪表型迁移收编：kitchen/sleep 原字面量成对取值，
+ * 只做闪烁/弹层的"警示对比"，语义上不是错误文本，不成对单用无意义） */
+#define UI_COL_RING_FLASH 0xef4444 /* 到点警示闪烁亮红：段码 RING 闪相（厨房 3 路到点） */
+#define UI_COL_RING_DIM   0x7f1d1d /* 到点警示闪烁暗红：段码 RING 灭相（与上成对） */
+#define UI_COL_ALARM_BG   0x450a0a /* 闹钟响铃弹层满幅底：暗红（睡眠盒"起床啦"层） */
+#define UI_COL_ALARM_TEXT 0xfca5a5 /* 闹钟响铃弹层大字：亮红（与底成对取值） */
+
 /* 交互态 */
 #define UI_COL_PRESSED   0x4b5f7d /* 按下态：所有可点对象 LV_STATE_PRESSED 统一底
                                    * （settings btn_new / ta 聚焦边沿用现值） */

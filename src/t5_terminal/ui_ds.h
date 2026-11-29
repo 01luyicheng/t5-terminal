@@ -99,6 +99,9 @@ typedef struct ui_ds_page ui_ds_page_t;
 ui_ds_page_t *ui_ds_page_shell(lv_obj_t *parent, const ui_ds_page_cfg_t *cfg);
 
 lv_obj_t *ui_ds_page_body(ui_ds_page_t *pg);  /* 内容区容器（应用控件挂这里） */
+/** 页根容器（320x412，M3.2 增量）：满页弹层（睡眠盒响铃弹层）挂它——与
+ * modal 遮罩同层规矩（M1"弹层只挂自身 page"），盖住 header/status/body */
+lv_obj_t *ui_ds_page_root(ui_ds_page_t *pg);
 void ui_ds_page_set_title(ui_ds_page_t *pg, const char *title); /* 动态标题 */
 /* 底部状态行（shell 拥有）：DOT 截断 + 语义色 */
 void ui_ds_page_status(ui_ds_page_t *pg, const char *text, ui_ds_st_t st);
@@ -122,13 +125,15 @@ void ui_ds_page_delete(ui_ds_page_t *pg);
 /* ---------------- 按钮 ui_ds_btn（§3.2） ---------------- */
 
 /**
- * 5 语义 style（每屏至多 1 个 PRIMARY 主操作；色值由组件内定，API 形状上
+ * 6 语义 style（每屏至多 1 个 PRIMARY 主操作；色值由组件内定，API 形状上
  * 堵死色板外颜色）：
  *   PRIMARY   UI_COL_PRIMARY 底白字（确定/主操作）
  *   SECONDARY UI_COL_BORDER  底白字（次操作/工具钮）
  *   GHOST     透明底 BORDER 描边 MID 字（返回键/弱操作）
  *   DANGER    UI_COL_DANGER  底白字（删除/放弃/重置）
  *   SUCCESS   UI_COL_OK      底白字（"在线/就绪"类强调，少用）
+ *   WARN      UI_COL_AMBER   底白字（M3.2 增量，仪表型"暂停/忙碌/取消"警示钮，
+ *             §4.1 状态语义色"暂停/待机=WARN"的按钮承载）
  */
 typedef enum {
     UI_DS_BTN_PRIMARY = 0,
@@ -136,6 +141,7 @@ typedef enum {
     UI_DS_BTN_GHOST,
     UI_DS_BTN_DANGER,
     UI_DS_BTN_SUCCESS,
+    UI_DS_BTN_WARN,
 } ui_ds_btn_style_t;
 
 /** 统一回调签名 void(*)(void *user_data)：user_data 取
@@ -153,6 +159,9 @@ lv_obj_t *ui_ds_btn_at(lv_obj_t *parent, int x, int y, int w, const char *text,
  * 替换各页手写"变灰/可点但无效"态机（pomo RING 教训） */
 void ui_ds_btn_set_enabled(lv_obj_t *btn, bool en);
 void ui_ds_btn_set_text(lv_obj_t *btn, const char *text);
+/** 运行时切 style（M3.2 增量，仪表型三态钮）：主钮"开始/暂停/继续"、单选组
+ * 选中态等按业务态切语义底色；文字色同步，禁用恢复也按新 style 取值 */
+void ui_ds_btn_set_style(lv_obj_t *btn, ui_ds_btn_style_t style);
 
 /* ---------------- 文本框 ui_ds_textfield（§3.3） ---------------- */
 
@@ -223,6 +232,12 @@ typedef struct {
      * 键盘顶 256（页内坐标）之下，不依赖键盘 show 时序——§14.4 教训内置） */
     const char *prompt_prefill;    /* 预填（重命名场景），NULL=空 */
     uint32_t    prompt_max;        /* 输入上限字节数 */
+    /* prompt 快捷词行（M3.2 增量，kitchen 命名弹窗迁移）：非 NULL 且 n>0 时
+     * 输入框下方画一行快捷词钮（点=整词填入输入框；空串词显示"无"=清空），
+     * 面板自动加高到 184（底 192，仍 < 键盘顶 256，避让不破坏）。
+     * 词数组与词串须静态存储（组件引用不拷贝） */
+    const char *const *prompt_quick;
+    int         prompt_quick_n;
     /* 内容用户区型（M3.1 增量，设计文档 §5.1 ui_dl 行"modal 支持 content
      * 用户区"）：content_h>0 时面板改"标题+内容区+底部按钮"三段布局（仍居中
      * y=110，面板高 content_h+92，content_h 上限 210 保证面板底不越页），内容

@@ -157,7 +157,7 @@ bool ui_ds_text_ok(const char *utf8)
  * 按钮（§3.2）
  * ========================================================= */
 
-/** 5 语义 style 的底/字/描边统一映射（唯一取值点，禁用恢复也走这里） */
+/** 6 语义 style 的底/字/描边统一映射（唯一取值点，禁用恢复也走这里） */
 static void ds_btn_apply_style(lv_obj_t *btn, ui_ds_btn_style_t style)
 {
     uint32_t bg = UI_COL_BORDER;
@@ -170,6 +170,7 @@ static void ds_btn_apply_style(lv_obj_t *btn, ui_ds_btn_style_t style)
     case UI_DS_BTN_GHOST:     bg = UI_COL_CARD;    fg = UI_COL_TEXT_MID; break;
     case UI_DS_BTN_DANGER:    bg = UI_COL_DANGER;  fg = UI_COL_BTN_TEXT; break;
     case UI_DS_BTN_SUCCESS:   bg = UI_COL_OK;      fg = UI_COL_BTN_TEXT; break;
+    case UI_DS_BTN_WARN:      bg = UI_COL_AMBER;   fg = UI_COL_BTN_TEXT; break;
     default: break;
     }
 
@@ -286,7 +287,24 @@ void ui_ds_btn_set_text(lv_obj_t *btn, const char *text)
     lbl = (lv_obj_get_child_cnt(btn) > 0) ? lv_obj_get_child(btn, 0) : NULL;
     if (NULL != lbl) {
         lv_label_set_text(lbl, text);
+        lv_obj_center(lbl); /* 文本宽度变化后保持居中（仪表型三态钮 2~3 字切换） */
         (void)ui_ds_text_ok(text);
+    }
+}
+
+void ui_ds_btn_set_style(lv_obj_t *btn, ui_ds_btn_style_t style)
+{
+    lv_obj_t *lbl = NULL;
+
+    if (NULL == btn) {
+        return;
+    }
+    ds_btn_apply_style(btn, style);
+    lbl = (lv_obj_get_child_cnt(btn) > 0) ? lv_obj_get_child(btn, 0) : NULL;
+    if (NULL != lbl) {
+        /* style 寄存进 label user_data（禁用恢复按新 style 取值）+ 文字色同步 */
+        lv_obj_set_user_data(lbl, (void *)(intptr_t)style);
+        lv_obj_set_style_text_color(lbl, lv_obj_get_style_text_color(btn, 0), 0);
     }
 }
 
@@ -373,6 +391,11 @@ ui_ds_page_t *ui_ds_page_shell(lv_obj_t *parent, const ui_ds_page_cfg_t *cfg)
 lv_obj_t *ui_ds_page_body(ui_ds_page_t *pg)
 {
     return (NULL != pg) ? pg->body : NULL;
+}
+
+lv_obj_t *ui_ds_page_root(ui_ds_page_t *pg)
+{
+    return (NULL != pg) ? pg->root : NULL;
 }
 
 void ui_ds_page_set_title(ui_ds_page_t *pg, const char *title)
@@ -612,14 +635,33 @@ static void modal_scrim_cb(lv_event_t *e)
     modal_cancel_exec((ui_ds_modal_t *)lv_event_get_user_data(e));
 }
 
+/* prompt 快捷词钮（M3.2，kitchen 命名弹窗迁移）：点=整词填入输入框（空串词
+ * =清空）。走 LV_EVENT 通道（user_data=m），词指针经 btn user_data 传递——
+ * ui_ds_btn 的 cb 机制占用 btn user_data 且 label user_data 已被 style 寄存，
+ * 故建钮时 cb 传 NULL 不占用，词由这里取 */
+static void modal_quick_event_cb(lv_event_t *e)
+{
+    ui_ds_modal_t *m = (ui_ds_modal_t *)lv_event_get_user_data(e);
+    const char *word = (const char *)lv_obj_get_user_data(lv_event_get_target(e));
+
+    if (NULL != m && NULL != m->ta && NULL != word) {
+        lv_textarea_set_text(m->ta, word);
+    }
+}
+
 ui_ds_modal_t *ui_ds_modal_open(ui_ds_page_t *pg, const ui_ds_modal_cfg_t *cfg)
 {
     ui_ds_modal_t *m = NULL;
     lv_obj_t *panel = NULL;
     bool prompt = (NULL != cfg->prompt_prefill || 0 != cfg->prompt_max);
+    bool quick_row = (prompt && NULL != cfg->prompt_quick && cfg->prompt_quick_n > 0);
     bool content_mode = (!prompt && cfg->content_h > 0);
     int panel_y = prompt ? 8 : 110;
-    int panel_h = prompt ? 170 : (content_mode ? (cfg->content_h + 92) : 150);
+    /* prompt 键盘避让基准：面板底 170/184 < 键盘顶 256（DS_KBD_TOP_PAGE_Y），
+     * 快捷词行占 46 加高（输入框 y34 h44 底 78，词行 y86 h40 底 126，按钮
+     * y136..176），避让余量不破坏 */
+    int panel_h = prompt ? (quick_row ? 184 : 170)
+                         : (content_mode ? (cfg->content_h + 92) : 150);
     lv_obj_t *ok = NULL;
     lv_obj_t *cancel = NULL;
     lv_obj_t *clbl = NULL;
@@ -659,12 +701,25 @@ ui_ds_modal_t *ui_ds_modal_open(ui_ds_page_t *pg, const ui_ds_modal_cfg_t *cfg)
     }
 
     if (prompt) {
-        /* 键盘避让几何写死（DS_KBD_TOP_PAGE_Y=256）：面板 y8 h170（底 178），
-         * 输入框/按钮全在键盘之上，不依赖键盘 show 时序 */
+        /* 键盘避让几何写死（DS_KBD_TOP_PAGE_Y=256）：面板 y8 h170/184（底
+         * 178/192），输入框/按钮全在键盘之上，不依赖键盘 show 时序 */
         m->ta = modal_ta_build(m, panel, 10, 34, 280, 44, cfg->prompt_prefill,
                                (0 != cfg->prompt_max) ? cfg->prompt_max : 64);
         if (NULL != cfg->prompt_prefill) {
             lv_textarea_set_text(m->ta, cfg->prompt_prefill);
+        }
+        if (quick_row) {
+            int qn = (cfg->prompt_quick_n > 6) ? 6 : cfg->prompt_quick_n;
+
+            for (int k = 0; k < qn; k++) {
+                const char *word = cfg->prompt_quick[k];
+                lv_obj_t *b = ui_ds_btn_at(panel, 8 + k * 46, 86, 42,
+                                           (NULL != word && '\0' != word[0]) ? word : "无",
+                                           UI_DS_BTN_GHOST, NULL);
+
+                lv_obj_set_user_data(b, (void *)word); /* modal_quick_event_cb 取词 */
+                lv_obj_add_event_cb(b, modal_quick_event_cb, LV_EVENT_CLICKED, m);
+            }
         }
     } else if (content_mode) {
         /* 内容用户区型（M3.1）：标题下留整块内容区（列表弹层挂 ui_ds_list） */
@@ -1369,8 +1424,8 @@ void ui_ds_selftest(lv_obj_t *parent)
     pg = ui_ds_page_shell(parent, &cfg);
     body = ui_ds_page_body(pg);
 
-    /* btn 五态：高度断言恒 40 */
-    for (int s = 0; s < 5; s++) {
+    /* btn 六态：高度断言恒 40 */
+    for (int s = 0; s < 6; s++) {
         lv_obj_t *b = ui_ds_btn_at(body, x, y, 88, "按钮", (ui_ds_btn_style_t)s, NULL);
         int32_t h = lv_obj_get_height(b);
 

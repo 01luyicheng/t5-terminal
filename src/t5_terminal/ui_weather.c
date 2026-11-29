@@ -20,13 +20,21 @@
  * ui_power_set_idle_min(1) 写 KV 的副作用（INTEGRATION.md §5 的升级 diff）。
  * ui_power 的豁免机制（录音中/VNC 会话中不息屏）在 ui_power_tick 内部生效，
  * 对本页透明。
+ *
+ * M3.2 令牌收编（设计文档 §5.1 ui_weather 行，RESIDENT 特例样板）：本页是
+ * tab 页（无返回键、有 60s 息屏覆盖），不接 shell/组件、不改结构——只删
+ * 自立 WUI_COL_* 宏、色值并入 ui_theme 令牌。散值收敛：太阳黄 0xfbbf24=
+ * UI_COL_WARN、云灰 0x94a3b8=TEXT_MID、雪/正文 0xe5e7eb=TEXT_HI、
+ * 弱提示 0x64748b=TEXT_LO、底 0x0b111a=BG；雨滴浅蓝 0x60a5fa 并入
+ * UI_COL_ACCENT（0x7dd3fc，同"0x38bdf8/0x93c5fd 散值并入"口径）。大字/
+ * 简报/状态行/M3.2b 三天分色（高=WARN 低=ACCENT）与现象文字全部保留。
  */
 
 #include "ui_weather.h"
 
 #include "weather_client.h"
 #include "ui_font.h"
-#include "ui_theme.h" /* 波 2b：设计令牌（高低温分色/底部行口径） */
+#include "ui_theme.h" /* M3.2：唯一色值来源（WUI_COL_* 宏已删，令牌收编） */
 #include "ui_power.h"
 #include "net_app.h"
 
@@ -53,13 +61,6 @@
 #define WUI_PAGE_H 412 /* 内容区高：480 - 状态栏28 - 标签栏40 */
 
 #define WUI_ICON_SIZE 48
-#define WUI_COL_BG    0x0b111a
-#define WUI_COL_SUN   0xfbbf24
-#define WUI_COL_CLOUD 0x94a3b8
-#define WUI_COL_RAIN  0x60a5fa
-#define WUI_COL_SNOW  0xe5e7eb
-#define WUI_COL_TEXT  0xe5e7eb
-#define WUI_COL_DIM   0x64748b
 
 #define WUI_REFRESH_AGE_MS (35U * 60U * 1000U) /* 数据比这更旧，进页面就要求刷新 */
 #define WUI_FORCE_GAP_MS   (30U * 1000U)       /* force 请求 30s 最小间隔（防反复切页插队） */
@@ -213,10 +214,10 @@ static void __draw_sun(lv_obj_t *cv, int cx, int cy, int r)
     int i;
     int t;
 
-    __disc(cv, cx, cy, r, WUI_COL_SUN);
+    __disc(cv, cx, cy, r, UI_COL_WARN);
     for (i = 0; i < 8; i++) {
         for (t = r + 2; t <= r + 5; t++) {
-            __px(cv, cx + dir[i][0] * t, cy + dir[i][1] * t, WUI_COL_SUN);
+            __px(cv, cx + dir[i][0] * t, cy + dir[i][1] * t, UI_COL_WARN);
         }
     }
 }
@@ -226,12 +227,12 @@ static void __draw_cloud(lv_obj_t *cv, int dx, int dy)
 {
     int x;
 
-    __disc_clip(cv, 18 + dx, 24 + dy, 9, 32 + dy, WUI_COL_CLOUD);
-    __disc_clip(cv, 28 + dx, 22 + dy, 10, 32 + dy, WUI_COL_CLOUD);
-    __disc_clip(cv, 23 + dx, 17 + dy, 8, 32 + dy, WUI_COL_CLOUD);
+    __disc_clip(cv, 18 + dx, 24 + dy, 9, 32 + dy, UI_COL_TEXT_MID);
+    __disc_clip(cv, 28 + dx, 22 + dy, 10, 32 + dy, UI_COL_TEXT_MID);
+    __disc_clip(cv, 23 + dx, 17 + dy, 8, 32 + dy, UI_COL_TEXT_MID);
     for (x = 9 + dx; x <= 38 + dx; x++) {
         for (int y = 26 + dy; y <= 32 + dy; y++) {
-            __px(cv, x, y, WUI_COL_CLOUD);
+            __px(cv, x, y, UI_COL_TEXT_MID);
         }
     }
 }
@@ -245,7 +246,7 @@ static void __draw_rain(lv_obj_t *cv)
         int x0 = 15 + i * 8;
 
         for (t = 0; t < 8; t++) {
-            __px(cv, x0 + t / 2, 34 + t, WUI_COL_RAIN);
+            __px(cv, x0 + t / 2, 34 + t, UI_COL_ACCENT);
         }
     }
 }
@@ -255,9 +256,9 @@ static void __draw_snow(lv_obj_t *cv)
     int i;
 
     for (i = 0; i < 4; i++) {
-        __px(cv, 14 + i * 7, 36, WUI_COL_SNOW);
-        __px(cv, 14 + i * 7, 40, WUI_COL_SNOW);
-        __px(cv, 17 + i * 7, 38, WUI_COL_SNOW);
+        __px(cv, 14 + i * 7, 36, UI_COL_TEXT_HI);
+        __px(cv, 14 + i * 7, 40, UI_COL_TEXT_HI);
+        __px(cv, 17 + i * 7, 38, UI_COL_TEXT_HI);
     }
 }
 
@@ -267,16 +268,16 @@ static void __draw_bolt(lv_obj_t *cv)
     int i;
 
     for (i = 0; i <= 8; i++) {
-        __px(cv, 24 - i / 2, 32 + i, WUI_COL_SUN);
-        __px(cv, 25 - i / 2, 32 + i, WUI_COL_SUN);
+        __px(cv, 24 - i / 2, 32 + i, UI_COL_WARN);
+        __px(cv, 25 - i / 2, 32 + i, UI_COL_WARN);
     }
     for (i = 0; i <= 5; i++) {
-        __px(cv, 19 + i, 40, WUI_COL_SUN);
-        __px(cv, 19 + i, 41, WUI_COL_SUN);
+        __px(cv, 19 + i, 40, UI_COL_WARN);
+        __px(cv, 19 + i, 41, UI_COL_WARN);
     }
     for (i = 0; i <= 6; i++) {
-        __px(cv, 24 - i / 2, 41 + i, WUI_COL_SUN);
-        __px(cv, 25 - i / 2, 41 + i, WUI_COL_SUN);
+        __px(cv, 24 - i / 2, 41 + i, UI_COL_WARN);
+        __px(cv, 25 - i / 2, 41 + i, UI_COL_WARN);
     }
 }
 
@@ -315,7 +316,7 @@ static void __icon_draw(int code)
     /* 全画布重画：set_px 天然按 LVGL 内部格式落盘，不关心 RGB565 字节序 */
     for (y = 0; y < WUI_ICON_SIZE; y++) {
         for (x = 0; x < WUI_ICON_SIZE; x++) {
-            __px(s_canvas, x, y, WUI_COL_BG);
+            __px(s_canvas, x, y, UI_COL_BG);
         }
     }
 
@@ -330,9 +331,9 @@ static void __icon_draw(int code)
     case WICON_FOG:
         __draw_cloud(s_canvas, 0, -6);
         for (x = 12; x <= 36; x++) {
-            __px(s_canvas, x, 34, WUI_COL_CLOUD);
-            __px(s_canvas, x, 38, WUI_COL_CLOUD);
-            __px(s_canvas, x, 42, WUI_COL_CLOUD);
+            __px(s_canvas, x, 34, UI_COL_TEXT_MID);
+            __px(s_canvas, x, 38, UI_COL_TEXT_MID);
+            __px(s_canvas, x, 42, UI_COL_TEXT_MID);
         }
         break;
     case WICON_RAIN:
@@ -615,11 +616,11 @@ lv_obj_t *ui_weather_create(lv_obj_t *parent)
     int i = 0;
 
     /* 时间大字：居中 */
-    s_lbl_time = __label(page, "--:--", WUI_FONT_BIG, WUI_COL_TEXT);
+    s_lbl_time = __label(page, "--:--", WUI_FONT_BIG, UI_COL_TEXT_HI);
     lv_obj_align(s_lbl_time, LV_ALIGN_TOP_MID, 0, 4);
 
     /* 日期行 */
-    s_lbl_date = __label(page, "时间未同步", &lv_font_cjk_16, WUI_COL_DIM);
+    s_lbl_date = __label(page, "时间未同步", &lv_font_cjk_16, UI_COL_TEXT_LO);
     lv_obj_align(s_lbl_date, LV_ALIGN_TOP_MID, 0, 4 + WUI_BIG_LINE + 4);
 
     /* 图标 canvas：48x48 RGB565，buffer 常驻 PSRAM（4.5KB） */
@@ -643,19 +644,19 @@ lv_obj_t *ui_weather_create(lv_obj_t *parent)
 
     /* 温度大字 + 单位（波 2b 字表结论：lv_font_cjk_16 的 --symbols 不含
      * U+00B0（°），"°C" 无法显示——保留"度"并在此注明） */
-    s_lbl_temp = __label(page, "--", WUI_FONT_BIG, WUI_COL_TEXT);
+    s_lbl_temp = __label(page, "--", WUI_FONT_BIG, UI_COL_TEXT_HI);
     lv_obj_set_pos(s_lbl_temp, 104, 92);
     lv_obj_set_width(s_lbl_temp, 140);
     lv_label_set_long_mode(s_lbl_temp, LV_LABEL_LONG_DOT);
 
     {
-        lv_obj_t *unit = __label(page, "度", &lv_font_cjk_16, WUI_COL_DIM);
+        lv_obj_t *unit = __label(page, "度", &lv_font_cjk_16, UI_COL_TEXT_LO);
 
         lv_obj_set_pos(unit, 248, 92 + WUI_BIG_LINE - 16);
     }
 
     /* 描述 + 风速湿度行 */
-    s_lbl_cond = __label(page, "等待数据…", &lv_font_cjk_16, WUI_COL_TEXT);
+    s_lbl_cond = __label(page, "等待数据…", &lv_font_cjk_16, UI_COL_TEXT_HI);
     lv_obj_set_pos(s_lbl_cond, 104, 92 + WUI_BIG_LINE + 8);
     lv_obj_set_width(s_lbl_cond, 204);
     lv_label_set_long_mode(s_lbl_cond, LV_LABEL_LONG_DOT);
@@ -664,13 +665,13 @@ lv_obj_t *ui_weather_create(lv_obj_t *parent)
     for (i = 0; i < 3; i++) {
         int x = 8 + i * 104;
 
-        s_lbl_fc[i] = __label(page, "-", &lv_font_cjk_16, WUI_COL_TEXT);
+        s_lbl_fc[i] = __label(page, "-", &lv_font_cjk_16, UI_COL_TEXT_HI);
         lv_obj_set_pos(s_lbl_fc[i], x, 200);
         lv_obj_set_width(s_lbl_fc[i], 100);
         lv_label_set_long_mode(s_lbl_fc[i], LV_LABEL_LONG_DOT);
         lv_obj_set_style_text_align(s_lbl_fc[i], LV_TEXT_ALIGN_CENTER, 0);
 
-        s_lbl_fc_desc[i] = __label(page, "-", &lv_font_cjk_16, WUI_COL_TEXT);
+        s_lbl_fc_desc[i] = __label(page, "-", &lv_font_cjk_16, UI_COL_TEXT_HI);
         lv_obj_set_pos(s_lbl_fc_desc[i], x, 222);
         lv_obj_set_width(s_lbl_fc_desc[i], 100);
         lv_label_set_long_mode(s_lbl_fc_desc[i], LV_LABEL_LONG_DOT);
@@ -690,7 +691,7 @@ lv_obj_t *ui_weather_create(lv_obj_t *parent)
     }
 
     /* 状态行：页底（波 2b：y 388→380、x 12→8，对齐他页底部行口径） */
-    s_lbl_status = __label(page, "等待数据…", &lv_font_cjk_16, WUI_COL_DIM);
+    s_lbl_status = __label(page, "等待数据…", &lv_font_cjk_16, UI_COL_TEXT_LO);
     lv_obj_set_pos(s_lbl_status, 8, 380);
     lv_obj_set_width(s_lbl_status, 304);
     lv_label_set_long_mode(s_lbl_status, LV_LABEL_LONG_DOT);
