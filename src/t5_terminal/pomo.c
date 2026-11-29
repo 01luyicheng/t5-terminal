@@ -19,7 +19,7 @@
 #include "sleepbox.h"
 
 #include "cJSON.h"
-#include "tal_fs.h"
+#include "fs_posix_shim.h"
 
 #include <stdio.h>
 #include <string.h>

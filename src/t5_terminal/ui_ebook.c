@@ -27,7 +27,7 @@
 #include "fs_app.h"
 
 #include "tal_api.h"
-#include "tal_fs.h"
+#include "fs_posix_shim.h"
 
 #include <stdio.h>
 #include <string.h>

@@ -50,7 +50,7 @@
 #include "vt.h"
 
 #include "tal_api.h"
-#include "tal_fs.h"
+#include "fs_posix_shim.h"
 #include "tkl_fs.h" /* W2 探针：tkl_fs_mkdir_r 建 dl 目录 */
 #include "lv_vendor.h"
 

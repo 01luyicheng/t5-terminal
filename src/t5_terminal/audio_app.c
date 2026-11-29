@@ -9,7 +9,7 @@
 #include "audio_app.h"
 #include "fs_app.h"
 #include "tal_api.h"
-#include "tal_fs.h"
+#include "fs_posix_shim.h"
 #include "tdl_audio_manage.h"
 
 #include <stdio.h>

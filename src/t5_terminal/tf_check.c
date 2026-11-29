@@ -15,7 +15,7 @@
 #include "tf_check.h"
 #include "fs_app.h"
 #include "audio_app.h"
-#include "tal_fs.h"
+#include "fs_posix_shim.h"
 #include "tkl_fs.h"
 
 #include <stdio.h>

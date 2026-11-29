@@ -17,7 +17,7 @@
 #include "ebook.h"
 #include "fs_app.h"
 
-#include "tal_fs.h"
+#include "fs_posix_shim.h"
 
 #include <stdio.h>
 #include <stdlib.h>

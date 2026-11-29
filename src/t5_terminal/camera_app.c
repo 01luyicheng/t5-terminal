@@ -10,7 +10,7 @@
 #include "camera_app.h"
 #include "fs_app.h"
 #include "tal_api.h"
-#include "tal_fs.h"
+#include "fs_posix_shim.h"
 #include "tdl_camera_manage.h"
 #include "tal_image_yuv422_to_rgb.h"
 

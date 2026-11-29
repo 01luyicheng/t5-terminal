@@ -13,7 +13,7 @@
 #include "http_dl.h"
 #include "net_app.h"
 #include "fs_app.h" /* G5：fs_app_storage() 区分拔卡/未挂载与卡满，给不同文案 */
-#include "tal_fs.h"
+#include "fs_posix_shim.h"
 #include "tkl_fs.h" /* tkl_fs_mkdir_r：一次建 /sdcard/t5_term/dl 整条路径 */
 
 #include <ctype.h>
