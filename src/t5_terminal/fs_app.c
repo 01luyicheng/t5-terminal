@@ -714,7 +714,12 @@ int fs_app_copy(const char *dir, const char *name, char *out_name, size_t out_le
 int fs_app_eject(void)
 {
     if (FS_APP_STORAGE_TF != s_storage) {
-        return -1;
+        /* 未挂载（含 removed 状态）也接受：eject 的本质是"暂停巡检"，
+         * mkfs 在设备层操作不依赖 mount 状态——坏卡的挂载窗口只有 2s，
+         * 格式化救卡流程不能等挂载窗口（tf_check 格式化路径依赖此语义） */
+        s_ejected = true;
+        PR_WARN("fs_app eject: not mounted, pause watch only");
+        return 0;
     }
 
     /* 先置标志，避免巡检线程在卸载后立刻又挂回去 */

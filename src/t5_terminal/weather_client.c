@@ -19,6 +19,7 @@
 
 #include "cJSON.h"
 #include "mbedtls/ctr_drbg.h"
+#include "mbedtls/debug.h"
 #include "mbedtls/entropy.h"
 #include "mbedtls/net_sockets.h"
 #include "mbedtls/sha256.h"
@@ -79,6 +80,8 @@ static volatile bool s_quit = false;      /* 退出标志：置位后线程只�
 static volatile bool s_force = false;     /* 外部请求尽快刷一次 */
 static bool s_inited = false;
 static bool s_thread_ok = false;
+static THREAD_HANDLE s_thrd = NULL; /* tal_thread_create 不接受 NULL handle（返回
+                                     * OPRT_INVALID_PARM）——v0.11 真机首次暴露 */
 
 static bool s_time_ok = false;            /* SNTP 对过时（失败后仍为真：旧对时结果继续可用） */
 static uint32_t s_sntp_last_try_ms = 0;
@@ -97,6 +100,16 @@ static bool s_pin_mismatch = false;
 static mbedtls_entropy_context s_entropy;
 static mbedtls_ctr_drbg_context s_drbg;
 static bool s_rng_ok = false;
+
+/* 哑 CA 链（永不 parse 任何证书）。why 必须存在：mbedtls 3.1.0 的
+ * ssl_parse_certificate_verify（library/ssl_tls.c）在 authmode==VERIFY_REQUIRED
+ * 且 conf->ca_chain==NULL 时无条件返回 MBEDTLS_ERR_SSL_CA_CHAIN_REQUIRED
+ * （-0x7680，注意它不是 fatal alert，-0x7780 才是）——本模块信任判断完全由
+ * __verify_cb 的 TOFU 指纹承担，链上 flags 由回调清空后 x509 验证返回 0，
+ * 该检查却仍以"没有 CA 链"报错，此前所有握手（2048/4096/16K 缓冲）都倒在这
+ * 一行。挂一个空链仅满足引擎的前置检查：空链构建结果为 NOT_TRUSTED，
+ * __verify_cb 清 flags 后整体返回 0，行为与原 TOFU 语义一致 */
+static mbedtls_x509_crt s_dummy_ca;
 
 /* ---------- 小工具 ---------- */
 
@@ -376,6 +389,16 @@ static void __sha256_hex(const uint8_t *buf, size_t len, char *out)
     out[64] = '\0';
 }
 
+/* mbedtls 内部调试输出（threshold 3）：直接透传到日志，仅握手期产生几十行。
+ * debug.h 在 MBEDTLS_DEBUG_C（ENABLE_MBEDTLS_DEBUG=1，tuya_kconfig.h:215 经
+ * tuya_tls_config.h 合成生效）下才有函数声明，勿删 include */
+static void __mbedtls_dbg(void *ctx, int level, const char *file, int line, const char *str)
+{
+    (void)ctx;
+    (void)level;
+    PR_DEBUG_RAW("%s:%04d: %s", file, line, str);
+}
+
 /**
  * @brief TOFU 证书校验：首次记录指纹（KV weather_pin），之后只接受同一指纹
  *
@@ -446,8 +469,17 @@ static bool __tls_handshake(WEATHER_CONN_T *c, uint32_t deadline)
         return false;
     }
     mbedtls_ssl_conf_authmode(&c->conf, MBEDTLS_SSL_VERIFY_REQUIRED);
+    /* fix(-0x7680)：VERIFY_REQUIRED 必须挂 CA 链——mbedtls 3.1.0
+     * ssl_parse_certificate_verify 在 ca_chain==NULL 时返回
+     * MBEDTLS_ERR_SSL_CA_CHAIN_REQUIRED，证书处理得再对也过不去。
+     * 挂空链后 x509 结果为 NOT_TRUSTED，由 __verify_cb 清 flags 放行（TOFU）；
+     * 指纹不符时回调返回 X509_CERT_VERIFY_FAILED，REQUIRED 下握手照样失败，
+     * 安全语义与修复前设计完全一致 */
+    mbedtls_ssl_conf_ca_chain(&c->conf, &s_dummy_ca, NULL);
     mbedtls_ssl_conf_verify(&c->conf, __verify_cb, NULL);
     mbedtls_ssl_conf_rng(&c->conf, mbedtls_ctr_drbg_random, &s_drbg);
+    mbedtls_ssl_conf_dbg(&c->conf, __mbedtls_dbg, NULL);
+    mbedtls_debug_set_threshold(3); /* 仅握手期输出，例行刷新 30min 一次可忽略 */
 
     if (0 != mbedtls_ssl_setup(&c->ssl, &c->conf)) {
         return false;
@@ -845,6 +877,7 @@ static void __fetch_once(char *note, int note_len)
             snprintf(note, note_len, "随机源失败");
             goto __cleanup;
         }
+        mbedtls_x509_crt_init(&s_dummy_ca); /* 哑 CA 链：见其声明处注释 */
         s_rng_ok = true;
     }
 
@@ -1082,7 +1115,7 @@ void weather_client_init(void)
     thrd_cfg.thrdname = "weather_cli";
     thrd_cfg.psram_mode = 1; /* PSRAM 栈：8KB 不占内部 SRAM（同 llm/selftest 线程写法） */
 
-    if (OPRT_OK != tal_thread_create_and_start(NULL, NULL, NULL, __weather_thread, NULL,
+    if (OPRT_OK != tal_thread_create_and_start(&s_thrd, NULL, NULL, __weather_thread, NULL,
                                                &thrd_cfg)) {
         PR_ERR("weather: thread create failed");
         /* 线程没起来就没有并发方，锁全部回收、指针清空，init 可安全重试 */

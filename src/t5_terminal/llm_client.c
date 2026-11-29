@@ -70,6 +70,8 @@ static char s_note[LLM_NOTE_MAX + 1];
 static MUTEX_HANDLE s_lock = NULL;
 static SEM_HANDLE s_sem = NULL;
 static bool s_thread_ok = false;
+static THREAD_HANDLE s_thrd = NULL; /* tal_thread_create 不接受 NULL handle（返回
+                                     * OPRT_INVALID_PARM）——v0.11 真机首次暴露 */
 static bool s_inited = false;
 static volatile bool s_abort = false;
 
@@ -89,6 +91,17 @@ static bool s_pin_mismatch = false;
 static mbedtls_entropy_context s_entropy;
 static mbedtls_ctr_drbg_context s_drbg;
 static bool s_rng_ok = false;
+
+/* 哑 CA 链（永不 parse 任何证书）。why 必须存在：mbedtls 3.1.0 的
+ * ssl_parse_certificate_verify（library/ssl_tls.c）在 authmode==VERIFY_REQUIRED
+ * 且 conf->ca_chain==NULL 时无条件返回 MBEDTLS_ERR_SSL_CA_CHAIN_REQUIRED
+ * （-0x7680，注意它不是 fatal alert，-0x7780 才是）——本模块信任判断完全由
+ * __verify_cb 的 TOFU 指纹承担，链上 flags 由回调清空后 x509 验证返回 0，
+ * 该检查却仍以"没有 CA 链"报错，所有握手都倒在这一行。挂一个空链仅满足
+ * 引擎的前置检查：空链构建结果为 NOT_TRUSTED，__verify_cb 清 flags 后整体
+ * 返回 0，行为与原 TOFU 语义一致。s_rng_ok 守卫下只 init 一次，重连/abort
+ * 不重复触碰 */
+static mbedtls_x509_crt s_dummy_ca;
 
 /* ---------- 小工具 ---------- */
 
@@ -394,6 +407,13 @@ static bool __tls_handshake(LLM_CONN_T *c, const char *host, uint32_t deadline)
         return false;
     }
     mbedtls_ssl_conf_authmode(&c->conf, MBEDTLS_SSL_VERIFY_REQUIRED);
+    /* fix(-0x7680)：VERIFY_REQUIRED 必须挂 CA 链——mbedtls 3.1.0
+     * ssl_parse_certificate_verify 在 ca_chain==NULL 时返回
+     * MBEDTLS_ERR_SSL_CA_CHAIN_REQUIRED，证书处理得再对也过不去。
+     * 挂空链后 x509 结果为 NOT_TRUSTED，由 __verify_cb 清 flags 放行（TOFU）；
+     * 指纹不符时回调返回 X509_CERT_VERIFY_FAILED，REQUIRED 下握手照样失败，
+     * 安全语义与修复前设计完全一致 */
+    mbedtls_ssl_conf_ca_chain(&c->conf, &s_dummy_ca, NULL);
     mbedtls_ssl_conf_verify(&c->conf, __verify_cb, NULL);
     mbedtls_ssl_conf_rng(&c->conf, mbedtls_ctr_drbg_random, &s_drbg);
 
@@ -892,6 +912,7 @@ static void __job_run(void)
             s_state = LLM_ERROR;
             return;
         }
+        mbedtls_x509_crt_init(&s_dummy_ca); /* 哑 CA 链：见其声明处注释 */
         s_rng_ok = true;
     }
 
@@ -1136,7 +1157,7 @@ static bool __ensure_inited(void)
     thrd_cfg.thrdname = "llm_cli";
     thrd_cfg.psram_mode = 1;
 
-    if (OPRT_OK != tal_thread_create_and_start(NULL, NULL, NULL, __llm_thread, NULL, &thrd_cfg)) {
+    if (OPRT_OK != tal_thread_create_and_start(&s_thrd, NULL, NULL, __llm_thread, NULL, &thrd_cfg)) {
         PR_ERR("llm thread create failed");
         return false;
     }

@@ -1,12 +1,13 @@
 /**
  * @file ui_app.h
  * @brief M2 主界面：状态栏 / 5 固定标签栏 / 应用注册表 / 自测
- * （v0.10：注册表 9 应用 = 7 RESIDENT + 2 ON_DEMAND（下载/番茄钟））
+ * （v0.12：注册表 14 应用 = 7 RESIDENT + 7 ON_DEMAND（下载/番茄钟/备忘录/
+ *   电子书/留言机/睡眠盒/厨房计时器，尾部两批 wip_wave3b））
  *
  * M1 重构：页面管理由硬编码 if 链改为 s_apps[] 注册表；close 走"请求-执行"
  * （任意线程置标志，1s 心跳在 LVGL 线程执行 hide/destroy）。
  *
- * M2 收敛（本批次）：
+ * M2 收敛：
  *   - 标签栏固定 5 个 tab：时钟 / 终端 / 远程 / 应用 / 配置（tab 页容器只有 5 个）；
  *   - 原 HOME 换壳为时钟页（天气时钟，见 ui_weather.c）；媒体、文件降级为启动器
  *     格子入口，但对象保持 RESIDENT 常驻——相机 YUV 双缓冲 230KB 等大块内存的
@@ -21,7 +22,8 @@
  *   - ui_app_switch_page() 只吃 tab 索引（tab 点击/soak 轮切）；
  *     ui_app_launch() 只吃注册表 id（启动器/自测/程序化入口）。
  *
- * 按需应用生命周期规矩（v0.10 起 DL/POMO 首批注册 ON_DEMAND）：
+ * 按需应用生命周期规矩（v0.10 DL/POMO 首批注册 ON_DEMAND，v0.11 追加
+ * MEMO/BOOK/NOTE 三项，v0.12 追加 SLEEP/KITCHEN 两项）：
  *   __app_ensure_built 建到独立内容容器（不占 tab 槽）；close 走请求-执行；
  *   destroy 回调幂等/static 置 NULL/禁长阻塞（见 ui_app_desc_t 注释）。
  */
@@ -56,8 +58,9 @@ extern "C" {
  * 注册表 id。与 tab 的关系：CLOCK/TERM/VNC/LAUNCHER/SETTINGS 5 个 RESIDENT
  * 各占用一个固定 tab（desc.legacy_page = tab 索引）；MEDIA/FILES 2 个 RESIDENT
  * 无 tab（desc.legacy_page = -1），由启动器格子经 ui_app_launch 进入。
- * v0.10 追加（尾部追加，不动既有值）：DL/POMO 2 个 ON_DEMAND，同走 -1
- * （无 tab，launch 建、close 销毁），入口在启动器"工具"/"生活"组格子。
+ * v0.10 追加：DL/POMO 2 个 ON_DEMAND；v0.11 尾部追加（不动既有值）：
+ * MEMO/BOOK/NOTE 3 个 ON_DEMAND，同走 -1（无 tab，launch 建、close 销毁），
+ * 入口在启动器"工具"/"生活"组格子。
  */
 typedef enum {
     UI_APP_ID_CLOCK = 0,    /* tab 0 "时钟"（原 HOME 换壳，天气时钟） */
@@ -69,7 +72,14 @@ typedef enum {
     UI_APP_ID_SETTINGS = 6, /* tab 4 "配置" */
     UI_APP_ID_DL = 7,       /* v0.10：下载（启动器"工具"组，ON_DEMAND） */
     UI_APP_ID_POMO = 8,     /* v0.10：番茄钟（启动器"生活"组，ON_DEMAND） */
-    UI_APP_ID_COUNT = 9,
+    UI_APP_ID_MEMO = 9,     /* v0.11：语音备忘录（启动器"工具"组，ON_DEMAND） */
+    UI_APP_ID_BOOK = 10,    /* v0.11：电子书（启动器"工具"组，ON_DEMAND） */
+    UI_APP_ID_NOTE = 11,    /* v0.11：玄关留言机（启动器"生活"组，ON_DEMAND） */
+    UI_APP_ID_SLEEP = 12,   /* v0.12：床头睡眠盒（启动器"生活"组，ON_DEMAND，
+                             * wip_wave3b——白噪音/睡前模式/渐亮闹钟） */
+    UI_APP_ID_KITCHEN = 13, /* v0.12：厨房多路计时器（启动器"工具"组，ON_DEMAND，
+                             * wip_wave3b——3 路并行/响铃排队/常用时长记忆） */
+    UI_APP_ID_COUNT = 14,
 } ui_app_id_t;
 
 typedef enum {
@@ -156,7 +166,9 @@ bool ui_app_page_alive(int id);
 bool ui_app_close_pending(void);
 
 /* 板上自测：切 tab + 键盘输入序列 + 全屏刷新帧率 + P3 硬件探测 + TF CHECK
- * + P6 天气探针 + P8 注册表断言 */
+ * + P6 天气探针 + P8 注册表断言（含 8.4 ON_DEMAND 销毁路径）+ P9 备忘录/电子书
+ * + P9b 留言机端到端探针 + P9c 睡眠盒探针 + P9d 厨房计时探针（均数据层，
+ * TF 不可用时 PARTIAL） */
 void ui_selftest(void);
 
 /* LVGL 线程栈水位（word），供浸泡日志采集 */

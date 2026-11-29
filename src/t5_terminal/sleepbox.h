@@ -1,0 +1,144 @@
+/**
+ * @file sleepbox.h
+ * @brief 床头睡眠盒数据层：程序合成白噪音（长时流式送播）+ 渐亮闹钟 + 睡前模式
+ *
+ * 线程模型（为什么是常驻线程而不是 lv_timer，与 kitchen.c 的取舍相反）：
+ * - 白噪音是 4s 一块的循环流式送播：一块播完（audio_app 回 READY）到下一块
+ *   送入的间隙 = 送播方感知延迟。常驻线程 100ms 一拍，间隙 ≈ 100~200ms，
+ *   配合块头尾 24ms 淡入淡出听感连续；lv_timer 受 320x480 全屏渲染长帧拖累
+ *   （一帧最坏 33ms+），间隙抖动明显，雨声会有"一喘一喘"的呼吸感。
+ * - 渐亮闹钟的 1Hz 背光步进、睡前模式倒计时都要在息屏期间照常推进；
+ *   线程与 LVGL 渲染无关，息屏后照跑。
+ * - 线程铁律同 pomo.c：while(1) 永不 return（本 SDK 线程返回即僵尸），
+ *   UI 只置 volatile 请求标志，状态用锁内快照（sleepbox_status）读。
+ *
+ * 音频通道：零句柄、零线程独占，全部经 audio_app_play_extern() 复用 audio_app
+ * 的播放状态机（pomo/voice_memo 确立的基建，见 INTEGRATION.md 权威清单）。
+ * 与录音/备忘录/番茄钟铃/厨房铃的互斥 = 提交前守卫（audio_app_rec_pending
+ * 假设 API + PLAYING 拒绝），被占就本拍放弃、下一拍重试，绝不抢占。
+ */
+
+#ifndef __SLEEPBOX_H__
+#define __SLEEPBOX_H__
+
+#include "tal_api.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ---------- 白噪音 ---------- */
+
+typedef enum {
+    SLP_NOISE_RAIN = 0, /* 雨声：低通白噪底 + 随机雨滴脉冲 */
+    SLP_NOISE_FAN,      /* 风扇声：带通噪声 + 叶片幅度调制 */
+    SLP_NOISE_TYPE_N
+} SLP_NOISE_TYPE_E;
+
+/* 三档音量（软件缩放 PCM，提交前按档位增益重采样钳制） */
+#define SLP_VOL_LEVELS 3
+
+/* ---------- 状态 ---------- */
+
+typedef enum {
+    SLP_ST_IDLE = 0,      /* 无会话（闹钟仍可在后台使能） */
+    SLP_ST_SLEEP,         /* 睡前模式：白噪音 + 倒计时 + 已请求息屏 */
+    SLP_ST_ALARM_RAMP,    /* 渐亮期：闹钟前 10 分钟，背光 1Hz 阶梯爬升 */
+    SLP_ST_ALARM_RING,    /* 响铃期：等任意触摸停止 */
+} SLP_ST_E;
+
+/* UI 快照（sleepbox_status() 锁内拷贝，不含指针） */
+typedef struct {
+    SLP_ST_E st;
+    bool noise_on;            /* 白噪音正在流式送播 */
+    bool noise_blocked;       /* 音频被录音/回放占用，噪音暂停等待中 */
+    SLP_NOISE_TYPE_E noise_type;
+    uint8_t vol;              /* 音量档 0..2 */
+    uint32_t sleep_remain_s;  /* 睡前模式剩余秒（SLP_ST_SLEEP 有效） */
+    bool alarm_en;            /* 闹钟使能（跨重启 tal_kv 持久化） */
+    uint8_t alarm_h;          /* 闹钟时 0..23 */
+    uint8_t alarm_m;          /* 闹钟分 0..59 */
+    bool time_ok;             /* 系统时间已同步（未同步闹钟不生效） */
+    uint32_t alarm_in_s;      /* 距响铃秒数（RAMP 中 <=600；未使能/未同步为 0） */
+} SLP_STATUS_T;
+
+/**
+ * @brief 初始化：读 KV 配置、合成闹钟铃 PCM、分配噪音 chunk 缓冲、启动常驻
+ *        线程、注册息屏豁免（幂等；在 LVGL 线程调用，ui_sleep_create 里调）
+ * @return OPRT_OK 成功；线程/内存失败返回错误码（UI 仍可显示，噪音/闹钟不可用）
+ */
+int sleepbox_init(void);
+
+/**
+ * @brief 停白噪音（ui_sleep destroy 时调；闹钟与状态机照常）
+ *
+ * 实现只置 s_req_noise_stop 请求标志，线程下一拍消化（PLAYING 才 stop_play，
+ * 不跨线程直碰 audio_app）。
+ * 噪音 chunk 128KB **不 free**（审查修复，文档与实际一致）：线程铁律永不
+ * 退出，chunk 生命周期归属本模块（进程级）——跨线程 free 常驻线程在用的
+ * 缓冲正是竞态源，收益（128KB / 空闲 5.86MB）不抵风险；init 分配失败则
+ * 永久无噪音（日志已打），不存在"free 后再 malloc"的窗口。闹钟铃 32KB
+ * 同理常驻（闹钟是"无人值守"功能，页面销毁后必须还能响）。真要整体卸载
+ * 须先加线程退出标志 + 等待再 free，v1 不做（INTEGRATION §4.3）。
+ */
+void sleepbox_deinit_audio(void);
+
+/* ---------- 白噪音（LVGL 线程调用，只置请求标志） ---------- */
+
+/** 开始白噪音（不进睡前模式、不熄屏）；音频被占用时置 noise_blocked 慢慢重试 */
+void sleepbox_noise_start(SLP_NOISE_TYPE_E type);
+void sleepbox_noise_stop(void);
+void sleepbox_set_noise_type(SLP_NOISE_TYPE_E type);
+void sleepbox_set_vol(uint8_t level); /* 0..2，越界忽略；下一块生效（<=4s） */
+
+/* ---------- 睡前模式 ---------- */
+
+/**
+ * @brief 一键开始睡眠：白噪音 + 倒计时 minutes 分钟 + 请求 ui_power 手动息屏
+ *
+ * 到点自动停噪音并保持息屏（request_off），触摸唤醒走系统正常逻辑；
+ * 睡前模式中若闹钟到点，闹钟优先（停噪音、响铃）。
+ */
+void sleepbox_sleep_start(uint32_t minutes); /* 30/60/90，越界按 30 */
+/** 触摸唤醒后"继续睡"：保持剩余时间不变，重新息屏 */
+void sleepbox_sleep_continue(void);
+/** 结束睡前模式：停噪音，回 IDLE（屏幕亮度交还 ui_power 状态机） */
+void sleepbox_sleep_end(void);
+
+/* ---------- 闹钟 ---------- */
+
+/**
+ * @brief 设置闹钟并持久化（tal_kv：slp_alarm_en/h/m，跨重启保留）
+ * @param h  0..23，越界按 0
+ * @param m  0..59，越界按 0
+ * @param en true=开启（开启才参与调度）
+ */
+void sleepbox_set_alarm(uint8_t h, uint8_t m, bool en);
+
+/** 任意触摸停止响铃：停铃、回 IDLE（渐亮结束，亮度交还状态机） */
+void sleepbox_alarm_stop(void);
+
+/* ---------- 查询 ---------- */
+
+/** UI 500ms timer 取快照；false=参数错误或未 init */
+bool sleepbox_status(SLP_STATUS_T *out);
+
+/** 息屏豁免回调（ui_power_exempt_register 用，wave2b 注册表 API）：
+ *  响铃期返回 true（active 豁免：tick __wake 拉满亮度、挡 DIM/OFF——响铃
+ *  必须叫醒人），其余 false */
+bool sleepbox_power_busy(void);
+
+/** 息屏 hold 豁免回调（ui_power_exempt_register_hold 用，wave3b 扩展）：
+ *  渐亮期返回 true（hold：tick 只冻结空闲计时，不 __wake 不写亮度，亮度
+ *  控制权在渐亮步进——否则豁免分支每拍 __wake 直拉 100%，渐亮被击穿），
+ *  其余 false */
+bool sleepbox_power_hold(void);
+
+/** 响铃待停止（供 ui_app.c 1s 心跳可选钩子：任何页面自动弹回睡眠页） */
+bool sleepbox_alarm_ring_active(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* __SLEEPBOX_H__ */

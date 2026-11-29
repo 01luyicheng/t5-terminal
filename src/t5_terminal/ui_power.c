@@ -117,6 +117,38 @@ static void __wake(const char *src, bool src_is_key)
     __apply_brightness(UI_POWER_BRIGHT_FULL);
 }
 
+/* ---------- 外部控制（v0.12 wave3b INTEGRATION §3：睡眠盒集成） ----------
+ * request_off/set_bright_ext 设计上允许从睡眠盒工作线程调用（1Hz 沿触发 +
+ * 失效退出沿）；与 ui_power 1s tick（LVGL 线程）并发写 s_state/PWM 的窗口是
+ * 毫秒级对 1s 周期，最坏一次状态跳变交错、下一拍收敛，无锁成立
+ * （wave3b SELF_REVIEW §6）。state_bright 只读缓存。 */
+
+void ui_power_request_off(void)
+{
+    if (!s_inited) {
+        return;
+    }
+    s_state = UI_POWER_OFF;
+    s_idle_s = 0;
+    __apply_brightness(0);
+    PR_NOTICE("PWR request off (extern)");
+}
+
+void ui_power_set_bright_ext(uint8_t v)
+{
+    if (!s_inited) {
+        return;
+    }
+    __apply_brightness(v);
+}
+
+uint8_t ui_power_state_bright(void)
+{
+    return (UI_POWER_AWAKE == s_state) ? UI_POWER_BRIGHT_FULL
+         : (UI_POWER_DIM == s_state)   ? UI_POWER_BRIGHT_DIM
+                                       : 0;
+}
+
 /* ---------- 抑制判断 ---------- */
 
 /* v0.10（wip_wave2b §3 权威版）：动态豁免注册表。
@@ -155,6 +187,53 @@ int ui_power_exempt_unregister(ui_power_exempt_fn_t fn)
     return -1;
 }
 
+/* v0.12（wave3b INTEGRATION §3.1）：hold 型豁免表——fn 为 true 期间 tick 只清
+ * 空闲计时并跳过 DIM/OFF 推进，不 __wake、不写亮度（亮度控制权在注册者，如
+ * 睡眠盒渐亮闹钟的 1Hz 步进）。注册/注销/遍历同 active 表：仅 LVGL 线程（或
+ * 持 disp lock 的互斥上下文）访问，无锁。容量复用 PWR_EXEMPT_FN_MAX=4（active
+ * 与 hold 各一张表；现网注册者最多 3 个：录音/VNC/白噪音 hold，留 1 个余量）。
+ * 惯用式样仍是"常驻注册 + 回调分态"（sleepbox_power_hold 仅 RAMP 态 true）。 */
+static ui_power_exempt_fn_t s_hold_fns[PWR_EXEMPT_FN_MAX];
+static int s_hold_n = 0;
+
+int ui_power_exempt_register_hold(ui_power_exempt_fn_t fn)
+{
+    if (NULL == fn || s_hold_n >= PWR_EXEMPT_FN_MAX) {
+        return -1;
+    }
+    for (int i = 0; i < s_hold_n; i++) {
+        if (s_hold_fns[i] == fn) {
+            return -1; /* 已注册 */
+        }
+    }
+    s_hold_fns[s_hold_n++] = fn;
+    return 0;
+}
+
+int ui_power_exempt_unregister_hold(ui_power_exempt_fn_t fn)
+{
+    for (int i = 0; i < s_hold_n; i++) {
+        if (s_hold_fns[i] == fn) {
+            for (int k = i; k < s_hold_n - 1; k++) {
+                s_hold_fns[k] = s_hold_fns[k + 1];
+            }
+            s_hold_n--;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static bool __exempt_hold(void)
+{
+    for (int i = 0; i < s_hold_n; i++) {
+        if (NULL != s_hold_fns[i] && s_hold_fns[i]()) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool __exempt_active(void)
 {
     if (!s_exempt) {
@@ -178,7 +257,10 @@ static bool __exempt_active(void)
             return true;
         }
     }
-    return false;
+    /* wave3b §3.1：末尾并入 hold 判定（active 表循环之后）——s_exempt 总开关
+     * 在函数头部已统一把关，hold 同受其约束。hold 命中时 __exempt_active()
+     * 返回 true，tick 分支再单独识别 hold（先于 __wake return，见下） */
+    return __exempt_hold();
 }
 
 /* ---------- 物理键 ---------- */
@@ -272,9 +354,16 @@ void ui_power_tick(void)
         }
     }
 
-    /* 人在用（录音/VNC）：不熄屏，并且不留残余倒计时 */
+    /* 人在用（录音/VNC/注册豁免）：不熄屏，并且不留残余倒计时。
+     * v0.12 hold 语义（wave3b §3.1）：hold 命中（渐亮期）→ 在 __wake 之前
+     * return——不唤醒、不写亮度、空闲计时仍清零（退出 hold 后不留残余倒计时），
+     * 亮度控制权完全在注册者；仅 active 命中 → 现状行为（__wake 拉满）；
+     * 都未命中 → 正常 DIM/OFF 推进。 */
     if (__exempt_active()) {
         s_idle_s = 0;
+        if (__exempt_hold()) {
+            return; /* hold（渐亮期）：不唤醒不写亮度，亮度控制权在注册者 */
+        }
         if (UI_POWER_AWAKE != s_state) {
             __wake("activity", false);
         }

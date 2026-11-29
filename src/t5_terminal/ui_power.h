@@ -80,6 +80,33 @@ int ui_power_exempt_register(ui_power_exempt_fn_t fn);
 /* @return 0 成功；-1 未注册 */
 int ui_power_exempt_unregister(ui_power_exempt_fn_t fn);
 
+/* ---------------- hold 型豁免（v0.12 wave3b INTEGRATION §3.1 扩展） ----------------
+ * fn 为 true 期间 ui_power_tick 只清空闲计时并跳过 DIM/OFF 推进，**不 __wake、
+ * 不写亮度**（亮度控制权在注册者，如睡眠盒渐亮闹钟的 1Hz 步进）——共用 active
+ * 注册表时豁免分支每拍 __wake 直拉 100%，渐亮会被击穿。
+ * 独立第二张表（与 active 表容量相同、同线程约束：仅 LVGL 线程或持
+ * lv_vendor_disp_lock 的互斥上下文调用 register/unregister；tick 遍历无锁）。
+ * 优先级语义：hold 命中 → 完全冻结（tick 在 __wake 之前 return）；仅 active
+ * 命中 → 现状行为（__wake 拉满）；都未命中 → 正常 DIM/OFF 推进。 */
+/* @return 0 成功；-1 参数错/表满/已注册 */
+int ui_power_exempt_register_hold(ui_power_exempt_fn_t fn);
+/* @return 0 成功；-1 未注册 */
+int ui_power_exempt_unregister_hold(ui_power_exempt_fn_t fn);
+
+/* 手动息屏（睡眠盒睡前模式开始/到点自动停用）：立即 OFF 并保持，触摸/按键
+ * 正常唤醒。线程规矩：设计上允许从睡眠盒工作线程调用（1Hz 沿触发），与
+ * ui_power 1s tick 并发写 s_state/PWM 的窗口毫秒级、下一拍收敛（无锁，
+ * wave3b INTEGRATION §3 / SELF_REVIEW §6） */
+void ui_power_request_off(void);
+
+/* 外部亮度步进（闹钟渐亮 1Hz 用）：直写亮度并同步 s_bright 缓存；不改状态机
+ * state，state 的推进由 hold 豁免挡住。线程规矩同 ui_power_request_off */
+void ui_power_set_bright_ext(uint8_t v);
+
+/* 状态机当前态对应的名义亮度：AWAKE=100 / DIM=15 / OFF=0。
+ * hold 豁免退出时注册者用它把亮度交还状态机（读缓存，线程安全） */
+uint8_t ui_power_state_bright(void);
+
 UI_POWER_STATE_E ui_power_state(void);
 uint8_t ui_power_brightness(void);
 

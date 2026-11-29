@@ -62,19 +62,35 @@ typedef struct {
     int cell_n;
 } lch_group_t;
 
-/* 工具组 3 格：媒体/文件为 M2 降级入口（对象仍 RESIDENT 常驻）；
- * v0.10 追加"下载"（ON_DEMAND，UI_APP_ID_DL） */
+/* 工具组 5 格：媒体/文件为 M2 降级入口（对象仍 RESIDENT 常驻）；
+ * v0.10 追加"下载"（ON_DEMAND，UI_APP_ID_DL）；
+ * v0.11 追加"备忘录"/"电子书"（ON_DEMAND，UI_APP_ID_MEMO/BOOK）；
+ * v0.12 追加"计时器"（ON_DEMAND，UI_APP_ID_KITCHEN，wip_wave3b）。
+ * 图标：LV_SYMBOL_AUDIO（0xF001）/ LV_SYMBOL_FILE（0xF158）均确认在
+ * montserrat_24 的 FontAwesome 区段 unicode 表内（静态核对）；
+ * v0.12 的 LV_SYMBOL_BELL（0xF0F3，lv_symbol_def.h:206，到点响铃语义）同区段
+ * 已核对（v9 无 LV_SYMBOL_TIMER 字形，备选 REFRESH 语义不合） */
 static const lch_cell_t k_tool_cells[] = {
     {LV_SYMBOL_VIDEO,     "媒体", UI_APP_ID_MEDIA},
     {LV_SYMBOL_DIRECTORY, "文件", UI_APP_ID_FILES},
     {LV_SYMBOL_DOWNLOAD,  "下载", UI_APP_ID_DL},
+    {LV_SYMBOL_AUDIO,     "备忘录", UI_APP_ID_MEMO},
+    {LV_SYMBOL_FILE,      "电子书", UI_APP_ID_BOOK},
+    {LV_SYMBOL_BELL,      "计时器", UI_APP_ID_KITCHEN},
 };
 
 /* v0.10 新增"生活"组：番茄钟（ON_DEMAND，UI_APP_ID_POMO）。
  * 图标 LV_SYMBOL_STOP（0xF04D，montserrat_24 FontAwesome 区段含此字形）；
- * 后续批次往 k_life_cells 追加格子即可 */
+ * v0.11 追加"留言机"（ON_DEMAND，UI_APP_ID_NOTE），图标 LV_SYMBOL_ENVELOPE
+ * （0xF0E0，同区段已核对）；
+ * v0.12 追加"睡眠盒"（ON_DEMAND，UI_APP_ID_SLEEP，wip_wave3b），图标
+ * LV_SYMBOL_POWER（0xF011，lv_symbol_def.h:54，床头息屏/助眠语义，
+ * 任务书候选 OK/POWER 类中取语义更贴的 POWER，同区段已核对）
+ */
 static const lch_cell_t k_life_cells[] = {
-    {LV_SYMBOL_STOP, "番茄钟", UI_APP_ID_POMO},
+    {LV_SYMBOL_STOP,     "番茄钟", UI_APP_ID_POMO},
+    {LV_SYMBOL_ENVELOPE, "留言机", UI_APP_ID_NOTE},
+    {LV_SYMBOL_POWER,    "睡眠盒", UI_APP_ID_SLEEP},
 };
 
 static const lch_group_t k_groups[] = {

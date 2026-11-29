@@ -25,3 +25,9 @@ __pycache__/
 
 # 开发中的 wip 工作目录（集成后代码在 src/ 里，最终以 src/ 为准）
 wip_*/
+
+# 分段烧录临时切片与实验固件变体（正式版 t5_terminal_QIO_x.y.z.bin 才入库）
+firmware/*seg*.bin
+firmware/*_format.bin
+firmware/*_selftest.bin
+firmware/*_tls16k.bin

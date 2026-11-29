@@ -1,6 +1,8 @@
 /**
  * @file ui_app.c
- * @brief M2 主界面：状态栏 / 5 固定标签栏 / 7 应用注册表 / 启动器 / 自测
+ * @brief M2 主界面：状态栏 / 5 固定标签栏 / 14 应用注册表 / 启动器 / 自测
+ * （v0.12：注册表追加 睡眠盒/厨房计时器 2 个 ON_DEMAND（wip_wave3b），
+ *   心跳装响铃切页钩子，见 s_apps 尾部与 __ui_1s_cb）
  *
  * M1 重构：页面切换改为 s_apps[] 注册表驱动，close 走"请求-执行"模式。
  * M2 收敛：标签栏 5 个固定 tab（时钟/终端/远程/应用/配置），原 HOME 换壳为
@@ -23,6 +25,16 @@
 #include "ui_launcher.h"
 #include "ui_dl.h"   /* v0.10：下载页（启动器"工具"组，ON_DEMAND） */
 #include "ui_pomo.h" /* v0.10：专注页（启动器"生活"组，ON_DEMAND） */
+#include "ui_memo.h" /* v0.11：语音备忘录页（启动器"工具"组，ON_DEMAND） */
+#include "ui_ebook.h"/* v0.11：电子书页（启动器"工具"组，ON_DEMAND） */
+#include "ui_note.h" /* v0.11：玄关留言机页（启动器"生活"组，ON_DEMAND） */
+#include "ui_sleep.h" /* v0.12：睡眠盒页（启动器"生活"组，ON_DEMAND，wip_wave3b） */
+#include "ui_kitchen.h"/* v0.12：厨房计时页（启动器"工具"组，ON_DEMAND，wip_wave3b） */
+#include "sleepbox.h" /* v0.12：睡眠盒数据层（心跳响铃切页钩子 + P9c 探针） */
+#include "kitchen.h"  /* v0.12：厨房计时数据层（P9d 探针，stats_mute 包裹） */
+#include "voice_memo.h" /* v0.11 P9 探针：备忘录数据层 */
+#include "ebook.h"      /* v0.11 P9 探针：电子书引擎 */
+#include "family_note.h"/* v0.11 P9b 探针：留言机数据层 */
 #include "ui_power.h"
 #include "soak_app.h"
 #include "fs_app.h"
@@ -126,6 +138,16 @@ static void __ui_1s_cb(lv_timer_t *t)
     soak_app_tick();      /* 浸泡工具页切换请求（未启用时为空函数） */
     __app_close_exec();   /* close 请求-执行（无请求时立即返回） */
 
+    /* v0.12（wip_wave3b INTEGRATION §5，推荐安装）：响铃待确认自动弹回睡眠页。
+     * 闹钟可能在任何页面触发（睡前模式中切走过/白天亮屏使用中），不装钩子
+     * 只有铃声+渐亮、"起床啦"弹层只在睡眠页可见。launch 在 LVGL 线程（心跳）
+     * 调用安全；已在睡眠页时 no-op（s_cur == id 早退防抖，ui_app_launch 现行
+     * 逻辑已具备）。弹回只切前台：用户原页面保持 BUILT（按需页仅隐藏不销毁，
+     * RESIDENT 照旧），停止响铃后可再切回——响铃期页面被拽走为已知取舍（R7） */
+    if (sleepbox_alarm_ring_active() && UI_APP_ID_SLEEP != ui_app_current_app()) {
+        (void)ui_app_launch(UI_APP_ID_SLEEP);
+    }
+
     /* 状态栏中部时钟：与时钟页同一数据源（SNTP 时刻 + 天气响应时区偏移），
      * 直接现算不缓存；文本 diff 避免每秒无谓重绘 */
     if (s_clock_lbl != NULL) {
@@ -216,16 +238,54 @@ static void build_pomo(lv_obj_t *page)
     ui_pomo_create(page);
 }
 
-/* ---------- 应用注册表（M2 7 应用 + v0.10 追加 DL/POMO 2 个 ON_DEMAND） ----------
+/* v0.11：三个 ON_DEMAND 应用（备忘录/电子书/留言机，wip_wave2b + wave3 交付） */
+static void build_memo(lv_obj_t *page)
+{
+    ui_memo_create(page);
+}
+
+static void build_book(lv_obj_t *page)
+{
+    ui_ebook_create(page);
+}
+
+static void build_note(lv_obj_t *page)
+{
+    ui_note_create(page);
+}
+
+/* v0.12：两个 ON_DEMAND 应用（wip_wave3b 审查闭环交付）。
+ * sleepbox：常驻线程/128KB 噪音块懒起在 sleepbox_init（ui_sleep_create 内调，
+ * 幂等；豁免注册在 LVGL 线程上下文）；kitchen：模块级 1s lv_timer 懒起在
+ * kitchen_init（跨页豁免条款见 wip_wave3b INTEGRATION §4.3——ui_kitchen_destroy
+ * 仅 !kitchen_busy() 才回收 timer/铃缓冲） */
+static void build_sleep(lv_obj_t *page)
+{
+    ui_sleep_create(page);
+}
+
+static void build_kitchen(lv_obj_t *page)
+{
+    ui_kitchen_create(page);
+}
+
+/* ---------- 应用注册表（M2 7 应用 + v0.10 DL/POMO + v0.11 MEMO/BOOK/NOTE + v0.12 SLEEP/KITCHEN） ----------
 
  * name 全部经 lv_font_cjk_16 字表核对（时/钟/终/端/远/程/应/用/配/置/媒/体/
- * 文/件 + v0.10 的 下/载/番/茄/钟）。
- * legacy_page：>=0 = 占用该 tab；-1 = 纯注册表应用（启动器格子进入）。
+ * 文/件 + v0.10 的 下/载/番/茄/钟 + v0.11 的 备/忘/录/电/子/书/留/言/机 +
+ * v0.12 的 睡/眠/厨/房）。legacy_page：>=0 = 占用该 tab；-1 = 纯注册表应用
+ * （启动器格子进入）。
  * 媒体/文件保持 RESIDENT：相机 YUV 双缓冲 230KB 等大块内存"建一次反复显隐"
  * 的语义不可破坏，只是前台入口从 tab 换成了启动器格子。
- * DL/POMO 为 ON_DEMAND：launch 建、close 销毁；dl 的 8KB 收包缓冲按任务
- * 现取现还（平时 0），pomo 的铃声 32KB 随会话常驻——mem_estimate_kb 按
- * UI + 常驻块峰值估。destroy 四件套由 wip 提供幂等实现。 */
+ * DL/POMO/MEMO/BOOK/NOTE/SLEEP/KITCHEN 为 ON_DEMAND：launch 建、close 销毁；
+ * dl 的 8KB 收包缓冲按任务现取现还（平时 0），pomo 的铃声 32KB 随会话常驻，
+ * memo 的回放装载 PCM 按需 ≤320KB（PSRAM，destroy 释放），book 的页表 ≤64KB
+ * （PSRAM）+ 3KB 页缓存，note 峰值 = 回放 PCM ≤320KB + 提示音 9.6KB
+ * （family_note_deinit 全部释放）——sleep 峰值 = 128KB 噪音块 + 铃 32KB×2 +
+ * UI ~30KB + 8KB 线程栈（噪声块/铃常驻不 free，归属 sleepbox 模块进程级，
+ * 见 sleepbox.h），kitchen 峰值 = 铃 32KB + UI ~25KB（无活动会话时 destroy
+ * 全回收）——mem_estimate_kb 按 UI + 常驻块峰值估（wave2b/wave3/wave3b
+ * INTEGRATION §4 口径）。destroy 四件套由 wip 提供幂等实现。 */
 static const ui_app_desc_t s_apps[UI_APP_ID_COUNT] = {
     [UI_APP_ID_CLOCK]    = {"时钟", UI_PAGE_CLOCK,    APP_FLAGS_RESIDENT, 0,
                             build_clock,    ui_weather_on_show,  ui_weather_on_hide, NULL},
@@ -245,6 +305,16 @@ static const ui_app_desc_t s_apps[UI_APP_ID_COUNT] = {
                             build_dl,       ui_dl_on_show,       ui_dl_on_hide,      ui_dl_destroy},
     [UI_APP_ID_POMO]     = {"番茄钟", -1,             APP_FLAGS_ON_DEMAND, 60,
                             build_pomo,     ui_pomo_on_show,     ui_pomo_on_hide,    ui_pomo_destroy},
+    [UI_APP_ID_MEMO]     = {"备忘录", -1,             APP_FLAGS_ON_DEMAND, 380,
+                            build_memo,     ui_memo_on_show,     ui_memo_on_hide,    ui_memo_destroy},
+    [UI_APP_ID_BOOK]     = {"电子书", -1,             APP_FLAGS_ON_DEMAND, 160,
+                            build_book,     ui_ebook_on_show,    ui_ebook_on_hide,   ui_ebook_destroy},
+    [UI_APP_ID_NOTE]     = {"留言机", -1,             APP_FLAGS_ON_DEMAND, 380,
+                            build_note,     ui_note_on_show,     ui_note_on_hide,    ui_note_destroy},
+    [UI_APP_ID_SLEEP]    = {"睡眠", -1,               APP_FLAGS_ON_DEMAND, 260,
+                            build_sleep,    ui_sleep_on_show,    ui_sleep_on_hide,   ui_sleep_destroy},
+    [UI_APP_ID_KITCHEN]  = {"厨房", -1,               APP_FLAGS_ON_DEMAND, 120,
+                            build_kitchen,  ui_kitchen_on_show,  ui_kitchen_on_hide, ui_kitchen_destroy},
 };
 
 /* 编译期锁定两套索引的取值布局（M1 教训：值错位只有运行时断言才发现）：
@@ -252,7 +322,7 @@ static const ui_app_desc_t s_apps[UI_APP_ID_COUNT] = {
  * 故 TERM 之后的 tab 应用 id = tab 索引 + 2。结构映射（每个 tab 恰有一个归属
  * 应用、顺序与标签栏一致）在 P8 自测段做运行时断言。 */
 typedef char __ui_page_cnt_check[(UI_PAGE_COUNT == 5) ? 1 : -1];
-typedef char __ui_app_cnt_check[(UI_APP_ID_COUNT == 9) ? 1 : -1];
+typedef char __ui_app_cnt_check[(UI_APP_ID_COUNT == 14) ? 1 : -1];
 typedef char __ui_tab_clock_check[(UI_PAGE_CLOCK == 0) ? 1 : -1];
 typedef char __ui_tab_term_check[(UI_PAGE_TERM == 1) ? 1 : -1];
 typedef char __ui_tab_vnc_check[(UI_PAGE_VNC == 2) ? 1 : -1];
@@ -621,6 +691,10 @@ static int selftest_count_cb(const char *name, BOOL_T is_dir, uint32_t size, voi
 
     return 0;
 }
+
+/* P9/P9b 探针共用的备忘录/留言条目列表缓冲（VOICE_MEMO_ITEM_T 数组 2.5KB，
+ * P3 自测线程栈 4KB 放不下——放静态区；P9/P9b 顺序执行，各段只快照条数） */
+static VOICE_MEMO_ITEM_T s_probe_items[64];
 
 void ui_selftest(void)
 {
@@ -1351,7 +1425,697 @@ void ui_selftest(void)
         }
         lv_vendor_disp_unlock();
 
+        /* 8.4 ON_DEMAND 显式销毁路径（v0.11 新增三项 + v0.12 新增两项；
+         * wip_wave2b INTEGRATION §4.4 的用例按当前注册表适配）：close 请求 →
+         * 心跳 destroy → 再 launch 重建。ps0 在 close 请求前取（应用仍建着）、
+         * ps1 在重建并回到时钟页后取：差值覆盖 destroy（释放）+ create（重分配）
+         * 整条路径，判定同 8.2 的 1KB 容差。8.2 的 launch 往返全程不经过
+         * destroy（测的是复用无泄漏），本条补销毁路径；DL/POMO 的销毁路径
+         * v0.10 已交付，SLEEP 的 destroy 只停噪音（128KB 噪音块/铃常驻不 free，
+         * 归属模块进程级——差值恒 ≈0），KITCHEN 的 destroy 在无活动会话时
+         * kitchen_deinit 释放铃缓冲、重建时重分配（差值 ≈0） */
+        {
+            static const int od_ids[] = {UI_APP_ID_MEMO, UI_APP_ID_BOOK, UI_APP_ID_NOTE,
+                                         UI_APP_ID_SLEEP, UI_APP_ID_KITCHEN};
+            int i;
+
+            for (i = 0; i < (int)(sizeof(od_ids) / sizeof(od_ids[0])); i++) {
+                int id = od_ids[i];
+                int32_t ps0 = 0;
+                int32_t ps1 = 0;
+
+                lv_vendor_disp_lock();
+                if (0 != ui_app_close(id)) {
+                    p8ok = 0;
+                    PR_ERR("P8 CLOSE %d FAIL request rejected", id);
+                }
+                ps0 = (int32_t)tal_psram_get_free_heap_size();
+                lv_vendor_disp_unlock();
+
+                tal_system_sleep(1500); /* 等 1s 心跳消费（sleep 不持 disp_lock） */
+
+                lv_vendor_disp_lock();
+                if (ui_app_page_alive(id)) {
+                    p8ok = 0;
+                    PR_ERR("P8 CLOSE %d FAIL page still alive after heartbeat", id);
+                }
+                if (0 != ui_app_launch(id)) {
+                    p8ok = 0;
+                    PR_ERR("P8 CLOSE %d FAIL relaunch", id);
+                }
+                (void)ui_app_launch(UI_APP_ID_CLOCK);
+                ps1 = (int32_t)tal_psram_get_free_heap_size();
+                PR_NOTICE("P8 CLOSE app=%d (%s) destroy+relaunch psram%+d", id, s_apps[id].name,
+                          ps1 - ps0);
+                if (ps1 - ps0 > 1024 || ps1 - ps0 < -1024) {
+                    p8ok = 0;
+                    PR_ERR("P8 CLOSE %d FAIL leak psram%+d", id, ps1 - ps0);
+                }
+                lv_vendor_disp_unlock();
+            }
+        }
+
         PR_NOTICE("P8 SELFTEST %s", p8ok ? "PASS" : "FAIL");
+    }
+
+    /* ================= P9 wave2b 探针（备忘录 + 电子书端到端，数据层） =================
+     * wip_wave2b INTEGRATION §7 方案适配（M2 后自测在 ui_app.c 内，探针纪律不变）：
+     * 全程只调数据层 API（voice_memo_* / ebook_* / 文件 IO），绝不持
+     * lv_vendor_disp_lock——本段有 2s sleep 与最长 5s 轮询，持锁会饿死渲染与
+     * 1s 心跳（close 执行、息屏 tick 全堵死）。TF 不可用时整段 SKIP（PARTIAL，
+     * 不算 FAIL，同 P3 hw_missing 口径）。探针文件/断点 kv 用完即清，不污染真机
+     * 数据（备忘录列表回到基线条数，books/ 不留测试书）。
+     * 前置：P8 段的 NOTE launch 可能把 voice_memo 目录上下文留在 family/，
+     * P9.1 先显式纠偏回 memo/（dir_set 快路径 no-op）。 */
+    {
+        int p9ok = 1;
+        int p9env = 0;
+
+        if (FS_APP_STORAGE_TF != fs_app_storage() || !audio_app_ready()) {
+            p9env++;
+            PR_NOTICE("P9 SELFTEST SKIP (no TF or audio not ready)");
+        } else {
+            char name[32] = {0};
+            int n0 = 0;
+            int n1 = 0;
+            int n2 = 0;
+            uint32_t b0 = 0;
+            uint32_t b1 = 0;
+            int rt = 0;
+
+            /* --- P9.1 备忘录：录 2s → 落盘 → 列表 → 回放 → 删除 全链路 --- */
+            (void)voice_memo_dir_set(VOICE_MEMO_DIR_MEMO); /* 目录纠偏（见段注释） */
+            (void)voice_memo_init();
+            if (0 != voice_memo_refresh(s_probe_items, 64, &n0, &b0)) {
+                p9ok = 0;
+                PR_ERR("P9 MEMO FAIL baseline refresh");
+            }
+            if (0 != audio_app_start_rec()) {
+                p9ok = 0;
+                PR_ERR("P9 MEMO FAIL rec start");
+            }
+            tal_system_sleep(2000);
+            rt = voice_memo_rec_stop_save(name, sizeof(name));
+            if (0 != rt || '\0' == name[0]) {
+                p9ok = 0;
+                PR_ERR("P9 MEMO FAIL rec_stop_save rt=%d name='%s'", rt, name);
+            } else {
+                PR_NOTICE("P9 MEMO saved %s", name);
+                rt = voice_memo_refresh(s_probe_items, 64, &n1, &b1);
+                if (0 != rt || n1 != n0 + 1 || b1 <= b0) {
+                    p9ok = 0;
+                    PR_ERR("P9 MEMO FAIL list n0=%d n1=%d b0=%u b1=%u", n0, n1, (unsigned)b0,
+                           (unsigned)b1);
+                }
+                rt = voice_memo_play_open(name);
+                if (0 != rt || AUDIO_APP_PLAYING != audio_app_state()) {
+                    p9ok = 0;
+                    PR_ERR("P9 MEMO FAIL play_open rt=%d st=%d", rt, (int)audio_app_state());
+                } else {
+                    tal_system_sleep(500); /* 播 0.5s 后停 */
+                    voice_memo_play_stop();
+                    PR_NOTICE("P9 MEMO play/stop ok");
+                }
+                rt = voice_memo_delete(name);
+                if (0 != rt) {
+                    p9ok = 0;
+                    PR_ERR("P9 MEMO FAIL delete rt=%d", rt);
+                }
+                (void)voice_memo_refresh(s_probe_items, 64, &n2, NULL);
+                if (n2 != n0) {
+                    p9ok = 0;
+                    PR_ERR("P9 MEMO FAIL cleanup n0=%d n2=%d", n0, n2);
+                } else {
+                    PR_NOTICE("P9 MEMO chain ok (baseline n=%d)", n0);
+                }
+            }
+
+            /* --- P9.2 电子书：生成测试书 → 分页边界 → 断点续读 --- */
+            {
+                static char s_probe_page[EBOOK_PAGE_TEXT_MAX]; /* 渲染输出缓冲（1KB，放静态防栈溢） */
+                char path[160];
+                TUYA_FILE fb = NULL;
+                EBOOK_INFO_T info;
+                int k = 0;
+                int nl = 0;
+                int len = 0;
+                bool eof = false;
+
+                tkl_fs_mkdir_r(EBOOK_BOOKS_DIR);
+                snprintf(path, sizeof(path), "%s/p9_probe.txt", EBOOK_BOOKS_DIR);
+
+                /* 测试书（~29KB，内容按用例分段）：
+                 *  a. 前 22 行 = 两个"17 汉字 × 11 行"整页（列满+行满同时触发的页
+                 *     边界；断言第 1 页渲染出 11 行 = 11 个 '\n'）
+                 *  b. 8191 字节 ASCII 前缀 + 3 字节汉字：多字节字符恰跨 8KB 扫描
+                 *     块边界（__u8_len 数据不足 → 补块续判路径）
+                 *  c. CRLF / 行内 LF / 孤立 CR 混排 + 4 字节 UTF-8 emoji 行
+                 *  d. 中文 \r\n 尾段填充到 ~29KB（>6 页，供断点续读跳页用例） */
+                fb = tal_fopen(path, "w");
+                if (NULL == fb) {
+                    p9ok = 0;
+                    PR_ERR("P9 BOOK FAIL open %s", path);
+                } else {
+                    char ln[56];
+
+                    /* a 段：'页'(U+9875, 3B) × 17 + '\n' = 52B/行 × 22 行 */
+                    for (k = 0; k < EBOOK_COLS_PER_ROW; k++) {
+                        memcpy(ln + k * 3, "\xE9\xA1\xB5", 3);
+                    }
+                    ln[EBOOK_COLS_PER_ROW * 3] = '\n';
+                    for (k = 0; k < 22; k++) {
+                        tal_fwrite(ln, EBOOK_COLS_PER_ROW * 3 + 1, fb);
+                    }
+
+                    /* b 段：填到 8191 字节（22×52=1144 起，写 7047 个 'a'） */
+                    {
+                        static char abuf[256];
+
+                        int left = 8191 - 22 * (EBOOK_COLS_PER_ROW * 3 + 1);
+
+                        memset(abuf, 'a', sizeof(abuf));
+                        while (left > 0) {
+                            int chunk = (left > (int)sizeof(abuf)) ? (int)sizeof(abuf) : left;
+
+                            tal_fwrite(abuf, chunk, fb);
+                            left -= chunk;
+                        }
+                    }
+                    /* 汉(U+6C49, 3B)：起点恰为 8191 → 跨 8192 块界 + 行尾 '\n' */
+                    tal_fwrite("\xE6\xB1\x89\n", 4, fb);
+
+                    /* c 段：换行混排 + 4 字节 emoji(U+1F600) */
+                    tal_fwrite("短句一\r\n短句二\n短句三\r短句四\xF0\x9F\x98\x80收\n", 48, fb);
+
+                    /* d 段：11 汉字 + \r\n = 35B/行 × 600 行 */
+                    for (k = 0; k < 600; k++) {
+                        tal_fwrite("中文内容行，测试分页。\r\n", 35, fb);
+                    }
+                    tal_fclose(fb);
+
+                    /* 开书 → 等 READY（引擎线程扫页表，最多等 5s） */
+                    if (0 != ebook_open(path)) {
+                        p9ok = 0;
+                        PR_ERR("P9 BOOK FAIL open req");
+                    } else {
+                        for (k = 0; k < 50; k++) {
+                            ebook_snapshot(&info);
+                            if (EBOOK_ST_READY == info.st || EBOOK_ST_ERROR == info.st ||
+                                EBOOK_ST_UNSUPPORTED == info.st) {
+                                break;
+                            }
+                            tal_system_sleep(100);
+                        }
+                        if (EBOOK_ST_READY != info.st || info.total_pages <= 1) {
+                            p9ok = 0;
+                            PR_ERR("P9 BOOK FAIL ready st=%d pages=%d", (int)info.st,
+                                   info.total_pages);
+                        } else {
+                            PR_NOTICE("P9 BOOK ready %u bytes -> %d pages", (unsigned)info.file_size,
+                                      info.total_pages);
+                            /* 分页边界：第 1 页 = 第二个整页，渲染 11 行 = 11 个 '\n' */
+                            if (0 != ebook_page_goto(1) ||
+                                0 != ebook_render(s_probe_page, sizeof(s_probe_page), &len, &eof)) {
+                                p9ok = 0;
+                                PR_ERR("P9 BOOK FAIL render page 1");
+                            } else {
+                                for (nl = 0, k = 0; s_probe_page[k] != '\0'; k++) {
+                                    if ('\n' == s_probe_page[k]) {
+                                        nl++;
+                                    }
+                                }
+                                if (11 != nl || eof || len != 11 * (EBOOK_COLS_PER_ROW * 3 + 1)) {
+                                    p9ok = 0;
+                                    PR_ERR("P9 BOOK FAIL page boundary nl=%d eof=%d len=%d", nl, eof,
+                                           len);
+                                }
+                            }
+                            /* 尾页渲染不越界且 eof */
+                            if (0 != ebook_page_goto(info.total_pages - 1) ||
+                                0 != ebook_render(s_probe_page, sizeof(s_probe_page), &len, &eof) ||
+                                !eof) {
+                                p9ok = 0;
+                                PR_ERR("P9 BOOK FAIL last page eof=%d", eof);
+                            }
+                            /* 断点续读：跳第 5 页存断点 → 关书 → 重开恢复 */
+                            if (0 != ebook_page_goto(5) || 0 != ebook_pos_save(NULL)) {
+                                p9ok = 0;
+                                PR_ERR("P9 BOOK FAIL goto/pos_save page 5");
+                            }
+                            (void)ebook_close();
+                            if (0 != ebook_open(path)) {
+                                p9ok = 0;
+                                PR_ERR("P9 BOOK FAIL reopen req");
+                            } else {
+                                for (k = 0; k < 50; k++) {
+                                    ebook_snapshot(&info);
+                                    if (EBOOK_ST_READY == info.st || EBOOK_ST_ERROR == info.st) {
+                                        break;
+                                    }
+                                    tal_system_sleep(100);
+                                }
+                                if (EBOOK_ST_READY != info.st || !info.resumed || 5 != info.cur_page) {
+                                    p9ok = 0;
+                                    PR_ERR("P9 BOOK FAIL resume st=%d resumed=%d page=%d",
+                                           (int)info.st, info.resumed, info.cur_page);
+                                } else {
+                                    PR_NOTICE("P9 BOOK resume ok -> page 5");
+                                }
+                            }
+                            (void)ebook_close();
+                        }
+                    }
+                }
+
+                /* 清理：删测试书 + 删断点 kv（key 规则 = ebook_pos_<书名
+                 * FNV-1a 32bit 8 位十六进制>，与 ebook.c __pos_key 一致）。
+                 * 放在 open 的 if-else 之外：首开失败时也不能把 p9_probe.txt
+                 * 留在用户书库里（审查一般项 1，对齐 P9.3 的自清纪律） */
+                tal_fs_remove(path);
+                {
+                    const char *bn = "p9_probe.txt";
+                    char key[32];
+                    uint32_t h = 2166136261u;
+
+                    for (; *bn != '\0'; bn++) {
+                        h ^= (uint8_t)*bn;
+                        h *= 16777619u;
+                    }
+                    snprintf(key, sizeof(key), "ebook_pos_%08x", (unsigned)h);
+                    (void)tal_kv_del(key);
+                }
+
+                /* --- P9.3 编码不支持：GBK 字节串开书必须报 UNSUPPORTED --- */
+                snprintf(path, sizeof(path), "%s/p9_gbk.txt", EBOOK_BOOKS_DIR);
+                fb = tal_fopen(path, "w");
+                if (NULL == fb) {
+                    p9ok = 0;
+                    PR_ERR("P9 BOOK FAIL open %s", path);
+                } else {
+                    static uint8_t gbk[4] = {0xC4, 0xE3, 0xBA, 0xC3}; /* "你好" GBK（tal_fwrite 收 void*，不能 const） */
+
+                    for (k = 0; k < 512; k++) {
+                        tal_fwrite(gbk, 4, fb);
+                    }
+                    tal_fclose(fb);
+
+                    if (0 != ebook_open(path)) {
+                        p9ok = 0;
+                        PR_ERR("P9 BOOK FAIL gbk open req");
+                    } else {
+                        for (k = 0; k < 30; k++) {
+                            ebook_snapshot(&info);
+                            if (EBOOK_ST_UNSUPPORTED == info.st || EBOOK_ST_READY == info.st ||
+                                EBOOK_ST_ERROR == info.st) {
+                                break;
+                            }
+                            tal_system_sleep(100);
+                        }
+                        if (EBOOK_ST_UNSUPPORTED != info.st) {
+                            p9ok = 0;
+                            PR_ERR("P9 BOOK FAIL gbk st=%d (expect UNSUPPORTED)", (int)info.st);
+                        } else {
+                            PR_NOTICE("P9 BOOK gbk unsupported ok");
+                        }
+                        (void)ebook_close();
+                    }
+                    tal_fs_remove(path);
+                }
+            }
+
+            PR_NOTICE("P9 SELFTEST %s (code=%s, env_missing=%d)",
+                      !p9ok ? "FAIL" : (p9env ? "PARTIAL" : "PASS"), p9ok ? "ok" : "fail", p9env);
+        }
+    }
+
+    /* ================= P9b wave3 探针（留言机数据层 + 目录隔离） =================
+     * wip_wave3 INTEGRATION §11 方案适配，纪律同 P9（全程数据层 API、不持
+     * lv_vendor_disp_lock、TF 不可用整段 SKIP）。收听簿记会写未听标记 kv
+     * "family_heard_last"：探针前备份、结束后恢复，真实红点状态零污染。
+     * P9b.2 的断言按审查修复后的实现语义锁定（§5.4）：删除 last-heard 条目
+     * kv 不改指 → 对"只剩听过的条目"误报一次红点（已接受语义，非 bug）。 */
+    {
+        int p9bok = 1;
+        int p9benv = 0;
+
+        if (FS_APP_STORAGE_TF != fs_app_storage() || !audio_app_ready()) {
+            p9benv++;
+            PR_NOTICE("P9b SELFTEST SKIP (no TF or audio not ready)");
+        } else {
+            char nA[32] = {0};
+            char nB[32] = {0};
+            int n0 = 0;
+            int n1 = 0;
+            int mn0 = -1;
+            int mn = -1;
+            uint32_t b0 = 0;
+            uint32_t b1 = 0;
+            int rt = 0;
+            bool had_kv = false;
+            char h0[32] = {0};
+
+            /* 备份未听标记 kv（探针不污染真实红点状态，见段注释） */
+            {
+                uint8_t *hv = NULL;
+                size_t hn = 0;
+
+                had_kv = (0 == tal_kv_get("family_heard_last", &hv, &hn));
+                if (had_kv) {
+                    size_t cp = (hn < sizeof(h0) - 1) ? hn : (sizeof(h0) - 1);
+
+                    memcpy(h0, hv, cp);
+                    h0[cp] = '\0';
+                }
+                if (NULL != hv) {
+                    tal_kv_free(hv);
+                }
+            }
+
+            /* P9b.3 目录隔离的对照基线：memo/ 条数（先纠偏回 memo/ 再计数，
+             * dir_set 录音中会拒绝——本段起点必不在录音） */
+            (void)voice_memo_dir_set(VOICE_MEMO_DIR_MEMO);
+            (void)voice_memo_init();
+            (void)voice_memo_refresh(s_probe_items, 64, &mn0, NULL);
+
+            /* --- P9b.1 录 2s → 落盘（含提示音） → 红点 → 回放清红点 → 删除 --- */
+            if (0 != family_note_init()) {
+                p9bok = 0;
+                PR_ERR("P9b NOTE FAIL init");
+            } else if (0 != family_note_refresh(s_probe_items, 64, &n0, &b0)) {
+                p9bok = 0;
+                PR_ERR("P9b NOTE FAIL baseline refresh");
+            } else if (0 != audio_app_start_rec()) {
+                p9bok = 0;
+                PR_ERR("P9b NOTE FAIL rec start");
+            } else {
+                tal_system_sleep(2000);
+                rt = family_note_rec_stop_save(nA, sizeof(nA));
+                if (0 != rt || '\0' == nA[0]) {
+                    p9bok = 0;
+                    PR_ERR("P9b NOTE FAIL rec_stop_save rt=%d name='%s'", rt, nA);
+                } else {
+                    /* 提示音 0.3s：等它播完再收听，避免 play_open 撞 PLAYING
+                     * （20/40ms 退避 < 0.3s，靠 sleep 让路比重试次数堆叠直观） */
+                    tal_system_sleep(400);
+                    rt = family_note_refresh(s_probe_items, 64, &n1, &b1);
+                    if (0 != rt || n1 != n0 + 1 || b1 <= b0) {
+                        p9bok = 0;
+                        PR_ERR("P9b NOTE FAIL list n0=%d n1=%d b0=%u b1=%u", n0, n1, (unsigned)b0,
+                               (unsigned)b1);
+                    }
+                    if (!family_note_has_unheard()) {
+                        p9bok = 0;
+                        PR_ERR("P9b NOTE FAIL unheard=0 (new note should flag)");
+                    }
+                    rt = family_note_play_open(nA);
+                    if (0 != rt || AUDIO_APP_PLAYING != audio_app_state()) {
+                        p9bok = 0;
+                        PR_ERR("P9b NOTE FAIL play_open rt=%d st=%d", rt, (int)audio_app_state());
+                    } else {
+                        tal_system_sleep(500);
+                        family_note_play_stop();
+                        if (family_note_has_unheard()) {
+                            p9bok = 0;
+                            PR_ERR("P9b NOTE FAIL unheard=1 after listen");
+                        } else {
+                            PR_NOTICE("P9b NOTE rec/flag/listen/clear ok");
+                        }
+                    }
+                    rt = family_note_delete(nA);
+                    if (0 != rt) {
+                        p9bok = 0;
+                        PR_ERR("P9b NOTE FAIL delete rt=%d", rt);
+                    }
+                    (void)family_note_refresh(s_probe_items, 64, &n1, NULL);
+                    if (n1 != n0) {
+                        p9bok = 0;
+                        PR_ERR("P9b NOTE FAIL cleanup n0=%d n1=%d", n0, n1);
+                    }
+                }
+            }
+
+            /* --- P9b.2 未听标记簿记：录 A、B 两条，单 kv 无条件记账语义 --- */
+            if (p9bok && 0 == audio_app_start_rec()) {
+                tal_system_sleep(2000);
+                rt = family_note_rec_stop_save(nA, sizeof(nA));
+                if (0 != rt) {
+                    p9bok = 0;
+                    PR_ERR("P9b NOTE FAIL save A rt=%d", rt);
+                } else {
+                    tal_system_sleep(400); /* 提示音让路（同 P9b.1） */
+                    (void)family_note_refresh(s_probe_items, 64, NULL, NULL);
+                    if (!family_note_has_unheard()) {
+                        p9bok = 0;
+                        PR_ERR("P9b NOTE FAIL A unheard=0");
+                    }
+                    if (0 != family_note_play_open(nA)) {
+                        p9bok = 0;
+                        PR_ERR("P9b NOTE FAIL play A");
+                    } else {
+                        tal_system_sleep(500);
+                        family_note_play_stop();
+                        if (family_note_has_unheard()) {
+                            p9bok = 0;
+                            PR_ERR("P9b NOTE FAIL heard A not cleared");
+                        }
+                    }
+                    /* 录第二条 B：最新=B != heard=A → 红点亮（听旧的不清最新） */
+                    if (0 != audio_app_start_rec()) {
+                        p9bok = 0;
+                        PR_ERR("P9b NOTE FAIL rec start B");
+                    } else {
+                        tal_system_sleep(2000);
+                        rt = family_note_rec_stop_save(nB, sizeof(nB));
+                        if (0 != rt) {
+                            p9bok = 0;
+                            PR_ERR("P9b NOTE FAIL save B rt=%d", rt);
+                        } else {
+                            tal_system_sleep(400);
+                            (void)family_note_refresh(s_probe_items, 64, NULL, NULL);
+                            if (!family_note_has_unheard()) {
+                                p9bok = 0;
+                                PR_ERR("P9b NOTE FAIL B unheard=0 (latest B != heard A)");
+                            }
+                            if (0 != family_note_play_open(nB)) {
+                                p9bok = 0;
+                                PR_ERR("P9b NOTE FAIL play B");
+                            } else {
+                                tal_system_sleep(500);
+                                family_note_play_stop();
+                                if (family_note_has_unheard()) {
+                                    p9bok = 0;
+                                    PR_ERR("P9b NOTE FAIL heard B not cleared");
+                                }
+                            }
+                            /* 删 last-heard(B)：kv 不改指 → latest=A != heard=B →
+                             * 红点误报一次（§5.4 已接受语义，断言锁定实现行为） */
+                            if (0 != family_note_delete(nB)) {
+                                p9bok = 0;
+                                PR_ERR("P9b NOTE FAIL delete B");
+                            } else if (!family_note_has_unheard()) {
+                                p9bok = 0;
+                                PR_ERR("P9b NOTE FAIL stale-kv semantics changed (expect one "
+                                       "misreport)");
+                            }
+                            /* 删 A → 目录空：latest 清空短路 → 红点灭 */
+                            if (0 != family_note_delete(nA)) {
+                                p9bok = 0;
+                                PR_ERR("P9b NOTE FAIL delete A");
+                            }
+                            (void)family_note_refresh(s_probe_items, 64, &n1, NULL);
+                            if (n1 != n0 || family_note_has_unheard()) {
+                                p9bok = 0;
+                                PR_ERR("P9b NOTE FAIL cleanup n0=%d n1=%d unheard=%d", n0, n1,
+                                       family_note_has_unheard() ? 1 : 0);
+                            } else {
+                                PR_NOTICE("P9b NOTE bookkeeping ok (baseline n=%d)", n0);
+                            }
+                        }
+                    }
+                }
+            } else if (p9bok) {
+                p9bok = 0;
+                PR_ERR("P9b NOTE FAIL rec start A");
+            }
+
+            /* --- P9b.3 目录隔离：留言机录过之后 memo/ 零串扰 ---
+             * 先 voice_memo_init（dir_set 复位 s_inited，memo/ 若本次开机从未建过
+             * 则补建，否则 refresh 读不到目录误报），再比对基线条数 */
+            (void)voice_memo_dir_set(VOICE_MEMO_DIR_MEMO);
+            (void)voice_memo_init();
+            (void)voice_memo_refresh(s_probe_items, 64, &mn, NULL);
+            if (mn != mn0) {
+                p9bok = 0;
+                PR_ERR("P9b NOTE FAIL dir cross: memo n0=%d now=%d", mn0, mn);
+            } else {
+                PR_NOTICE("P9b NOTE dir isolation ok (memo n=%d)", mn);
+            }
+            /* 收尾回到 family/ 上下文（wave3 §11 意图；family_note_init 在 s_inited
+             * 已置位时早退不切目录，这里显式 dir_set + init） */
+            (void)voice_memo_dir_set(FAMILY_NOTE_DIR);
+            (void)voice_memo_init();
+            (void)family_note_refresh(s_probe_items, 64, &n1, NULL);
+            if (n1 != n0) {
+                p9bok = 0;
+                PR_ERR("P9b NOTE FAIL family n0=%d now=%d", n0, n1);
+            }
+
+            /* 探针收尾：恢复未听标记 kv + 复位留言机数据层（清内存 heard 缓存/
+             * 释放提示音与回放缓冲，下次进留言机页从恢复后的 kv 重建） */
+            if (had_kv) {
+                (void)tal_kv_set("family_heard_last", (const uint8_t *)h0, strlen(h0));
+            } else {
+                (void)tal_kv_del("family_heard_last");
+            }
+            family_note_deinit();
+
+            PR_NOTICE("P9b SELFTEST %s (code=%s, env_missing=%d)",
+                      !p9bok ? "FAIL" : (p9benv ? "PARTIAL" : "PASS"), p9bok ? "ok" : "fail",
+                      p9benv);
+        }
+    }
+
+    /* ================= P9c wave3b 探针（睡眠盒：白噪音 0.5s 合成块提交+撤） =================
+     * wip_wave3b INTEGRATION §8 P9c 方案适配（v0.12 收窄为数据层链路探针）：
+     * 全程只调数据层 API、不持 lv_vendor_disp_lock（有 500ms sleep，持锁会饿死
+     * 渲染与 1s 心跳）。音频忙（录音/回放/未落盘录音）属环境让路 = PARTIAL
+     * （守卫语义成立即通过，不算代码失败）；本段无文件 IO，TF 门控不适用。
+     * 渐亮/响铃/睡前模式涉及背光与真机听感，留人工回归（见 v0.12 回归清单），
+     * 探针不碰闹钟 KV（防 RAMP 突然爬背光/污染用户晨闹钟）。 */
+    {
+        int p9cok = 1;
+        int p9cenv = 0;
+
+        if (!audio_app_ready()) {
+            p9cenv++;
+            PR_NOTICE("P9c SELFTEST SKIP (audio not ready)");
+        } else {
+            SLP_STATUS_T st;
+            SLP_NOISE_TYPE_E saved_type = SLP_NOISE_RAIN;
+
+            if (0 != sleepbox_init()) { /* 幂等（P8 8.2/8.4 可能已建） */
+                p9cok = 0;
+                PR_ERR("P9c SLP FAIL init");
+            } else if (!sleepbox_status(&st) || SLP_ST_IDLE != st.st) {
+                /* 真实闹钟恰在渐亮/响铃中：噪音请求会被线程拒收（闹钟优先），
+                 * 探针结果不可判——按环境让路 PARTIAL */
+                p9cenv++;
+                PR_NOTICE("P9c SLP SKIP (alarm session active st=%d)",
+                          sleepbox_status(&st) ? (int)st.st : -1);
+            } else {
+                saved_type = st.noise_type; /* 探针后恢复用户的白噪音类型 KV */
+
+                /* P9c.1 雨声 0.5s：提交（128KB 合成块经 play_extern 出声）→ 撤 */
+                sleepbox_noise_start(SLP_NOISE_RAIN);
+                tal_system_sleep(500);
+                (void)sleepbox_status(&st);
+                if (!st.noise_on) {
+                    p9cok = 0;
+                    PR_ERR("P9c SLP FAIL noise_on=0 (start request lost)");
+                } else if (st.noise_blocked) {
+                    p9cenv++; /* 音频被录音/回放/未落盘录音占用：让路重试语义成立 */
+                    PR_NOTICE("P9c SLP noise blocked (audio busy), guard ok");
+                } else if (AUDIO_APP_PLAYING != audio_app_state()) {
+                    p9cok = 0;
+                    PR_ERR("P9c SLP FAIL submitted but st=%d", (int)audio_app_state());
+                } else {
+                    PR_NOTICE("P9c SLP noise submit ok (PLAYING)");
+                }
+                sleepbox_noise_stop();
+                tal_system_sleep(300); /* 请求标志线程下一拍（100ms）消化 */
+                (void)sleepbox_status(&st);
+                if (st.noise_on) {
+                    p9cok = 0;
+                    PR_ERR("P9c SLP FAIL noise still on after stop");
+                } else {
+                    PR_NOTICE("P9c SLP noise withdraw ok");
+                }
+
+                sleepbox_set_noise_type(saved_type); /* 恢复 slp_noise KV */
+            }
+            PR_NOTICE("P9c SELFTEST %s (code=%s, env_missing=%d)",
+                      !p9cok ? "FAIL" : (p9cenv ? "PARTIAL" : "PASS"), p9cok ? "ok" : "fail",
+                      p9cenv);
+        }
+    }
+
+    /* ================= P9d wave3b 探针（厨房计时：双路并行 + 取消 + 记账静默） =================
+     * wip_wave3b INTEGRATION §8 P9d 方案适配：响铃要等 60s+、留给人工回归，
+     * 探针跑 3s 快速计时——双路启动、剩余秒反算递减、取消回 IDLE。
+     * kitchen 原无记账静默机制，v0.12 集成时新增 kitchen_stats_mute（pomo_
+     * stats_mute 同款，见 kitchen.h）：常用时长 KV（ktc_h0..2）跨重启持久化，
+     * "探针后清理"要同时回滚内存与 KV 两条路，mute 一处开关更省且与 pomo
+     * 模式对齐——探针后比对常用时长记忆零变化。锁区外（有 3s sleep）；
+     * 本段无文件 IO，TF 门控不适用。 */
+    {
+        int p9dok = 1;
+        int p9denv = 0;
+
+        kitchen_init(); /* 幂等；若页面已建（P8 8.4 relaunch 过）模块必已 init */
+        {
+            KTC_TIMER_T lanes[KTC_TIMER_MAX];
+            uint32_t rec0[KTC_RECENT_N];
+            uint32_t rec1[KTC_RECENT_N];
+            int rec0_n = 0;
+            int rec1_n = 0;
+
+            if (kitchen_busy()) {
+                /* 用户真实计时/响铃进行中：探针不掺和 */
+                p9denv++;
+                PR_NOTICE("P9d KTC SKIP (busy session running)");
+            } else {
+                (void)kitchen_recent(0, rec0, &rec0_n); /* 基线快照 */
+
+                kitchen_stats_mute(true); /* 探针期间不记账不写 KV */
+                kitchen_start(0, 1, "探针A");
+                kitchen_start(1, 2, "探针B");
+                tal_system_sleep(3000); /* 3s：模块级 1s tick 跑 3 拍 */
+                (void)kitchen_status(lanes);
+                if (KTC_ST_RUN != lanes[0].st || KTC_ST_RUN != lanes[1].st) {
+                    p9dok = 0;
+                    PR_ERR("P9d KTC FAIL st0=%d st1=%d", (int)lanes[0].st, (int)lanes[1].st);
+                } else if (lanes[0].remain_s > 59 || lanes[1].remain_s > 119) {
+                    /* 剩余 = ceil((end_ms-now)/1000) 反算：3s 后必须已递减 */
+                    p9dok = 0;
+                    PR_ERR("P9d KTC FAIL remain0=%u remain1=%u (expect decreased)",
+                           (unsigned)lanes[0].remain_s, (unsigned)lanes[1].remain_s);
+                } else {
+                    PR_NOTICE("P9d KTC dual-run ok remain0=%us remain1=%us",
+                              (unsigned)lanes[0].remain_s, (unsigned)lanes[1].remain_s);
+                }
+                kitchen_cancel(1);
+                (void)kitchen_status(lanes);
+                if (KTC_ST_IDLE != lanes[1].st) {
+                    p9dok = 0;
+                    PR_ERR("P9d KTC FAIL cancel st1=%d", (int)lanes[1].st);
+                }
+                kitchen_cancel(0);
+                (void)kitchen_status(lanes);
+                if (KTC_ST_IDLE != lanes[0].st || kitchen_busy() ||
+                    0 != kitchen_ring_count()) {
+                    p9dok = 0;
+                    PR_ERR("P9d KTC FAIL cleanup st0=%d busy=%d ring=%d", (int)lanes[0].st,
+                           kitchen_busy() ? 1 : 0, kitchen_ring_count());
+                } else {
+                    PR_NOTICE("P9d KTC cancel/cleanup ok");
+                }
+
+                (void)kitchen_recent(0, rec1, &rec1_n);
+                kitchen_stats_mute(false); /* 务必恢复：真实计时正常记账 */
+                if (rec1_n != rec0_n || 0 != memcmp(rec0, rec1, sizeof(rec0))) {
+                    p9dok = 0;
+                    PR_ERR("P9d KTC FAIL recent polluted n0=%d n1=%d", rec0_n, rec1_n);
+                } else {
+                    PR_NOTICE("P9d KTC recent untouched ok (n=%d)", rec0_n);
+                }
+                /* 收尾不 kitchen_deinit：kitchen 页此时已建（P8 8.4 relaunch），
+                 * 模块 timer 属"页面在用"状态，deinit 会让已建页失去 tick；
+                 * 0 会话的空转 timer 与"页面开着但没计时"的正常态一致 */
+            }
+        }
+        PR_NOTICE("P9d SELFTEST %s (code=%s, env_missing=%d)",
+                  !p9dok ? "FAIL" : (p9denv ? "PARTIAL" : "PASS"), p9dok ? "ok" : "fail",
+                  p9denv);
     }
 
     /* P5 不再在开机时自动连接：VNC 目标由用户在配置页 CFG 里填写并存 tal_kv，

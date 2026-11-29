@@ -544,8 +544,12 @@ static void __tf_format_and_test(void)
     int rt = 0;
 
     if (FS_APP_STORAGE_TF != fs_app_storage()) {
-        PR_ERR("TF FORMAT skip: no TF card mounted");
-        return;
+        /* 坏卡的挂载窗口只有 ~2s（挂上→目录访问失败→removed→32s 后又挂上），
+         * 等特定时间点撞窗口不现实。mkfs 在设备层操作、不依赖 mount 状态，
+         * 所以无论当前是否挂载都继续走 eject（暂停巡检）+ mkfs，
+         * 成败以 mkfs 自身的 rc 为准（救卡尝试，审查后增补） */
+        PR_WARN("TF FORMAT: card not mounted (storage=%d), mkfs on raw device",
+                (int)fs_app_storage());
     }
 
     PR_WARN("TF FORMAT WILL START IN 10s");

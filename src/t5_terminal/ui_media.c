@@ -8,6 +8,7 @@
 #include "ui_app.h"
 #include "ui_kbd.h"
 #include "audio_app.h"
+#include "voice_memo.h" /* v0.11：媒体页保存的录音同步落一份进 memo/（wave2b INTEGRATION §5） */
 #include "camera_app.h"
 #include "fs_app.h"
 #include "tal_api.h"
@@ -178,6 +179,10 @@ static void save_cb(lv_event_t *e)
         const char *name = strrchr(path, '/');
 
         name = (name != NULL) ? name + 1 : path;
+        /* v0.11（wave2b INTEGRATION §5）：保存的录音同步复制一份进 memo/（时间戳
+         * 改名）。失败只打日志（函数内部 PR_WARN），不影响媒体页保存本身；无卡时
+         * 内部直接拒绝。备忘录列表下次刷新即可看到这条 */
+        (void)voice_memo_import_from_root(name);
         snprintf(s_shot_text, sizeof(s_shot_text), "%s %uKB，用时 %ums", name, (unsigned)(size / 1024),
                  (unsigned)ms);
         PR_NOTICE("wav saved: %s (%u bytes, %u ms)", path, (unsigned)size, (unsigned)ms);
