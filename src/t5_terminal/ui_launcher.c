@@ -13,20 +13,35 @@
  * 点击只调 ui_app_launch(id)：RESIDENT 应用切显隐；按需应用建后进入——
  * 两种生命周期对启动器透明（弹层规矩：格子事件不产生任何 screen 级对象）。
  *
+ * M3.4 收编：格子由手绘 lv_obj（ui_ds_cell 上线前的临时实现）迁到 §3.8
+ * ui_ds_cell 组件——样式（CARD 底/BORDER 描边/UI_RADIUS 圆角）与按下态
+ * （UI_COL_PRESSED，波 1 组件内建，原手绘格缺失）组件内定，本文件只留
+ * 布局尺寸；红点徽标随之接入：留言机格注册 provider（family_note 判定），
+ * 1s timer 心跳 ui_ds_badge_refresh 逐格刷新，"新留言"在启动器格子直接可见。
+ *
+ * 红点数据源口径（M3.4 决策）：provider 只调 family_note_has_unheard()
+ * 纯内存判定（s_latest/s_heard），不在启动器侧调 family_note_refresh 扫
+ * TF 目录——voice_memo 目录上下文是运行期单例（s_dir），ui_memo on_show
+ * 靠"目录纠偏"防 family_note 残留，启动器若周期性把目录切回 family/ 会
+ * 踩掉 ui_memo 开页中的列表刷新上下文。s_latest 的驱动沿（留言落盘/
+ * 播放记账/删除）全部发生在 ui_note 页内，即"有人录了新留言"必然先经过
+ * 留言机页，退出后启动器红点立即由缓存判定出现——语义闭环，无漏报窗口。
+ *
  * 字体：格子中文名与分组标题全部经 lv_font_cjk_16 字表核对（工具/媒体/文件
  * 为 M2 核对；v0.10 追加的 生活/下载/番茄钟 静态脚本核对通过）；
  * 图标用 LV_SYMBOL_*（FontAwesome 区段，随 montserrat 24px 字模编译进固件，
  * 24px 来自 Fonts_Kconfig 的 CONFIG_LV_FONT_MONTSERRAT_24 default y，
- * app_default.config 未显式列出——v0.12 审查纠正原"config 已开 24px"失实表述）。
+ * app_default.config 未显式列出——v0.12 审查纠正原"config 已开 24px"失实
+ * 表述；M3.4 起图标字体选择收进 ui_ds_cell 组件，本文件不再持宏）。
  */
 
 #include "ui_launcher.h"
 
-#include "ui_app.h"
+#include "ui_app.h"      /* UI_APP_ID_* 注册表 id（导航由组件默认走 ui_app_launch） */
+#include "ui_ds.h"       /* M3.4：ui_ds_cell 格子组件 + 红点徽标心跳 */
+#include "family_note.h" /* 留言机红点数据源（未听判定，纯内存） */
 #include "ui_font.h"
-#include "ui_theme.h" /* 波 2c：色值收编全局令牌（原 LCH_COL_* 六宏与
-                       * UI_COL_BG/CARD/BORDER/ACCENT/TEXT_HI/TEXT_LO 逐值
-                       * 相等，删双源改引唯一权威取值表） */
+#include "ui_theme.h" /* 波 2c：色值收编全局令牌（M3.4 起仅分组标题用） */
 
 #include "lvgl.h"
 
@@ -35,10 +50,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* ---------- 视觉参数（色值见 ui_theme.h；布局尺寸留本文件） ---------- */
-
-#define LCH_CELL_W 100 /* 任务规格：格子 ≥100x72 */
-#define LCH_CELL_H 72
+/* ---------- 视觉参数（格子样式/色值在 ui_ds_cell 组件内定；布局尺寸留本文件） ---------- */
 
 #define LCH_PAD_SIDE 4 /* 左右留白：320-8=312 内可横排 3 格（300+2x6 gap） */
 #define LCH_PAD_TOP  8
@@ -97,57 +109,27 @@ static const lch_group_t k_groups[] = {
 
 #define LCH_GROUP_N (int)(sizeof(k_groups) / sizeof(k_groups[0]))
 
-/* 图标字体：montserrat_24 自带 FontAwesome 图标字形（kconfig 默认开）；
- * 若将来 24 被裁掉，回退 montserrat_14（LVGL 默认字体，同样含图标区段） */
-#if defined(LV_FONT_MONTSERRAT_24) && LV_FONT_MONTSERRAT_24
-#define LCH_FONT_ICON (&lv_font_montserrat_24)
-#elif defined(LV_FONT_MONTSERRAT_14) && LV_FONT_MONTSERRAT_14
-#define LCH_FONT_ICON (&lv_font_montserrat_14)
-#else
-#define LCH_FONT_ICON (&lv_font_cjk_16) /* 无图标字形，格子只有文字，功能不残缺 */
-#endif
+/* ---------- 红点徽标（M3.4） ---------- */
 
-/* ---------- 事件 ---------- */
-
-static void cell_cb(lv_event_t *e)
+/**
+ * 留言机红点 provider：未听留言数（0/1）。判定=最新一条 != 最后已听
+ * （family_note.c 单 kv 簿记）；纯内存判定可 1s 心跳频次直调。
+ * 不在此刷 TF 目录的理由见文件头"红点数据源口径"。
+ */
+static int note_badge_provider(void)
 {
-    int id = (int)(intptr_t)lv_event_get_user_data(e);
+    return family_note_has_unheard() ? 1 : 0;
+}
 
-    (void)ui_app_launch(id); /* id 来自静态表，恒合法；失败静默（与 tab_cb 同口径） */
+static void badge_timer_cb(lv_timer_t *t)
+{
+    (void)t;
+
+    ui_ds_badge_refresh(); /* 按注册 provider 逐格 set_badge（组件内 diff，
+                            * 状态不变时 flag/文本幂等，无重绘开销） */
 }
 
 /* ---------- 构建 ---------- */
-
-static void cell_create(lv_obj_t *parent, const lch_cell_t *c)
-{
-    lv_obj_t *cell = lv_obj_create(parent);
-
-    lv_obj_set_size(cell, LCH_CELL_W, LCH_CELL_H);
-    lv_obj_set_style_bg_color(cell, lv_color_hex(UI_COL_CARD), 0);
-    lv_obj_set_style_bg_opa(cell, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_color(cell, lv_color_hex(UI_COL_BORDER), 0);
-    lv_obj_set_style_border_width(cell, 1, 0);
-    lv_obj_set_style_radius(cell, 8, 0);
-    lv_obj_set_style_pad_all(cell, 0, 0);
-    lv_obj_set_style_shadow_width(cell, 0, 0);
-    lv_obj_remove_flag(cell, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_add_flag(cell, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(cell, cell_cb, LV_EVENT_CLICKED, (void *)(intptr_t)c->app_id);
-
-    lv_obj_t *icon = lv_label_create(cell);
-
-    lv_label_set_text(icon, c->icon);
-    lv_obj_set_style_text_font(icon, LCH_FONT_ICON, 0);
-    lv_obj_set_style_text_color(icon, lv_color_hex(UI_COL_ACCENT), 0);
-    lv_obj_align(icon, LV_ALIGN_TOP_MID, 0, 10);
-
-    lv_obj_t *lbl = lv_label_create(cell);
-
-    lv_label_set_text(lbl, c->name);
-    lv_obj_set_style_text_font(lbl, &lv_font_cjk_16, 0);
-    lv_obj_set_style_text_color(lbl, lv_color_hex(UI_COL_TEXT_HI), 0);
-    lv_obj_align(lbl, LV_ALIGN_BOTTOM_MID, 0, -8);
-}
 
 static void group_create(lv_obj_t *scroll, const lch_group_t *g)
 {
@@ -170,12 +152,21 @@ static void group_create(lv_obj_t *scroll, const lch_group_t *g)
     lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
 
     for (int i = 0; i < g->cell_n; i++) {
-        cell_create(row, &g->cells[i]);
+        /* M3.4：格子建 ui_ds_cell（100x72/样式/按下态/点击默认导航组件内定；
+         * extra_cb=NULL → cell_event_cb 走 ui_app_launch，同原 cell_cb 口径）。
+         * 建格子同时向 ui_ds 徽标表登记（s_badge_cell[app_id]，provider 注册
+         * 见 ui_launcher_create） */
+        (void)ui_ds_cell(row, g->cells[i].icon, g->cells[i].name, g->cells[i].app_id, NULL);
     }
 }
 
 lv_obj_t *ui_launcher_create(lv_obj_t *parent)
 {
+    /* 红点徽标：注册留言机 provider + 1s 心跳（组件层 diff，开销可忽略；
+     * 启动器 RESIDENT 常驻只建一次，timer 随页生命周期，无悬垂） */
+    ui_ds_badge_register(UI_APP_ID_NOTE, note_badge_provider);
+    lv_timer_create(badge_timer_cb, 1000, NULL);
+
     /* 整页竖向滚动容器（lv_obj 默认可滚），flex 列排分组 */
     lv_obj_t *scroll = lv_obj_create(parent);
 
