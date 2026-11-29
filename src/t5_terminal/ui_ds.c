@@ -171,6 +171,9 @@ static void ds_btn_apply_style(lv_obj_t *btn, ui_ds_btn_style_t style)
     case UI_DS_BTN_DANGER:    bg = UI_COL_DANGER;  fg = UI_COL_BTN_TEXT; break;
     case UI_DS_BTN_SUCCESS:   bg = UI_COL_OK;      fg = UI_COL_BTN_TEXT; break;
     case UI_DS_BTN_WARN:      bg = UI_COL_AMBER;   fg = UI_COL_BTN_TEXT; break;
+    case UI_DS_BTN_CARD:      bg = UI_COL_CARD;    fg = UI_COL_BTN_TEXT; break;
+    case UI_DS_BTN_TEAL:      bg = UI_COL_TEAL;    fg = UI_COL_BTN_TEXT; break;
+    case UI_DS_BTN_PURPLE:    bg = UI_COL_PURPLE;  fg = UI_COL_BTN_TEXT; break;
     default: break;
     }
 
@@ -240,6 +243,22 @@ lv_obj_t *ui_ds_btn_at(lv_obj_t *parent, int x, int y, int w, const char *text,
                        ui_ds_btn_style_t style, ui_ds_btn_cb_t cb)
 {
     return ds_btn_build(parent, x, y, w, text, style, cb);
+}
+
+lv_obj_t *ui_ds_btn_bar_at(lv_obj_t *parent, int x, int y, int w, int h, const char *text,
+                           ui_ds_btn_style_t style, ui_ds_btn_cb_t cb)
+{
+    lv_obj_t *btn = ds_btn_build(parent, x, y, w, text, style, cb);
+
+    /* 豁免带 clamp：24 以下仍抬 24（再小按不中），40 及以上归位标准高。
+     * 场景豁免口径见 ui_ds.h 本函数注释（信息条 32 高规范 / 键条键帽） */
+    if (h < 24) {
+        h = 24;
+    } else if (h > UI_DS_BTN_H) {
+        h = UI_DS_BTN_H;
+    }
+    lv_obj_set_size(btn, (int32_t)w, (int32_t)h);
+    return btn;
 }
 
 /** 禁用态：DISABLED 底 + TEXT_LO 字 + 清 CLICKABLE（点了没反应→不可点感）；

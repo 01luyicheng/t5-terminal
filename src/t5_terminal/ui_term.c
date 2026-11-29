@@ -4,6 +4,23 @@
  *
  * 线程约定：SSH 收包回调只调 vt_feed()（不碰 LVGL）；
  * 渲染和控件操作只在 LVGL 定时器（100 ms）里做。
+ *
+ * M3.3 会话型迁移（设计系统 v2 §4.1/§5.1）：
+ * - 按钮：信息条"会话/连接"（72/80x32）与底部键条 9 键（34x32）全部迁
+ *   ui_ds_btn_bar_at（ui_ds_btn_at 的 32 高豁免变体：信息条 32 高规范内嵌
+ *   按钮与键条键帽为既有批准豁免口径，豁免注释见 ui_ds.h）；键帽=CARD、
+ *   KBD 开关=TEAL、连接=PRIMARY、会话=SECONDARY——原字面量底色一一同值收编。
+ * - 信息条状态行迁 ui_ds_status_line/set（DOT 截断+语义色组件内建），
+ *   label_new/btn_new 私有工厂删除。
+ * - canvas 40x21 网格渲染（vt.c 链路）是核心资产，保留手写不动。
+ * - workspace 取舍：不调用 ui_ds_page_workspace(true)。设计文档 §会话型定义
+ *   的"连接后 header/status 隐藏、body 铺满"前提是 shell 骨架页；本页是
+ *   RESIDENT tab 页，无 shell header/status 可隐藏——信息条是实时状态载体
+ *   （连接状态着色/断线原因/重连与会话切换提示），键条是终端核心输入
+ *   （^C/^D/ESC/方向键，KBD 可开关软键盘但特殊键只在键条），且 canvas 由
+ *   VT 网格 40x21 固定 336 高，body 铺满不增有效面积。满页"信息条(32)+
+ *   canvas(336)+键条(36)"本身就是工作区形态，与用户既有交互习惯一致，
+ *   按任务口径以现有交互为准做最小迁移。
  */
 
 #include "ui_term.h"
@@ -13,7 +30,7 @@
 #include "ui_kbd.h"
 #include "ui_sessions.h"
 #include "session_store.h"
-#include "ui_theme.h" /* 波 2b：设计令牌（按下态/圆角/信息条 32 高规范） */
+#include "ui_ds.h" /* M3.3：按钮/状态行组件（含 ui_theme 令牌） */
 #include "vt.h"
 #include "ssh_client.h"
 #include "tal_api.h"
@@ -67,61 +84,22 @@ static const char *s_key_labels[TERM_KEY_NUM] = {"^C", "^D", "ESC", "TAB", "<", 
 static const char *s_key_bytes[TERM_KEY_NUM] = {"\x03", "\x04", "\x1b", "\t",
                                                 "\x1b[D", "\x1b[A", "\x1b[B", "\x1b[C", NULL};
 
-/* ---------- 工具 ---------- */
-
-static lv_obj_t *label_new(lv_obj_t *parent, const char *text, const lv_font_t *font, uint32_t color)
-{
-    lv_obj_t *lbl = lv_label_create(parent);
-
-    lv_label_set_text(lbl, text);
-    if (font) {
-        lv_obj_set_style_text_font(lbl, font, 0);
-    }
-    lv_obj_set_style_text_color(lbl, lv_color_hex(color), 0);
-
-    return lbl;
-}
-
-static lv_obj_t *btn_new(lv_obj_t *parent, int x, int y, int w, int h, const char *text, uint32_t bg,
-                         lv_event_cb_t cb)
-{
-    lv_obj_t *btn = lv_button_create(parent);
-    lv_obj_t *lbl = NULL;
-
-    lv_obj_set_pos(btn, x, y);
-    lv_obj_set_size(btn, w, h);
-    lv_obj_set_style_bg_color(btn, lv_color_hex(bg), 0);
-    lv_obj_set_style_bg_color(btn, lv_color_hex(UI_COL_PRESSED), LV_STATE_PRESSED);
-    lv_obj_set_style_radius(btn, UI_RADIUS, 0);
-    lv_obj_set_style_border_width(btn, 0, 0);
-    lv_obj_set_style_shadow_width(btn, 0, 0);
-    lv_obj_set_style_pad_all(btn, 0, 0);
-
-    lbl = label_new(btn, text, &lv_font_cjk_16, 0xffffff);
-    lv_obj_center(lbl);
-
-    if (cb) {
-        lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
-    }
-
-    return btn;
-}
-
 /* ---------- 状态显示 ---------- */
 
-static uint32_t state_color(SSH_CLIENT_STATE_E st)
+/* M3.3：五态着色收敛为语义枚举（组件内映射令牌，应用不再持色值） */
+static ui_ds_st_t state_st(SSH_CLIENT_STATE_E st)
 {
     switch (st) {
     case SSH_ST_SHELL:
-        return UI_COL_OK; /* 绿：已进 shell */
+        return UI_DS_ST_OK; /* 绿：已进 shell */
     case SSH_ST_CONNECTING:
     case SSH_ST_HANDSHAKE:
     case SSH_ST_AUTH:
-        return UI_COL_WARN; /* 黄：握手中 */
+        return UI_DS_ST_WARN; /* 黄：握手中 */
     case SSH_ST_ERROR:
-        return UI_COL_ERR_TEXT; /* 红：出错 */
+        return UI_DS_ST_ERR; /* 红：出错 */
     default:
-        return UI_COL_TEXT_MID; /* 灰：空闲 */
+        return UI_DS_ST_INFO; /* 灰：空闲 */
     }
 }
 
@@ -136,8 +114,7 @@ static void info_refresh(void)
     }
     /* 会话切换提示优先显示 3 s，让用户明确旧会话已断开 */
     if ('\0' != s_note[0] && (int32_t)(s_note_until - now) > 0) {
-        lv_label_set_text(s_info_lbl, s_note);
-        lv_obj_set_style_text_color(s_info_lbl, lv_color_hex(UI_COL_WARN), 0);
+        ui_ds_status_line_set(s_info_lbl, s_note, UI_DS_ST_WARN);
         return;
     }
     s_note[0] = '\0';
@@ -150,8 +127,7 @@ static void info_refresh(void)
     } else {
         snprintf(buf, sizeof(buf), "SSH: %s %s", ui_text_ssh_state(st_text), s_conn_text);
     }
-    lv_label_set_text(s_info_lbl, buf);
-    lv_obj_set_style_text_color(s_info_lbl, lv_color_hex(state_color(ssh_client_state())), 0);
+    ui_ds_status_line_set(s_info_lbl, buf, state_st(ssh_client_state()));
 }
 
 /* ---------- 数据 / 按键 ---------- */
@@ -182,9 +158,9 @@ static void send_bytes(const char *bytes, uint32_t len)
     ssh_client_send((const uint8_t *)bytes, len);
 }
 
-static void key_bar_cb(lv_event_t *e)
+static void key_bar_cb(void *ud)
 {
-    int idx = (int)(intptr_t)lv_event_get_user_data(e);
+    int idx = (int)(intptr_t)ud;
 
     if (idx < 0 || idx >= TERM_KEY_NUM) {
         return;
@@ -239,11 +215,11 @@ static void term_open(const SSH_CFG_T *cfg, const char *name)
     }
 }
 
-static void conn_cb(lv_event_t *e)
+static void conn_cb(void *ud)
 {
     SSH_CFG_T cfg;
 
-    (void)e;
+    (void)ud;
 
     if (0 != ui_settings_apply_cfg(&cfg) || cfg.host[0] == '\0') {
         ui_term_set_conn_text("未配置");
@@ -319,9 +295,9 @@ static bool term_session_active(const SESSION_T *s)
     return (0 == strcmp(s->host, s_active_host)) && (port == s_active_port);
 }
 
-static void sessions_cb(lv_event_t *e)
+static void sessions_cb(void *ud)
 {
-    (void)e;
+    (void)ud;
 
     ui_sessions_show(s_sess);
 }
@@ -402,16 +378,14 @@ lv_obj_t *ui_term_create(lv_obj_t *page)
     lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, 0);
     lv_obj_remove_flag(bar, LV_OBJ_FLAG_SCROLLABLE);
 
-    s_info_lbl = label_new(bar, "SSH: 空闲 -", &lv_font_cjk_16, UI_COL_TEXT_MID);
-    lv_obj_set_pos(s_info_lbl, 4, 0);
-    lv_obj_set_width(s_info_lbl, 150);
-    /* DOT：目标主机/错误原因超长时按字素截断，不切半个汉字 */
-    lv_label_set_long_mode(s_info_lbl, LV_LABEL_LONG_DOT);
+    /* 状态行：语义色五态 + DOT 截断（目标主机/错误原因超长按字素截断）组件内建 */
+    s_info_lbl = ui_ds_status_line(bar, 4, 0, 150, "SSH: 空闲 -", UI_DS_ST_INFO);
 
     /* 信息条内嵌按钮：高 = TERM_INFO_H 32（信息条 32 高规范内），触控高度
-     * 豁免（波 2c 审查口径：信息条 32 高内的按钮不强制 40） */
-    btn_new(bar, 158, 0, 72, TERM_INFO_H, "会话", UI_COL_BORDER, sessions_cb);
-    btn_new(bar, 236, 0, 80, TERM_INFO_H, "连接", UI_COL_PRIMARY, conn_cb);
+     * 豁免（波 2c 审查口径：信息条 32 高内的按钮不强制 40，豁免口径见
+     * ui_ds.h ui_ds_btn_bar_at 注释） */
+    ui_ds_btn_bar_at(bar, 158, 0, 72, TERM_INFO_H, "会话", UI_DS_BTN_SECONDARY, sessions_cb);
+    ui_ds_btn_bar_at(bar, 236, 0, 80, TERM_INFO_H, "连接", UI_DS_BTN_PRIMARY, conn_cb);
 
     /* canvas：缓冲只分配一次，VT 渲染直接写 uint16 像素 */
     if (NULL == s_buf) {
@@ -433,16 +407,17 @@ lv_obj_t *ui_term_create(lv_obj_t *page)
         PR_ERR("TERM canvas buffer malloc failed");
     }
 
-    /* 底部特殊键条：9 个 34 px 按钮，间距 1 px，整体居中 */
+    /* 底部特殊键条：9 个 34 px 键帽（32 高键条豁免口径，见 ui_ds.h），间距
+     * 1 px，整体居中；键帽=CARD、KBD 开关=TEAL（原字面量同值收编） */
     int bar_w = TERM_KEY_NUM * TERM_KEY_W + (TERM_KEY_NUM - 1) * TERM_KEY_GAP;
     int start_x = (TERM_W - bar_w) / 2;
 
     for (int i = 0; i < TERM_KEY_NUM; i++) {
         int x = start_x + i * (TERM_KEY_W + TERM_KEY_GAP);
-        lv_obj_t *btn = btn_new(s_page, x, TERM_KEYS_Y + 2, TERM_KEY_W, TERM_KEYS_H - 4,
-                                s_key_labels[i],
-                                (TERM_KEY_NUM - 1 == i) ? UI_COL_TEAL : UI_COL_CARD,
-                                key_bar_cb);
+        lv_obj_t *btn = ui_ds_btn_bar_at(s_page, x, TERM_KEYS_Y + 2, TERM_KEY_W, TERM_KEYS_H - 4,
+                                         s_key_labels[i],
+                                         (TERM_KEY_NUM - 1 == i) ? UI_DS_BTN_TEAL : UI_DS_BTN_CARD,
+                                         key_bar_cb);
 
         if (btn != NULL) {
             lv_obj_set_user_data(btn, (void *)(intptr_t)i);

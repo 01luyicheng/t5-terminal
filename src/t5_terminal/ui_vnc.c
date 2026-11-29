@@ -3,6 +3,27 @@
  * @brief P5 VNC 页：远端画面 + 触屏指针 + 软键盘转发 + 配置覆盖层
  *
  * 线程约定：网络线程只写 PSRAM 帧缓冲；LVGL 定时器里 take_frame 拷进 canvas。
+ *
+ * M3.3 会话型迁移（设计系统 v2 §4.1/§5.1）：
+ * - 按钮：信息条"会话/配置/连接"（46/42/50x32）与底部键条 9 键（34x32）迁
+ *   ui_ds_btn_bar_at（ui_ds_btn_at 的 32 高豁免变体：信息条 32 高规范内嵌
+ *   按钮与键条键帽为既有批准豁免口径，豁免注释见 ui_ds.h）；配置面板三钮
+ *   （140/140/296x40）迁 ui_ds_btn_at。键帽=CARD、KBD=TEAL、连接/保存并连接
+ *   =PRIMARY、会话/配置/关闭=SECONDARY、协议钮=TEAL/PURPLE 运行时切——
+ *   原字面量底色一一同值收编，btn_new 私有工厂删除。
+ * - 信息条状态行迁 ui_ds_status_line/set（DOT+语义色内建）；label_new 收敛
+ *   为令牌色签名；配置 overlay 色值并入令牌（满屏底 0x0f172a=UI_COL_BG、
+ *   标题 0x7dd3fc=ACCENT、说明 0x94a3b8=TEXT_MID、弱提示 0x64748b=TEXT_LO）。
+ * - VNC 画布 + 触摸指针手势（长按右键/拖动）+ 键盘 RFB 转发是核心资产，
+ *   保留手写不动；vnc_client 协议层、断线重试（RETRYING 3 次）、帧拷链路
+ *   全部不碰。hint 行因需要 WRAP 多行居中（组件 status_line 为单行 DOT）
+ *   保留手写 label，色走令牌。
+ * - workspace 取舍：不调用 ui_ds_page_workspace(true)。理由同 ui_term（本页
+ *   是 RESIDENT tab 页、无 shell header/status 可隐藏），另有 vnc 特有约束：
+ *   信息条常显承载 分辨率/fps/速率/重试计数 实时数据（连接后恰是数据峰值
+ *   期），键条是远端控制键唯一入口；canvas 缓冲 320x334 固定，body 铺满
+ *   不增有效面积。满页"信息条(32)+canvas(334)+hint/键条"即工作区形态，
+ *   以现有交互为准做最小迁移。
  */
 
 #include "ui_vnc.h"
@@ -11,7 +32,7 @@
 #include "ui_kbd.h"
 #include "ui_sessions.h"
 #include "session_store.h"
-#include "ui_theme.h" /* 波 2b：设计令牌（按下态/圆角/信息条 32 高规范） */
+#include "ui_ds.h" /* M3.3：按钮/状态行组件（含 ui_theme 令牌） */
 #include "vnc_client.h"
 
 #include "tal_api.h"
@@ -93,41 +114,17 @@ static void __on_kbd_raw(uint8_t ch);
 
 /* ---------- 小工具 ---------- */
 
-static lv_obj_t *label_new(lv_obj_t *parent, const char *text, const lv_font_t *font, uint32_t color)
+/* M3.3：label 工厂收敛为令牌色签名（font 恒 cjk_16、色只收语义宏，
+ * sleep/pomo 先例口径），btn_new 已删除（按钮一律 ui_ds_btn*） */
+static lv_obj_t *label_new(lv_obj_t *parent, const char *text, uint32_t color)
 {
     lv_obj_t *lbl = lv_label_create(parent);
 
     lv_label_set_text(lbl, text);
-    if (font) {
-        lv_obj_set_style_text_font(lbl, font, 0);
-    }
+    lv_obj_set_style_text_font(lbl, &lv_font_cjk_16, 0);
     lv_obj_set_style_text_color(lbl, lv_color_hex(color), 0);
 
     return lbl;
-}
-
-static lv_obj_t *btn_new(lv_obj_t *parent, int x, int y, int w, int h, const char *text, uint32_t bg,
-                         lv_event_cb_t cb)
-{
-    lv_obj_t *btn = lv_button_create(parent);
-
-    lv_obj_set_pos(btn, x, y);
-    lv_obj_set_size(btn, w, h);
-    lv_obj_set_style_bg_color(btn, lv_color_hex(bg), 0);
-    lv_obj_set_style_bg_color(btn, lv_color_hex(UI_COL_PRESSED), LV_STATE_PRESSED);
-    lv_obj_set_style_radius(btn, UI_RADIUS, 0);
-    lv_obj_set_style_border_width(btn, 0, 0);
-    lv_obj_set_style_shadow_width(btn, 0, 0);
-    lv_obj_set_style_pad_all(btn, 0, 0);
-
-    lv_obj_t *lbl = label_new(btn, text, &lv_font_cjk_16, 0xffffff);
-
-    lv_obj_center(lbl);
-    if (cb) {
-        lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
-    }
-
-    return btn;
 }
 
 static lv_obj_t *textarea_new(lv_obj_t *parent, int x, int y, int w, int h, const char *text)
@@ -141,7 +138,7 @@ static lv_obj_t *textarea_new(lv_obj_t *parent, int x, int y, int w, int h, cons
     lv_obj_set_style_text_color(ta, lv_color_hex(UI_COL_TEXT_HI), 0);
     lv_obj_set_style_border_color(ta, lv_color_hex(UI_COL_PRIMARY), 0);
     lv_obj_set_style_border_width(ta, 1, 0);
-    lv_obj_set_style_radius(ta, 6, 0);
+    lv_obj_set_style_radius(ta, UI_RADIUS, 0);
     lv_obj_set_style_pad_all(ta, 6, 0);
     lv_obj_set_style_text_font(ta, &lv_font_cjk_16, 0);
     lv_textarea_set_one_line(ta, true);
@@ -312,9 +309,9 @@ static void vnc_connect_session(const SESSION_T *s)
     info_refresh();
 }
 
-static void sessions_cb(lv_event_t *e)
+static void sessions_cb(void *ud)
 {
-    (void)e;
+    (void)ud;
 
     ui_sessions_show(s_sess);
 }
@@ -325,22 +322,23 @@ static void info_refresh(void)
 {
     VNC_STATE_E st = vnc_client_state();
     char buf[128];
-    uint32_t color = 0x94a3b8;
+    ui_ds_st_t st_col = UI_DS_ST_INFO;
 
+    /* M3.3：五态着色收敛为语义枚举（组件内映射令牌，应用不再持色值） */
     switch (st) {
     case VNC_ST_READY:
-        color = 0x4ade80;
+        st_col = UI_DS_ST_OK;
         break;
     case VNC_ST_CONNECTING:
     case VNC_ST_HANDSHAKE:
     case VNC_ST_RETRYING:
-        color = 0xfbbf24;
+        st_col = UI_DS_ST_WARN;
         break;
     case VNC_ST_ERROR:
-        color = 0xf87171;
+        st_col = UI_DS_ST_ERR;
         break;
     default:
-        color = 0x94a3b8;
+        st_col = UI_DS_ST_INFO;
         break;
     }
 
@@ -364,11 +362,10 @@ static void info_refresh(void)
             char rbuf[160];
 
             snprintf(rbuf, sizeof(rbuf), "RDP/VNC 后端: %s", buf);
-            lv_label_set_text(s_info, rbuf);
+            ui_ds_status_line_set(s_info, rbuf, st_col);
         } else {
-            lv_label_set_text(s_info, buf);
+            ui_ds_status_line_set(s_info, buf, st_col);
         }
-        lv_obj_set_style_text_color(s_info, lv_color_hex(color), 0);
     }
     if (NULL != s_hint) {
         if (VNC_ST_READY == st) {
@@ -396,11 +393,11 @@ static void info_refresh(void)
 
 /* ---------- 事件 ---------- */
 
-static void conn_cb(lv_event_t *e)
+static void conn_cb(void *ud)
 {
     VNC_STATE_E st = vnc_client_state();
 
-    (void)e;
+    (void)ud;
 
     if (VNC_ST_READY == st || VNC_ST_CONNECTING == st || VNC_ST_HANDSHAKE == st ||
         VNC_ST_RETRYING == st) {
@@ -414,9 +411,9 @@ static void conn_cb(lv_event_t *e)
     info_refresh();
 }
 
-static void cfg_open_cb(lv_event_t *e)
+static void cfg_open_cb(void *ud)
 {
-    (void)e;
+    (void)ud;
 
     if (NULL == s_overlay) {
         return;
@@ -436,9 +433,9 @@ static void cfg_open_cb(lv_event_t *e)
     lv_obj_move_foreground(s_overlay);
 }
 
-static void cfg_close_cb(lv_event_t *e)
+static void cfg_close_cb(void *ud)
 {
-    (void)e;
+    (void)ud;
 
     __save_cfg();
     if (NULL != s_overlay) {
@@ -452,27 +449,24 @@ static void cfg_close_cb(lv_event_t *e)
     info_refresh();
 }
 
+/* 协议钮运行时同步：文本随协议切换，style 随协议切 TEAL（VNC）/PURPLE（RDP）
+ * （M3.3：原"取 child(0) 改 label+手写 bg_color"收敛为组件 set_text/set_style） */
 static void __proto_btn_sync(void)
 {
-    lv_obj_t *lbl = NULL;
-
     if (NULL == s_proto_btn) {
         return;
     }
-    lbl = lv_obj_get_child(s_proto_btn, 0);
-    if (NULL == lbl) {
-        return;
-    }
-    lv_label_set_text(lbl, (SESSION_PROTO_RDP == s_proto) ? "协议：RDP（xrdp 的 VNC 后端）"
-                                                           : "协议：VNC（原生 RFB）");
+    ui_ds_btn_set_text(s_proto_btn, (SESSION_PROTO_RDP == s_proto)
+                                        ? "协议：RDP（xrdp 的 VNC 后端）"
+                                        : "协议：VNC（原生 RFB）");
     /* RDP=紫（UI_COL_PURPLE，远程协议族与 SSH/AI 同标识）/VNC=深青（次操作） */
-    lv_obj_set_style_bg_color(s_proto_btn,
-                              lv_color_hex((SESSION_PROTO_RDP == s_proto) ? UI_COL_PURPLE : UI_COL_TEAL), 0);
+    ui_ds_btn_set_style(s_proto_btn,
+                        (SESSION_PROTO_RDP == s_proto) ? UI_DS_BTN_PURPLE : UI_DS_BTN_TEAL);
 }
 
-static void proto_cb(lv_event_t *e)
+static void proto_cb(void *ud)
 {
-    (void)e;
+    (void)ud;
 
     s_proto = (SESSION_PROTO_RDP == s_proto) ? SESSION_PROTO_VNC : SESSION_PROTO_RDP;
     __kv_write(KV_PROTO, (SESSION_PROTO_RDP == s_proto) ? "rdp" : "vnc");
@@ -480,9 +474,9 @@ static void proto_cb(lv_event_t *e)
     PR_NOTICE("VNC page proto -> %s", (SESSION_PROTO_RDP == s_proto) ? "RDP(vnc backend)" : "VNC");
 }
 
-static void cfg_save_conn_cb(lv_event_t *e)
+static void cfg_save_conn_cb(void *ud)
 {
-    (void)e;
+    (void)ud;
 
     __save_cfg();
     if (NULL != s_overlay) {
@@ -621,9 +615,9 @@ static void key_ctrl(uint32_t ks)
     (void)vnc_client_key(KS_CTRL_L, false);
 }
 
-static void key_bar_cb(lv_event_t *e)
+static void key_bar_cb(void *ud)
 {
-    int idx = (int)(intptr_t)lv_event_get_user_data(e);
+    int idx = (int)(intptr_t)ud;
 
     if (idx < 0 || idx >= KEY_NUM) {
         return;
@@ -713,16 +707,17 @@ static void build_overlay(lv_obj_t *page)
     lv_obj_remove_style_all(ov);
     lv_obj_set_size(ov, 320, PANEL_H);
     lv_obj_set_pos(ov, 0, 0);
-    lv_obj_set_style_bg_color(ov, lv_color_hex(0x0f172a), 0);
+    /* M3.3 令牌收编：满屏底 0x0f172a 并入 UI_COL_BG（近同值，视觉无差异） */
+    lv_obj_set_style_bg_color(ov, lv_color_hex(UI_COL_BG), 0);
     lv_obj_set_style_bg_opa(ov, LV_OPA_COVER, 0);
     lv_obj_set_style_border_color(ov, lv_color_hex(UI_COL_PRIMARY), 0);
     lv_obj_set_style_border_width(ov, 1, 0);
     lv_obj_set_style_pad_all(ov, 8, 0);
     lv_obj_remove_flag(ov, LV_OBJ_FLAG_SCROLLABLE);
 
-    label_new(ov, "VNC 配置", &lv_font_cjk_16, 0x7dd3fc);
+    label_new(ov, "VNC 配置", UI_COL_ACCENT);
 
-    lv_obj_t *l1 = label_new(ov, "HOST[:端口] 例 192.0.2.3:5900", &lv_font_cjk_16, 0x94a3b8);
+    lv_obj_t *l1 = label_new(ov, "HOST[:端口] 例 192.0.2.3:5900", UI_COL_TEXT_MID);
     lv_obj_set_pos(l1, 0, 36);
 
     s_ta_host = textarea_new(ov, 0, 56, 296, 40, s_host);
@@ -730,7 +725,7 @@ static void build_overlay(lv_obj_t *page)
 
     s_lbl_pass = label_new(ov,
                            ('\0' != s_pass[0]) ? "VNC 密码：已设置（点按重设）" : "VNC 密码：未设置",
-                           &lv_font_cjk_16, 0x94a3b8);
+                           UI_COL_TEXT_MID);
     lv_obj_set_pos(s_lbl_pass, 0, 100);
 
     s_ta_pass = textarea_new(ov, 0, 120, 296, 40, "");
@@ -741,20 +736,21 @@ static void build_overlay(lv_obj_t *page)
 
     lv_obj_t *l3 = label_new(ov,
                              "按住拖动；下方按键发 X11: Ctrl+C/D、方向键、TAB/ESC、回车",
-                             &lv_font_cjk_16, 0x64748b);
+                             UI_COL_TEXT_LO);
     lv_obj_set_pos(l3, 0, 168);
     lv_obj_set_width(l3, 296);
 
-    btn_new(ov, 0, 216, 140, 40, "保存并连接", UI_COL_PRIMARY, cfg_save_conn_cb);
-    btn_new(ov, 156, 216, 140, 40, "关闭", UI_COL_BORDER, cfg_close_cb);
+    ui_ds_btn_at(ov, 0, 216, 140, "保存并连接", UI_DS_BTN_PRIMARY, cfg_save_conn_cb);
+    ui_ds_btn_at(ov, 156, 216, 140, "关闭", UI_DS_BTN_SECONDARY, cfg_close_cb);
 
-    /* RDP 入口：不实现原生 RDP 协议栈，走 xrdp 的 VNC 后端（仍是 RFB 客户端） */
-    s_proto_btn = btn_new(ov, 0, 260, 296, 40, "协议：VNC（原生 RFB）", UI_COL_TEAL, proto_cb);
+    /* RDP 入口：不实现原生 RDP 协议栈，走 xrdp 的 VNC 后端（仍是 RFB 客户端）；
+     * 初始 TEAL，__proto_btn_sync 按协议切 TEAL/PURPLE */
+    s_proto_btn = ui_ds_btn_at(ov, 0, 260, 296, "协议：VNC（原生 RFB）", UI_DS_BTN_TEAL, proto_cb);
     {
         lv_obj_t *l4 = label_new(ov,
                                  "RDP 选项只是经 xrdp 的 VNC 后端接入（端口同 5900），"
                                  "非原生 RDP 协议",
-                                 &lv_font_cjk_16, UI_COL_TEXT_LO);
+                                 UI_COL_TEXT_LO);
 
         lv_obj_set_pos(l4, 0, 306);
         lv_obj_set_width(l4, 296);
@@ -780,17 +776,15 @@ lv_obj_t *ui_vnc_create(lv_obj_t *page)
     lv_obj_set_style_bg_opa(bar, LV_OPA_TRANSP, 0);
     lv_obj_remove_flag(bar, LV_OBJ_FLAG_SCROLLABLE);
 
-    s_info = label_new(bar, "VNC 空闲", &lv_font_cjk_16, UI_COL_TEXT_MID);
-    lv_obj_set_pos(s_info, 0, 0);
-    /* DOT：主机名/错误原因超长时按字素截断，不切半个汉字 */
-    lv_label_set_long_mode(s_info, LV_LABEL_LONG_DOT);
-    lv_obj_set_width(s_info, 170);
+    /* 状态行：语义色五态 + DOT 截断（主机名/错误原因超长按字素截断）组件内建 */
+    s_info = ui_ds_status_line(bar, 0, 0, 170, "VNC 空闲", UI_DS_ST_INFO);
 
     /* 信息条内嵌按钮：高 = INFO_H 32（信息条 32 高规范内），触控高度豁免
-     * （波 2c 审查口径，与 ui_term 信息条同款） */
-    btn_new(bar, 174, 0, 46, INFO_H, "会话", UI_COL_BORDER, sessions_cb);
-    btn_new(bar, 224, 0, 42, INFO_H, "配置", UI_COL_BORDER, cfg_open_cb);
-    btn_new(bar, 270, 0, 50, INFO_H, "连接", UI_COL_PRIMARY, conn_cb);
+     * （波 2c 审查口径，与 ui_term 信息条同款；豁免口径见 ui_ds.h
+     * ui_ds_btn_bar_at 注释） */
+    ui_ds_btn_bar_at(bar, 174, 0, 46, INFO_H, "会话", UI_DS_BTN_SECONDARY, sessions_cb);
+    ui_ds_btn_bar_at(bar, 224, 0, 42, INFO_H, "配置", UI_DS_BTN_SECONDARY, cfg_open_cb);
+    ui_ds_btn_bar_at(bar, 270, 0, 50, INFO_H, "连接", UI_DS_BTN_PRIMARY, conn_cb);
 
     /* canvas */
     if (NULL == s_buf) {
@@ -814,22 +808,25 @@ lv_obj_t *ui_vnc_create(lv_obj_t *page)
         PR_ERR("VNC canvas buffer malloc failed");
     }
 
-    s_hint = label_new(page, "点「连接」后，触摸和按键发往远端", &lv_font_cjk_16,
-                       0x94a3b8);
+    /* hint 行保留手写（需 WRAP 多行居中，组件 status_line 为单行 DOT），
+     * 色走令牌（M3.3：0x94a3b8 并入 TEXT_MID） */
+    s_hint = label_new(page, "点「连接」后，触摸和按键发往远端", UI_COL_TEXT_MID);
     lv_obj_set_pos(s_hint, 8, 150);
     lv_obj_set_width(s_hint, 304);
     lv_label_set_long_mode(s_hint, LV_LABEL_LONG_WRAP);
     lv_obj_set_style_text_align(s_hint, LV_TEXT_ALIGN_CENTER, 0);
 
-    /* 底部特殊键 */
+    /* 底部特殊键：键帽 32 高键条豁免口径（见 ui_ds.h ui_ds_btn_bar_at 注释）；
+     * 键帽=CARD、KBD 开关=TEAL（原字面量同值收编） */
     {
         int bar_w = KEY_NUM * KEY_W + (KEY_NUM - 1) * KEY_GAP;
         int start_x = (VNC_W - bar_w) / 2;
 
         for (int i = 0; i < KEY_NUM; i++) {
-            lv_obj_t *btn = btn_new(page, start_x + i * (KEY_W + KEY_GAP), KEYS_Y + 2, KEY_W,
-                                    KEYS_H - 4, s_key_labels[i],
-                                    (KEY_NUM - 1 == i) ? UI_COL_TEAL : UI_COL_CARD, key_bar_cb);
+            lv_obj_t *btn = ui_ds_btn_bar_at(page, start_x + i * (KEY_W + KEY_GAP), KEYS_Y + 2,
+                                             KEY_W, KEYS_H - 4, s_key_labels[i],
+                                             (KEY_NUM - 1 == i) ? UI_DS_BTN_TEAL : UI_DS_BTN_CARD,
+                                             key_bar_cb);
 
             if (NULL != btn) {
                 lv_obj_set_user_data(btn, (void *)(intptr_t)i);

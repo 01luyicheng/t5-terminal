@@ -125,7 +125,7 @@ void ui_ds_page_delete(ui_ds_page_t *pg);
 /* ---------------- 按钮 ui_ds_btn（§3.2） ---------------- */
 
 /**
- * 6 语义 style（每屏至多 1 个 PRIMARY 主操作；色值由组件内定，API 形状上
+ * 9 语义 style（每屏至多 1 个 PRIMARY 主操作；色值由组件内定，API 形状上
  * 堵死色板外颜色）：
  *   PRIMARY   UI_COL_PRIMARY 底白字（确定/主操作）
  *   SECONDARY UI_COL_BORDER  底白字（次操作/工具钮）
@@ -134,6 +134,12 @@ void ui_ds_page_delete(ui_ds_page_t *pg);
  *   SUCCESS   UI_COL_OK      底白字（"在线/就绪"类强调，少用）
  *   WARN      UI_COL_AMBER   底白字（M3.2 增量，仪表型"暂停/忙碌/取消"警示钮，
  *             §4.1 状态语义色"暂停/待机=WARN"的按钮承载）
+ *   CARD      UI_COL_CARD   底白字（M3.3 增量，会话型键条键帽：term/vnc
+ *             底部 ^C/^D/ESC/方向键 8 键原 UI_COL_CARD 底白字收编）
+ *   TEAL      UI_COL_TEAL   底白字（M3.3 增量，深青次操作：键条 KBD 开关、
+ *             vnc 协议切换钮——色板"刷新/扫描/切换/保存类非主操作"承载）
+ *   PURPLE    UI_COL_PURPLE 底白字（M3.3 增量，SSH/AI/远程类功能标识钮，
+ *             vnc 协议钮 RDP 态专用）
  */
 typedef enum {
     UI_DS_BTN_PRIMARY = 0,
@@ -142,6 +148,9 @@ typedef enum {
     UI_DS_BTN_DANGER,
     UI_DS_BTN_SUCCESS,
     UI_DS_BTN_WARN,
+    UI_DS_BTN_CARD,   /* M3.3：键帽 */
+    UI_DS_BTN_TEAL,   /* M3.3：深青次操作 */
+    UI_DS_BTN_PURPLE, /* M3.3：远程协议标识 */
 } ui_ds_btn_style_t;
 
 /** 统一回调签名 void(*)(void *user_data)：user_data 取
@@ -155,6 +164,16 @@ lv_obj_t *ui_ds_btn(lv_obj_t *parent, const char *text, ui_ds_btn_style_t style,
 /** 绝对坐标按钮：高恒 40（<40 一律抬到 40，触控纪律组件强制） */
 lv_obj_t *ui_ds_btn_at(lv_obj_t *parent, int x, int y, int w, const char *text,
                        ui_ds_btn_style_t style, ui_ds_btn_cb_t cb);
+/** 信息条/键条内嵌按钮（M3.3 增量，ui_ds_btn_at 的低高豁免变体）：
+ * h 允许 24~39 豁免带（<24 仍抬到 24），仅限两类既有批准场景，勿作他用：
+ *   1) 信息条 32 高规范内嵌按钮（波 2b/2c 审查口径：32 高信息条内的按钮
+ *      不强制 40；term 会话/连接 72/80x32、vnc 会话/配置/连接 46/42/50x32）；
+ *   2) 底部键条键帽（ui_kbd 键帽 34~36 指法密度豁免同族；term/vnc 9 键
+ *      条 34x32，键条区 y376..412 仅 36px，几何上放不下 40 高）。
+ * style/按下态/白字/字表核对全走组件（与 40 高按钮同待遇）；h>=40 时等价
+ * ui_ds_btn_at（仍建议直接用 ui_ds_btn_at）。 */
+lv_obj_t *ui_ds_btn_bar_at(lv_obj_t *parent, int x, int y, int w, int h, const char *text,
+                           ui_ds_btn_style_t style, ui_ds_btn_cb_t cb);
 /** 禁用态：UI_COL_DISABLED 底 + TEXT_LO 字 + 清 CLICKABLE；启用恢复 style 底。
  * 替换各页手写"变灰/可点但无效"态机（pomo RING 教训） */
 void ui_ds_btn_set_enabled(lv_obj_t *btn, bool en);
