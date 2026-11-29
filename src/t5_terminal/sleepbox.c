@@ -30,6 +30,9 @@
 #include "sleepbox.h"
 #include "audio_app.h"
 #include "ui_power.h"
+#include "ui_notify.h" /* 波 1：闹钟全局事件（原 ui_app 心跳专用钩子迁入通用
+                        * 机制——本文件 __goto_ring 置沿 post，心跳亮屏+弹回） */
+#include "ui_app.h"    /* UI_APP_ID_SLEEP（弹回目标） */
 
 #include "tal_kv.h"
 #include "tal_api.h"
@@ -518,6 +521,12 @@ static void __goto_ring(void)
     s_next_ring_ms = 0; /* 立即响第一声 */
     s_st = SLP_ST_ALARM_RING;
     s_armed = false; /* 撤防：响铃期间/停止后不再重复触发，diff>600 再布防 */
+    /* 波 1：全局事件（v0.12 的 ui_app 心跳 sleepbox 专用弹回钩子迁入通用
+     * 机制）。__goto_ring 是 RAMP→RING 翻转沿、仅工作线程状态机单点调用，
+     * 响铃期不重复 post；心跳侧消费时亮屏 + 弹回睡眠页。此时 RING 态的
+     * active 豁免（sleepbox_power_busy）已由心跳 __wake 拉满亮度，与事件
+     * 亮屏语义一致，渐亮期（hold 豁免）不 post 不受影响 */
+    ui_notify_post(UI_NOTIFY_ALARM, "闹钟到点", UI_APP_ID_SLEEP);
     PR_NOTICE("SLP alarm ring (progressive volume)");
 }
 

@@ -13,6 +13,7 @@
 #include "ui_kbd.h"
 #include "ui_sessions.h"
 #include "session_store.h"
+#include "ui_theme.h" /* 波 2b：设计令牌（按下态/圆角/信息条 32 高规范） */
 #include "vt.h"
 #include "ssh_client.h"
 #include "tal_api.h"
@@ -21,11 +22,11 @@
 #include <string.h>
 
 #define TERM_W        320
-#define TERM_H        352
+#define TERM_H        336 /* 波 2b：352→336（=VT_ROWS 21 x 16），信息条让位 12px */
 #define TERM_STRIDE   (TERM_W * 2) /* RGB565 每行字节数 */
 #define TERM_INFO_Y   0
-#define TERM_INFO_H   20
-#define TERM_CANVAS_Y 22
+#define TERM_INFO_H   32 /* 波 2b：20→32（信息条最小 32 高规范） */
+#define TERM_CANVAS_Y 34
 #define TERM_KEYS_Y   376
 #define TERM_KEYS_H   36
 #define TERM_KEY_W    34
@@ -59,7 +60,9 @@ static bool s_cfg_ok = false;
 static uint32_t s_retry_at = 0;
 static int s_retry_cnt = 0;
 
-/* 底部特殊键：^C ^D ESC TAB ← ↑ ↓ → KBD（LVGL 内置字体没有箭头字形，用 < ^ v > 表示） */
+/* 底部特殊键：^C ^D ESC TAB 方向键 KBD。
+ * 波 2b 字表结论：lv_font_cjk_16 的 --symbols 不含 U+2190~2193（←↑↓→），
+ * LV_SYMBOL_* 属 FontAwesome 也不在本字表——保留 ASCII 代符 "< ^ v >"。 */
 static const char *s_key_labels[TERM_KEY_NUM] = {"^C", "^D", "ESC", "TAB", "<", "^", "v", ">", "KBD"};
 static const char *s_key_bytes[TERM_KEY_NUM] = {"\x03", "\x04", "\x1b", "\t",
                                                 "\x1b[D", "\x1b[A", "\x1b[B", "\x1b[C", NULL};
@@ -88,8 +91,8 @@ static lv_obj_t *btn_new(lv_obj_t *parent, int x, int y, int w, int h, const cha
     lv_obj_set_pos(btn, x, y);
     lv_obj_set_size(btn, w, h);
     lv_obj_set_style_bg_color(btn, lv_color_hex(bg), 0);
-    lv_obj_set_style_bg_color(btn, lv_color_hex(0x4b5f7d), LV_STATE_PRESSED);
-    lv_obj_set_style_radius(btn, 4, 0);
+    lv_obj_set_style_bg_color(btn, lv_color_hex(UI_COL_PRESSED), LV_STATE_PRESSED);
+    lv_obj_set_style_radius(btn, UI_RADIUS, 0);
     lv_obj_set_style_border_width(btn, 0, 0);
     lv_obj_set_style_shadow_width(btn, 0, 0);
     lv_obj_set_style_pad_all(btn, 0, 0);
@@ -110,15 +113,15 @@ static uint32_t state_color(SSH_CLIENT_STATE_E st)
 {
     switch (st) {
     case SSH_ST_SHELL:
-        return 0x4ade80; /* 绿：已进 shell */
+        return UI_COL_OK; /* 绿：已进 shell */
     case SSH_ST_CONNECTING:
     case SSH_ST_HANDSHAKE:
     case SSH_ST_AUTH:
-        return 0xfbbf24; /* 黄：握手中 */
+        return UI_COL_WARN; /* 黄：握手中 */
     case SSH_ST_ERROR:
-        return 0xf87171; /* 红：出错 */
+        return UI_COL_ERR_TEXT; /* 红：出错 */
     default:
-        return 0x94a3b8; /* 灰：空闲 */
+        return UI_COL_TEXT_MID; /* 灰：空闲 */
     }
 }
 
@@ -134,7 +137,7 @@ static void info_refresh(void)
     /* 会话切换提示优先显示 3 s，让用户明确旧会话已断开 */
     if ('\0' != s_note[0] && (int32_t)(s_note_until - now) > 0) {
         lv_label_set_text(s_info_lbl, s_note);
-        lv_obj_set_style_text_color(s_info_lbl, lv_color_hex(0xfbbf24), 0);
+        lv_obj_set_style_text_color(s_info_lbl, lv_color_hex(UI_COL_WARN), 0);
         return;
     }
     s_note[0] = '\0';
@@ -395,18 +398,20 @@ lv_obj_t *ui_term_create(lv_obj_t *page)
     lv_obj_remove_style_all(bar);
     lv_obj_set_pos(bar, 0, TERM_INFO_Y);
     lv_obj_set_size(bar, TERM_W, TERM_INFO_H);
-    lv_obj_set_style_bg_color(bar, lv_color_hex(0x111827), 0);
+    lv_obj_set_style_bg_color(bar, lv_color_hex(UI_COL_PANEL), 0);
     lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, 0);
     lv_obj_remove_flag(bar, LV_OBJ_FLAG_SCROLLABLE);
 
-    s_info_lbl = label_new(bar, "SSH: 空闲 -", &lv_font_cjk_16, 0x94a3b8);
+    s_info_lbl = label_new(bar, "SSH: 空闲 -", &lv_font_cjk_16, UI_COL_TEXT_MID);
     lv_obj_set_pos(s_info_lbl, 4, 0);
     lv_obj_set_width(s_info_lbl, 150);
     /* DOT：目标主机/错误原因超长时按字素截断，不切半个汉字 */
     lv_label_set_long_mode(s_info_lbl, LV_LABEL_LONG_DOT);
 
-    btn_new(bar, 158, 0, 72, TERM_INFO_H, "会话", 0x334155, sessions_cb);
-    btn_new(bar, 236, 0, 80, TERM_INFO_H, "连接", 0x2563eb, conn_cb);
+    /* 信息条内嵌按钮：高 = TERM_INFO_H 32（信息条 32 高规范内），触控高度
+     * 豁免（波 2c 审查口径：信息条 32 高内的按钮不强制 40） */
+    btn_new(bar, 158, 0, 72, TERM_INFO_H, "会话", UI_COL_BORDER, sessions_cb);
+    btn_new(bar, 236, 0, 80, TERM_INFO_H, "连接", UI_COL_PRIMARY, conn_cb);
 
     /* canvas：缓冲只分配一次，VT 渲染直接写 uint16 像素 */
     if (NULL == s_buf) {
@@ -435,7 +440,8 @@ lv_obj_t *ui_term_create(lv_obj_t *page)
     for (int i = 0; i < TERM_KEY_NUM; i++) {
         int x = start_x + i * (TERM_KEY_W + TERM_KEY_GAP);
         lv_obj_t *btn = btn_new(s_page, x, TERM_KEYS_Y + 2, TERM_KEY_W, TERM_KEYS_H - 4,
-                                s_key_labels[i], (TERM_KEY_NUM - 1 == i) ? 0x0f766e : 0x1e293b,
+                                s_key_labels[i],
+                                (TERM_KEY_NUM - 1 == i) ? UI_COL_TEAL : UI_COL_CARD,
                                 key_bar_cb);
 
         if (btn != NULL) {

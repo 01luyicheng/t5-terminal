@@ -7,6 +7,7 @@
 #include "ui_font.h"
 #include "ui_app.h"
 #include "ui_kbd.h"
+#include "ui_theme.h" /* 波 2b：设计令牌（按下态） */
 #include "audio_app.h"
 #include "voice_memo.h" /* v0.11：媒体页保存的录音同步落一份进 memo/（wave2b INTEGRATION §5） */
 #include "camera_app.h"
@@ -36,13 +37,13 @@ static uint32_t s_next_cam_try_ms = 0;
 static uint32_t s_last_fps_log_ms = 0;
 static uint32_t s_frames = 0;
 static uint32_t s_cam_retry = 0;
-static char s_shot_text[64] = "拍照: 无";
+static char s_shot_text[64] = "拍照：无";
 
 /* 存储标签跟随热插拔变化：插卡后点亮为 TF，拔卡回落为 NONE */
 static FS_APP_STORAGE_E s_store_shown = FS_APP_STORAGE_NONE;
 
 /**
- * @brief 统一按钮样式
+ * @brief 统一按钮样式（波 2b：补 pressed 态）
  */
 static lv_obj_t *btn_new(lv_obj_t *parent, int x, int y, int w, int h, const char *text, uint32_t bg,
                          lv_event_cb_t cb)
@@ -53,7 +54,8 @@ static lv_obj_t *btn_new(lv_obj_t *parent, int x, int y, int w, int h, const cha
     lv_obj_set_pos(btn, x, y);
     lv_obj_set_size(btn, w, h);
     lv_obj_set_style_bg_color(btn, lv_color_hex(bg), 0);
-    lv_obj_set_style_radius(btn, 6, 0);
+    lv_obj_set_style_bg_color(btn, lv_color_hex(UI_COL_PRESSED), LV_STATE_PRESSED);
+    lv_obj_set_style_radius(btn, UI_RADIUS, 0);
     lv_obj_set_style_border_width(btn, 0, 0);
     lv_obj_set_style_shadow_width(btn, 0, 0);
     lv_obj_set_style_pad_all(btn, 0, 0);
@@ -71,6 +73,28 @@ static lv_obj_t *btn_new(lv_obj_t *parent, int x, int y, int w, int h, const cha
     return btn;
 }
 
+/* ---------- 错误码翻人话（波 2b：原因 + 下一步，禁止直出错误码） ----------
+ * audio_app 错误源：OPRT_COM_ERROR(-1)=链路占用/未就绪，OPRT_MALLOC_FAILED(-3)
+ * =PSRAM 分配失败，OPRT_NOT_SUPPORTED(-4)=格式不匹配；其余为 tdl/驱动码。 */
+static void rec_err_text(int rt)
+{
+    switch (rt) {
+    case OPRT_COM_ERROR:
+        snprintf(s_shot_text, sizeof(s_shot_text), "录音失败：麦克风被占用，请稍后再试");
+        break;
+    case OPRT_MALLOC_FAILED:
+        snprintf(s_shot_text, sizeof(s_shot_text), "录音失败：内存不足，请重启后再试");
+        break;
+    case OPRT_NOT_SUPPORTED:
+        snprintf(s_shot_text, sizeof(s_shot_text), "录音失败：音频格式不支持");
+        break;
+    default:
+        snprintf(s_shot_text, sizeof(s_shot_text), "录音失败，请重试");
+        break;
+    }
+    PR_ERR("rec start failed: %d", rt);
+}
+
 /**
  * @brief 刷新录音状态文本
  */
@@ -80,7 +104,7 @@ static void rec_text_update(void)
     AUDIO_APP_STATE_E st = audio_app_state();
 
     if (!audio_app_ready()) {
-        lv_label_set_text(s_rec_lbl, "录音: 不可用");
+        lv_label_set_text(s_rec_lbl, "录音：不可用");
         return;
     }
 
@@ -125,7 +149,7 @@ static void rec_cb(lv_event_t *e)
     int rt = audio_app_start_rec();
 
     if (rt != 0) {
-        snprintf(s_shot_text, sizeof(s_shot_text), "录音失败(%d)", rt);
+        rec_err_text(rt);
     }
     rec_text_update();
 }
@@ -147,7 +171,13 @@ static void play_cb(lv_event_t *e)
         int rt = audio_app_start_play();
 
         if (rt != 0) {
-            snprintf(s_shot_text, sizeof(s_shot_text), "回放失败(%d)，请先录音", rt);
+            /* 波 2b：错误码直出 → 人话 + 下一步 */
+            if (OPRT_COM_ERROR == rt) {
+                snprintf(s_shot_text, sizeof(s_shot_text), "还没有录音，先录音再回放");
+            } else {
+                snprintf(s_shot_text, sizeof(s_shot_text), "回放失败：音频被占用，请稍后再试");
+            }
+            PR_ERR("play start failed: %d", rt);
         }
     }
     rec_text_update();
@@ -173,7 +203,7 @@ static void save_cb(lv_event_t *e)
     ms = (uint32_t)tal_system_get_millisecond() - ms;
 
     if (rt != 0) {
-        snprintf(s_shot_text, sizeof(s_shot_text), "保存失败(%d)", rt);
+        snprintf(s_shot_text, sizeof(s_shot_text), "保存失败：存储写入出错，请重试");
         PR_ERR("wav save failed: %d", rt);
     } else {
         const char *name = strrchr(path, '/');
@@ -198,7 +228,8 @@ static void shot_cb(lv_event_t *e)
     int rt = camera_app_shoot(dir);
 
     if (rt != 0) {
-        snprintf(s_shot_text, sizeof(s_shot_text), "拍照失败(%d)", rt);
+        snprintf(s_shot_text, sizeof(s_shot_text), "拍照失败：相机未就绪，请稍后再试");
+        PR_ERR("shot failed: %d", rt);
     } else {
         snprintf(s_shot_text, sizeof(s_shot_text), "正在拍照…");
     }
@@ -224,7 +255,7 @@ static void video_cb(lv_event_t *e)
     int rt = camera_app_rec_start(fs_app_root());
 
     if (rt != 0) {
-        snprintf(s_shot_text, sizeof(s_shot_text), "录像启动失败(%d)", rt);
+        snprintf(s_shot_text, sizeof(s_shot_text), "录像启动失败：相机未就绪，请重试");
         PR_ERR("rec start failed: %d", rt);
     } else {
         snprintf(s_shot_text, sizeof(s_shot_text), "录像中，最长 40 s…");
@@ -247,10 +278,10 @@ static void media_timer_cb(lv_timer_t *t)
     /* 存储状态变化即时反映（插拔卡无需切页） */
     if (fs_app_storage() != s_store_shown && NULL != s_store_lbl) {
         s_store_shown = fs_app_storage();
-        lv_label_set_text_fmt(s_store_lbl, "存储: %s", fs_app_tag());
+        lv_label_set_text_fmt(s_store_lbl, "存储：%s", fs_app_tag());
         lv_obj_set_style_text_color(
             s_store_lbl,
-            lv_color_hex(FS_APP_STORAGE_TF == s_store_shown ? 0x4ade80 : 0xfbbf24), 0);
+            lv_color_hex(FS_APP_STORAGE_TF == s_store_shown ? UI_COL_OK : UI_COL_WARN), 0);
     }
 
     /* 相机按需启动；失败 3 次后改为每分钟重试，避免无相机时空转发热 */
@@ -260,12 +291,12 @@ static void media_timer_cb(lv_timer_t *t)
         if (rt != 0) {
             s_cam_retry++;
             s_next_cam_try_ms = now + ((s_cam_retry < 3) ? 2000 : 60000);
-            lv_label_set_text_fmt(s_cam_lbl, "相机不可用(%d)", rt);
+            lv_label_set_text(s_cam_lbl, "相机不可用");
             PR_ERR("camera start failed: %d (retry %u)", rt, (unsigned)s_cam_retry);
         } else {
             s_cam_retry = 0;
             s_next_cam_try_ms = now + 2000;
-            lv_label_set_text(s_cam_lbl, "相机启动中…");
+            lv_label_set_text(s_cam_lbl, "相机已就绪");
         }
     }
 
@@ -278,11 +309,9 @@ static void media_timer_cb(lv_timer_t *t)
             s_frames++;
         }
 
-        /* 每 5 秒打印一次实测帧率，避免刷屏 */
+        /* 波 2b：帧率调试信息移出 UI（只留日志）；标签保持"相机已就绪"静态文案 */
         if (now - s_last_fps_log_ms >= 5000) {
             s_last_fps_log_ms = now;
-            lv_label_set_text_fmt(s_cam_lbl, "相机 %ufps %ums", (unsigned)camera_app_preview_fps(),
-                                  (unsigned)conv_ms);
             PR_NOTICE("camera fps=%u, convert=%ums, first=%ums", (unsigned)camera_app_preview_fps(),
                       (unsigned)conv_ms, (unsigned)camera_app_first_frame_ms());
         }
@@ -292,7 +321,8 @@ static void media_timer_cb(lv_timer_t *t)
     if (camera_app_rec_active() != s_video_ui_on && NULL != s_video_btn) {
         s_video_ui_on = camera_app_rec_active();
         lv_label_set_text(s_video_lbl, s_video_ui_on ? "停止录像" : "录像");
-        lv_obj_set_style_bg_color(s_video_btn, lv_color_hex(s_video_ui_on ? 0xdc2626 : 0xb45309), 0);
+        lv_obj_set_style_bg_color(s_video_btn,
+                                  lv_color_hex(s_video_ui_on ? UI_COL_DANGER : UI_COL_AMBER), 0);
     }
     if (camera_app_rec_active()) {
         uint32_t ms = camera_app_rec_ms();
@@ -317,8 +347,7 @@ static void media_timer_cb(lv_timer_t *t)
             snprintf(s_shot_text, sizeof(s_shot_text), "已拍 %uKB（内存，无 TF）",
                      (unsigned)(shot.size / 1024));
         } else {
-            snprintf(s_shot_text, sizeof(s_shot_text), "拍照失败(%d, %uKB)", shot.err,
-                     (unsigned)(shot.size / 1024));
+            snprintf(s_shot_text, sizeof(s_shot_text), "拍照失败：相机写入出错，请重试");
         }
         PR_NOTICE("shot: saved=%d size=%u err=%d path=%s", shot.saved ? 1 : 0, (unsigned)shot.size,
                   shot.err, shot.path);
@@ -336,16 +365,16 @@ void ui_media_create(lv_obj_t *parent)
     lv_obj_remove_flag(s_page, LV_OBJ_FLAG_SCROLLABLE);
 
     s_store_lbl = lv_label_create(s_page);
-    lv_label_set_text_fmt(s_store_lbl, "存储: %s", fs_app_tag());
+    lv_label_set_text_fmt(s_store_lbl, "存储：%s", fs_app_tag());
     lv_obj_set_style_text_font(s_store_lbl, &lv_font_cjk_16, 0);
     lv_obj_set_style_text_color(s_store_lbl,
-                                lv_color_hex(FS_APP_STORAGE_TF == fs_app_storage() ? 0x4ade80 : 0xfbbf24), 0);
+                                lv_color_hex(FS_APP_STORAGE_TF == fs_app_storage() ? UI_COL_OK : UI_COL_WARN), 0);
     lv_obj_set_pos(s_store_lbl, 8, 0);
 
     s_cam_lbl = lv_label_create(s_page);
     lv_label_set_text(s_cam_lbl, "相机已关");
     lv_obj_set_style_text_font(s_cam_lbl, &lv_font_cjk_16, 0);
-    lv_obj_set_style_text_color(s_cam_lbl, lv_color_hex(0x64748b), 0);
+    lv_obj_set_style_text_color(s_cam_lbl, lv_color_hex(UI_COL_TEXT_LO), 0);
     lv_obj_set_pos(s_cam_lbl, 200, 0);
 
     s_canvas_buf = (uint8_t *)tal_psram_malloc(CAMERA_APP_W * CAMERA_APP_H * 2);
@@ -354,37 +383,42 @@ void ui_media_create(lv_obj_t *parent)
         lv_canvas_set_buffer(s_canvas, s_canvas_buf, CAMERA_APP_W, CAMERA_APP_H, LV_COLOR_FORMAT_RGB565);
         lv_obj_set_pos(s_canvas, MEDIA_PREVIEW_X, MEDIA_PREVIEW_Y);
         lv_obj_set_style_border_width(s_canvas, 1, 0);
-        lv_obj_set_style_border_color(s_canvas, lv_color_hex(0x2563eb), 0);
+        lv_obj_set_style_border_color(s_canvas, lv_color_hex(UI_COL_PRIMARY), 0);
         lv_canvas_fill_bg(s_canvas, lv_color_hex(0x0d1420), LV_OPA_COVER);
     } else {
         PR_ERR("media preview buffer malloc failed");
     }
 
-    btn_new(s_page, 8, 272, 70, 36, "录音", 0xdc2626, rec_cb);
-    btn_new(s_page, 86, 272, 70, 36, "停止", 0x475569, stop_cb);
-    btn_new(s_page, 164, 272, 70, 36, "回放", 0x2563eb, play_cb);
-    btn_new(s_page, 242, 272, 70, 36, "保存", 0x0f766e, save_cb);
-    btn_new(s_page, 8, 316, 148, 36, "拍照(JPEG)", 0x7c3aed, shot_cb);
-    s_video_btn = btn_new(s_page, 164, 316, 148, 36, "录像", 0xb45309, video_cb);
+    /* 波 2c 触控整改：六钮 36 → 40（UI_TOUCH_MIN）。行 1 y272..312、行 2
+     * y316..356，行距 4px，REC 点 y=358 不重叠——两行原位放得下，无需重排。
+     * 底色波 2c 收编：录音/录像中停止=危险红、停止=禁用灰、回放=主色、
+     * 保存=深青、录像待机=暖橙（忙碌）；"拍照"紫 0x7c3aed 保留字面量——
+     * 色板紫语义为 SSH/AI/远程，相机功能与之不符，注明豁免 */
+    btn_new(s_page, 8, 272, 70, 40, "录音", UI_COL_DANGER, rec_cb);
+    btn_new(s_page, 86, 272, 70, 40, "停止", UI_COL_DISABLED, stop_cb);
+    btn_new(s_page, 164, 272, 70, 40, "回放", UI_COL_PRIMARY, play_cb);
+    btn_new(s_page, 242, 272, 70, 40, "保存", UI_COL_TEAL, save_cb);
+    btn_new(s_page, 8, 316, 148, 40, "拍照(JPEG)", 0x7c3aed /* 相机紫，与 SSH/AI 紫同值不同义，豁免 */, shot_cb);
+    s_video_btn = btn_new(s_page, 164, 316, 148, 40, "录像", UI_COL_AMBER, video_cb);
     s_video_lbl = lv_obj_get_child(s_video_btn, 0);
 
     s_dot_lbl = lv_label_create(s_page);
     lv_label_set_text(s_dot_lbl, "REC");
     lv_obj_set_style_text_font(s_dot_lbl, &lv_font_cjk_16, 0);
-    lv_obj_set_style_text_color(s_dot_lbl, lv_color_hex(0xf87171), 0);
+    lv_obj_set_style_text_color(s_dot_lbl, lv_color_hex(UI_COL_ERR_TEXT), 0);
     lv_obj_set_pos(s_dot_lbl, 264, 358);
     lv_obj_add_flag(s_dot_lbl, LV_OBJ_FLAG_HIDDEN);
 
     s_rec_lbl = lv_label_create(s_page);
     lv_label_set_text(s_rec_lbl, "空闲  最长 10.0s");
     lv_obj_set_style_text_font(s_rec_lbl, &lv_font_cjk_16, 0);
-    lv_obj_set_style_text_color(s_rec_lbl, lv_color_hex(0x94a3b8), 0);
+    lv_obj_set_style_text_color(s_rec_lbl, lv_color_hex(UI_COL_TEXT_MID), 0);
     lv_obj_set_pos(s_rec_lbl, 8, 358);
 
     s_shot_lbl = lv_label_create(s_page);
     lv_label_set_text(s_shot_lbl, s_shot_text);
     lv_obj_set_style_text_font(s_shot_lbl, &lv_font_cjk_16, 0);
-    lv_obj_set_style_text_color(s_shot_lbl, lv_color_hex(0x64748b), 0);
+    lv_obj_set_style_text_color(s_shot_lbl, lv_color_hex(UI_COL_TEXT_LO), 0);
     lv_obj_set_pos(s_shot_lbl, 8, 380);
     lv_obj_set_width(s_shot_lbl, 304);
     lv_label_set_long_mode(s_shot_lbl, LV_LABEL_LONG_DOT);
@@ -398,7 +432,7 @@ void ui_media_on_show(void)
 {
     s_visible = true;
     s_next_cam_try_ms = (uint32_t)tal_system_get_millisecond();
-    lv_label_set_text_fmt(s_store_lbl, "存储: %s", fs_app_tag());
+    lv_label_set_text_fmt(s_store_lbl, "存储：%s", fs_app_tag());
 }
 
 void ui_media_on_hide(void)

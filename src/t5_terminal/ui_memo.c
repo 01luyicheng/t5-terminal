@@ -1,31 +1,46 @@
 /**
  * @file ui_memo.c
- * @brief 语音备忘录页实现：全部对象（含确认弹窗）挂自身 s_root 容器
+ * @brief 语音备忘录页实现（设计系统 v2 试点迁移：ui_ds 组件库版）
  *
- * M1 按需页规矩落地：
- * - 弹窗不挂 screen（ui_files 是 RESIDENT 才允许挂 screen；按需应用一切对象
- *   只挂自身 page 容器，见 ui_app.h ui_app_desc_t 注释）；
- * - create 建一个 s_root 根容器挂在 parent 下，destroy 删 s_root 即整页回收，
- *   所有 static 指针置 NULL，重复 destroy 幂等；
- * - timer 在 create 建、destroy 删；on_hide 只停业务不清对象（再进来续用）；
- * - 录音/回放经 voice_memo → audio_app 链路，本文件零线程。
+ * M3.0 试点迁移说明（设计文档 docs/design_system_v2.md §5.1 首行）：
+ * - 骨架：ui_ds_page_shell(BACK_LAUNCHER)——页头/返回键/内容区/状态行全部
+ *   组件拥有，本页只摆列表/进度条/按钮行；
+ * - 列表：ui_ds_list——行构建/空态/按下态/行内删钮/容量副头行组件化；
+ *   回调传 item 指针（禁 index，G2 教训组件化）；播放高亮经 set_active；
+ * - 弹窗：ui_ds_modal×2——删除确认（danger 型）与录音挽留（back_gate 拦截
+ *   返回键 + danger 弹窗），遮罩/面板/按钮几何组件内定，挂 pg 根（M1 规矩）；
+ * - 按钮：ui_ds_btn_at 3 键（录音 DANGER / 停止 SECONDARY / 刷新 SECONDARY），
+ *   停止禁用态经 ui_ds_btn_set_enabled（沿触发）；
+ * - 状态行：ui_ds_page_status（shell 拥有，y=380 底部，位置按模板收敛）。
  *
- * 页面布局（内容区 320x412，状态栏 28 + 标签栏 40 已扣除）：
- *   y 0..20   标题行：备忘录 + 容量头（共 N 条 · XXXK）
- *   y 22..40  状态行（录音计时 / 回放进度文字 / 提示）
- *   y 44..260 列表（flex column，行高 34，可见约 6 行，可滚动）
- *   y 266..284 回放进度条（lv_bar，只读）
- *   y 296..332 按钮行：录音 / 停止 / 删除 / 刷新
- *   y 340..   空态提示区
+ * 保留的既有修复（M2/M2b/wave3 成果，一条不丢）：
+ * - 录音挽留双路径分流：返回键（可拦截）→ 挽留弹窗二选一；切 tab/跳转
+ *   （on_hide 不可拦截）→ 自动保存落盘 + 全局事件知会；
+ * - 录满自动停（200ms timer 捕 RECORDING→READY 翻转沿）自动落盘；
+ * - 假边沿守卫：手动停止成功后把 s_rec_prev 同步到当前态，防止 timer 在
+ *   下一拍把同一次录音再落一次盘；
+ * - 删除按名快照（s_del_name）：弹窗打开期间录满自动保存会重建列表，
+ *   按名删不错行（G2 教训，现为组件回调形态的按名快照）；
+ * - 删除/保存后只有真落盘才 refresh_list；
+ * - on_show 目录纠偏（voice_memo_dir_set，防 family_note 残留目录）；
+ * - 息屏豁免注册/注销、destroy 幂等与指针置 NULL。
+ *
+ * 组件库化后的行为差异（设计文档模板收敛项，非回归）：
+ * - 状态行从页顶 y24 移到页底 y380（§6.2-B4 恒 y=380）；
+ * - 删除确认弹窗升级 danger 红描边/红确认钮（§4.1 列表型规范）；
+ * - 空态文案由列表组件居中托管（原为列表内左上角标签）；
+ * - 容量头由列表副头行托管（左对齐，原为标题行右侧右对齐）；
+ * - on_show 状态行复位为"空闲  最长 10 秒"（shell 统一行为）。
  */
 
 #include "ui_memo.h"
 #include "voice_memo.h"
 #include "audio_app.h"
-#include "ui_power.h" /* v0.11：息屏豁免注册表（wip 阶段的本地 extern 已删，以头文件为准） */
+#include "ui_power.h" /* v0.11：息屏豁免注册表 */
 #include "ui_font.h"
-#include "ui_app.h"
-#include "ui_text.h"
+#include "ui_app.h"    /* UI_APP_ID_LAUNCHER / ui_app_launch（返回语义） */
+#include "ui_notify.h" /* 波 2c：切 tab 自动保存的全局事件知会 */
+#include "ui_ds.h"     /* M3.0：设计系统组件库 */
 #include "fs_app.h"
 
 #include "tal_api.h"
@@ -35,28 +50,36 @@
 
 #define MEMO_LIST_MAX 64
 
-/* 前向声明：refresh_list 构建行时引用下方的事件回调 */
-static void row_play_cb(lv_event_t *e);
-static void row_del_cb(lv_event_t *e);
+/* 前向声明：删除确认弹窗回调（row_del_cb 的弹窗配置引用） */
+static void del_ok_cb(void *ud);
+static void del_cancel_cb(void *ud);
 
-static lv_obj_t *s_root = NULL;      /* 本页全部对象的根（destroy 删它） */
-static lv_obj_t *s_cap_lbl = NULL;   /* 容量头：共 N 条 · XXXK */
-static lv_obj_t *s_status_lbl = NULL;
-static lv_obj_t *s_list = NULL;
-static lv_obj_t *s_bar = NULL;       /* 回放进度条 */
-static lv_obj_t *s_rec_btn = NULL;
-static lv_obj_t *s_stop_btn = NULL;
-static lv_obj_t *s_del_btn = NULL;
+/* ---------- 页对象（全部由 ui_ds 组件拥有，destroy 删页根即可） ---------- */
 
-static lv_obj_t *s_rows[MEMO_LIST_MAX];
-static VOICE_MEMO_ITEM_T s_items[MEMO_LIST_MAX];
+static ui_ds_page_t *s_pg = NULL;    /* 页骨架（shell） */
+static ui_ds_list_t *s_list = NULL;  /* 列表组件 */
+static lv_obj_t *s_bar = NULL;       /* 回放进度条（body 内自摆） */
+static lv_obj_t *s_stop_btn = NULL;  /* 停止按钮（禁用态翻转沿用） */
+static bool s_stop_disabled = true;  /* 停止按钮禁用态缓存（沿触发刷组件态） */
+
+/* ---------- 数据 ---------- */
+
+/* 行显示文本缓冲：ui_ds_list_item_t 的 text/right 是引用语义，set_items 构建
+ * 行时由 LVGL 拷贝进 label，但 set_items 调用期间必须有效——不能用栈缓冲 */
+static char s_when[MEMO_LIST_MAX][24];
+static char s_dur[MEMO_LIST_MAX][16];
+static ui_ds_list_item_t s_rows_ui[MEMO_LIST_MAX]; /* 列表组件的显示条目 */
+static VOICE_MEMO_ITEM_T s_items[MEMO_LIST_MAX];   /* 数据条目（ud 指回这里） */
 static int s_count = 0;
-static int s_playing = -1; /* 正在回放的列表索引，-1 无 */
-
-static lv_obj_t *s_dlg = NULL;    /* 删除确认弹窗（挂 s_root） */
-static char s_del_name[32] = {0}; /* 待删文件名快照：确认时按名字删。不能用行索引——
-                                   * memo timer 的录满自动保存会重建列表，弹窗打开
-                                   * 期间条目位置可能整体挪动，按旧索引会删错行 */
+static char s_playing_name[32] = {0}; /* 正在回放的文件名（按名跟踪，重建列表后
+                                       * 按名找回 item 再 set_active——列表组件
+                                       * 的 item 指针在重建后失效，禁跨帧持有） */
+static char s_del_name[32] = {0};     /* 待删文件名快照：确认时按名字删。不能用
+                                       * 行指针/索引——弹窗期间 timer 的录满自动
+                                       * 保存会重建列表（G2 教训，组件化后依然
+                                       * 由应用按名快照，见 ui_ds.h 注释） */
+static char s_del_msg[64] = {0};      /* 删除确认弹窗次行（快照格式化文本，弹窗
+                                       * 打开期间组件引用它，须持久存储） */
 
 static lv_timer_t *s_timer = NULL;
 static bool s_visible = false;
@@ -65,96 +88,65 @@ static AUDIO_APP_STATE_E s_rec_prev = AUDIO_APP_IDLE; /* 检测录满自动停 *
 
 /* ---------- 小工具 ---------- */
 
-static lv_obj_t *label_new(lv_obj_t *parent, const char *text, uint32_t color)
-{
-    lv_obj_t *lbl = lv_label_create(parent);
-
-    lv_label_set_text(lbl, text);
-    lv_obj_set_style_text_font(lbl, &lv_font_cjk_16, 0);
-    lv_obj_set_style_text_color(lbl, lv_color_hex(color), 0);
-    lv_obj_remove_flag(lbl, LV_OBJ_FLAG_CLICKABLE); /* v9 API（clear_flag 是 v8 旧名） */
-
-    return lbl;
-}
-
-static lv_obj_t *btn_new(lv_obj_t *parent, int x, int y, int w, int h, const char *text,
-                         uint32_t bg, lv_event_cb_t cb)
-{
-    lv_obj_t *btn = lv_button_create(parent);
-    lv_obj_t *lbl = NULL;
-
-    lv_obj_set_pos(btn, x, y);
-    lv_obj_set_size(btn, w, h);
-    lv_obj_set_style_bg_color(btn, lv_color_hex(bg), 0);
-    lv_obj_set_style_bg_color(btn, lv_color_hex(0x4b5f7d), LV_STATE_PRESSED);
-    lv_obj_set_style_radius(btn, 6, 0);
-    lv_obj_set_style_border_width(btn, 0, 0);
-    lv_obj_set_style_shadow_width(btn, 0, 0);
-    lv_obj_set_style_pad_all(btn, 0, 0);
-
-    lbl = label_new(btn, text, 0xffffff);
-    lv_obj_center(lbl);
-
-    if (NULL != cb) {
-        lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
-    }
-
-    return btn;
-}
-
-static void status_set(const char *text, uint32_t color)
-{
-    if (NULL == s_status_lbl) {
-        return;
-    }
-    lv_label_set_text(s_status_lbl, text);
-    lv_obj_set_style_text_color(s_status_lbl, lv_color_hex(color), 0);
-}
-
 /**
- * @brief 文件名 → 显示文本：yyyymmdd_HHMMSS.wav → "MM-DD HH:MM · 3.2s"；
- *        bootNNN.wav → "boot N · 3.2s"（未对时降级名，如实显示）
+ * @brief 文件名 → 显示文本：yyyymmdd_HHMMSS.wav → "MM-DD HH:MM"（主文本）；
+ *        bootNNN.wav → "boot N"（未对时降级名，如实显示）
  */
-static void item_text(const VOICE_MEMO_ITEM_T *it, char *out, size_t n)
+static void item_when(const VOICE_MEMO_ITEM_T *it, char *out, size_t n)
 {
-    char when[24] = "";
-    char dur[16] = "";
-
     if (19 == strlen(it->name) && '_' == it->name[8] &&
         it->name[0] >= '2') { /* 时间戳名形态粗校验：非此形态按原名显示 */
         /* yyyymmdd_HHMMSS：name[4..5]=月、[6..7]=日、[9..10]=时、[11..12]=分 */
-        snprintf(when, sizeof(when), "%.2s-%.2s %.2s:%.2s", it->name + 4, it->name + 6,
+        snprintf(out, n, "%.2s-%.2s %.2s:%.2s", it->name + 4, it->name + 6,
                  it->name + 9, it->name + 11);
     } else {
-        snprintf(when, sizeof(when), "%.10s", it->name); /* bootNNN 原样 */
+        snprintf(out, n, "%.10s", it->name); /* bootNNN 原样 */
     }
+}
 
+/** 时长副文本：>=1s → "3.2s"；否则 "850ms" */
+static void item_dur(const VOICE_MEMO_ITEM_T *it, char *out, size_t n)
+{
     if (it->dur_ms >= 1000) {
-        snprintf(dur, sizeof(dur), "%u.%us", (unsigned)(it->dur_ms / 1000),
+        snprintf(out, n, "%u.%us", (unsigned)(it->dur_ms / 1000),
                  (unsigned)((it->dur_ms / 100) % 10));
     } else {
-        snprintf(dur, sizeof(dur), "%ums", (unsigned)it->dur_ms);
+        snprintf(out, n, "%ums", (unsigned)it->dur_ms);
     }
+}
 
-    snprintf(out, n, "%s  %s", when, dur);
+/** 播放高亮清除：清名字跟踪 + 组件激活态 */
+static void playing_highlight_sync(void)
+{
+    s_playing_name[0] = '\0';
+    ui_ds_list_set_active(s_list, NULL);
+}
+
+/** 播放高亮恢复：按名在列表组件里找回 item（重建后指针失效，禁按旧指针高亮） */
+static void playing_highlight_by_name(const char *name)
+{
+    if (NULL == s_list || NULL == name || '\0' == name[0]) {
+        return;
+    }
+    for (int i = 0; i < s_count; i++) {
+        const ui_ds_list_item_t *it = ui_ds_list_item(s_list, i);
+        const VOICE_MEMO_ITEM_T *m = (NULL != it) ? (const VOICE_MEMO_ITEM_T *)it->ud : NULL;
+
+        if (NULL != m && 0 == strcmp(m->name, name)) {
+            snprintf(s_playing_name, sizeof(s_playing_name), "%s", name);
+            ui_ds_list_set_active(s_list, it);
+            return;
+        }
+    }
+    s_playing_name[0] = '\0'; /* 条目已不在（被删/刷新丢失）：清跟踪 */
 }
 
 /* ---------- 列表 ---------- */
 
-static void highlight_playing(void)
-{
-    for (int i = 0; i < s_count && i < MEMO_LIST_MAX; i++) {
-        if (NULL == s_rows[i]) {
-            continue;
-        }
-        lv_obj_set_style_bg_color(s_rows[i], lv_color_hex(i == s_playing ? 0x1d4ed8 : 0x1e293b), 0);
-    }
-}
-
 static void refresh_list(void)
 {
+    char keep_name[32] = {0}; /* 刷新后回放中的条目仍在：按名恢复高亮 */
     char cap[48];
-    char keep_name[32] = {0}; /* 刷新后回放中的条目仍在：保留高亮 */
     uint32_t bytes = 0;
     int n = 0;
     int rt = 0;
@@ -163,222 +155,205 @@ static void refresh_list(void)
         return;
     }
 
-    if (s_playing >= 0 && s_playing < s_count) {
-        snprintf(keep_name, sizeof(keep_name), "%s", s_items[s_playing].name);
+    /* 回放跟踪恢复：组件 item 指针即将失效，先把名字留底 */
+    if ('\0' != s_playing_name[0]) {
+        snprintf(keep_name, sizeof(keep_name), "%s", s_playing_name);
     }
-    s_playing = -1;
+    playing_highlight_sync();
+
     s_count = 0;
-    lv_obj_clean(s_list);
-    memset(s_rows, 0, sizeof(s_rows));
-
     rt = voice_memo_refresh(s_items, MEMO_LIST_MAX, &n, &bytes);
-    s_count = (rt == 0) ? n : 0;
+    s_count = (0 == rt) ? n : 0;
 
-    /* 容量头：条数 + 目录实际占用 */
+    /* 容量头（列表副头行）：条数 + 目录实际占用 */
     snprintf(cap, sizeof(cap), "共 %d 条 · %uK", s_count, (unsigned)((bytes + 1023) / 1024));
-    lv_label_set_text(s_cap_lbl, cap);
+    ui_ds_list_head_set(s_list, cap);
 
     if (0 != rt) {
-        lv_obj_t *lbl = label_new(s_list, "无 TF 卡，备忘录不可用", 0xfbbf24);
-
-        lv_obj_set_width(lbl, 280);
-        lv_label_set_long_mode(lbl, LV_LABEL_LONG_DOT);
-        status_set("存储不可用", 0xf87171);
+        ui_ds_list_set_empty_text(s_list, "无 TF 卡，备忘录不可用");
+        ui_ds_list_set_items(s_list, NULL, 0);
+        ui_ds_page_status(s_pg, "存储不可用", UI_DS_ST_ERR);
         return;
     }
-    if (0 == s_count) {
-        label_new(s_list, "暂无录音，点「录音」开始", 0x64748b);
-        return;
+    ui_ds_list_set_empty_text(s_list, "暂无录音，点「录音」开始");
+
+    for (int i = 0; i < s_count && i < MEMO_LIST_MAX; i++) {
+        item_when(&s_items[i], s_when[i], sizeof(s_when[i]));
+        item_dur(&s_items[i], s_dur[i], sizeof(s_dur[i]));
+        s_rows_ui[i].text = s_when[i];
+        s_rows_ui[i].right = s_dur[i];
+        s_rows_ui[i].danger_del = true;
+        s_rows_ui[i].ud = &s_items[i];
     }
+    ui_ds_list_set_items(s_list, s_rows_ui, s_count);
 
-    for (int i = 0; i < s_count; i++) {
-        char text[64];
-        char fit[64];
-        lv_obj_t *row = lv_button_create(s_list);
-        lv_obj_t *lbl = NULL;
-        lv_obj_t *del = NULL;
-
-        lv_obj_set_size(row, 296, 34);
-        lv_obj_set_style_bg_color(row, lv_color_hex(0x1e293b), 0);
-        lv_obj_set_style_radius(row, 4, 0);
-        lv_obj_set_style_border_width(row, 0, 0);
-        lv_obj_set_style_shadow_width(row, 0, 0);
-        lv_obj_set_style_pad_all(row, 4, 0);
-        lv_obj_add_event_cb(row, row_play_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
-
-        item_text(&s_items[i], text, sizeof(text));
-        ui_text_fit(fit, sizeof(fit), text, &lv_font_cjk_16, 200);
-        lbl = label_new(row, fit, 0xe5e7eb);
-        lv_obj_set_width(lbl, 200);
-        lv_label_set_long_mode(lbl, LV_LABEL_LONG_DOT);
-        lv_obj_align(lbl, LV_ALIGN_LEFT_MID, 0, 0);
-
-        /* 行内小删除按钮：LVGL 点击命中子对象时事件只发给命中者，不会同时
-         * 触发 row 的 CLICKED，无需冒泡处理 */
-        del = lv_button_create(row);
-        lv_obj_set_size(del, 40, 26);
-        lv_obj_align(del, LV_ALIGN_RIGHT_MID, 0, 0);
-        lv_obj_set_style_bg_color(del, lv_color_hex(0x7f1d1d), 0);
-        lv_obj_set_style_radius(del, 4, 0);
-        lv_obj_set_style_border_width(del, 0, 0);
-        lv_obj_set_style_shadow_width(del, 0, 0);
-        lbl = label_new(del, "删", 0xffffff);
-        lv_obj_center(lbl);
-        lv_obj_add_event_cb(del, row_del_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
-
-        s_rows[i] = row;
-    }
-
-    /* 回放中的条目按名字找回索引，恢复高亮（保存新录音后列表重建的场景） */
-    for (int i = 0; i < s_count; i++) {
-        if ('\0' != keep_name[0] && 0 == strcmp(s_items[i].name, keep_name)) {
-            s_playing = i;
-            highlight_playing();
-            break;
-        }
-    }
+    /* 回放中的条目按名字找回 item，恢复高亮（保存新录音后列表重建的场景） */
+    playing_highlight_by_name(keep_name);
 }
 
-/* ---------- 事件 ---------- */
+/* ---------- 删除确认弹窗（danger 型） ---------- */
 
-static void row_play_cb(lv_event_t *e)
+static void del_ok_cb(void *ud)
 {
-    int idx = (int)(intptr_t)lv_event_get_user_data(e);
-    int rt = 0;
+    (void)ud;
 
-    if (idx < 0 || idx >= s_count) {
-        return;
-    }
-
-    if (idx == s_playing && voice_memo_play_active()) {
-        voice_memo_play_stop(); /* 再点同一条 = 停止 */
-        status_set("已停止回放", 0x64748b);
-        return;
-    }
-
-    rt = voice_memo_play_open(s_items[idx].name);
-    if (OPRT_OK == rt) {
-        s_playing = idx;
-        highlight_playing();
-        status_set("回放中…", 0x93c5fd);
-    } else if (OPRT_NOT_SUPPORTED == rt) {
-        status_set("文件不支持（非本机录音格式）", 0xfbbf24);
-        s_playing = -1;
-    } else if (OPRT_MALLOC_FAILED == rt) {
-        status_set("内存不足，无法回放", 0xf87171);
-        s_playing = -1;
-    } else if (voice_memo_recording()) {
-        /* play_open 因录音占用而拒绝：与文件/卡故障区分开（录音中点行播） */
-        status_set("录音中，先点「停止」再播放", 0xfbbf24);
-        s_playing = -1;
-    } else {
-        status_set("读取失败，文件或卡异常", 0xf87171);
-        s_playing = -1;
-    }
-}
-
-static void dlg_close(void)
-{
-    if (NULL != s_dlg) {
-        lv_obj_delete(s_dlg);
-        s_dlg = NULL;
-    }
-}
-
-static void dlg_ok_cb(lv_event_t *e)
-{
-    (void)e;
-
+    /* 弹窗已由组件先关（on_ok 先关弹窗再执行业务，settings 先例）。
+     * s_del_name 是打开弹窗那一刻的名字快照：弹窗期间 timer 的录满自动保存
+     * 可能重建过列表，按名删不会错行（G2 教训） */
     if ('\0' != s_del_name[0]) {
         int rt = voice_memo_delete(s_del_name);
 
         if (0 != rt) {
-            status_set("删除失败", 0xf87171);
+            ui_ds_page_status(s_pg, "删除失败", UI_DS_ST_ERR);
             PR_ERR("memo delete %s failed: %d", s_del_name, rt);
         } else {
-            status_set("已删除", 0x4ade80);
-            /* 正在回放的就是这条：按名字比对后再停（列表可能在弹窗期间被
-             * timer 重建，s_playing 指的已不是同一条） */
-            if (s_playing >= 0 && s_playing < s_count &&
-                0 == strcmp(s_items[s_playing].name, s_del_name)) {
+            ui_ds_page_status(s_pg, "已删除", UI_DS_ST_OK);
+            /* 正在回放的就是这条：按名比对后再停（s_playing_name 指的已不是
+             * 同一条的情形也被此守卫覆盖） */
+            if (0 == strcmp(s_playing_name, s_del_name)) {
                 voice_memo_play_stop();
+                playing_highlight_sync();
             }
         }
     }
     s_del_name[0] = '\0';
-    dlg_close();
     refresh_list();
 }
 
-static void dlg_cancel_cb(lv_event_t *e)
+static void del_cancel_cb(void *ud)
 {
-    (void)e;
+    (void)ud;
     s_del_name[0] = '\0';
-    dlg_close();
 }
 
-static void row_del_cb(lv_event_t *e)
-{
-    int idx = (int)(intptr_t)lv_event_get_user_data(e);
-    lv_obj_t *panel = NULL;
-    lv_obj_t *lbl = NULL;
-    char text[64];
+/* ---------- 录音挽留（波 2c 严重项修复，组件化版） ----------
+ * 两条退出路径分流处理：
+ *   - 返回键（back_gate 可拦截导航）：RECORDING 态弹"正在录音，返回将丢弃？"
+ *     确认（danger 型），"丢弃"=危险红停录不落盘并继续导航 / "留下"=只关弹窗
+ *     留在本页（遮罩点击/取消同语义）；
+ *   - 切 tab / 启动器跳转（on_hide，注册表机制不可取消导航）：自动保存——
+ *     录音数据还在 audio_app 缓冲，走 rec_stop_save 的 READY 态落盘路径，
+ *     "切走即自动保存"比弹窗更安全（无导航可拦，挽留无从谈起）。
+ * 与 on_hide 的旧注释取舍：落盘确属长阻塞 IO（约 100~300ms，LVGL 线程），
+ * 但只发生在"用户主动切走且正在录音"这一低频沿上，一次性的可感知卡顿
+ * 远比白丢 10s 录音可接受——旧版"切走即丢弃内存录音"行为废止。 */
 
-    if (idx < 0 || idx >= s_count) {
+/* 挽留弹窗"丢弃"：停录音（数据不落盘，同旧 on_hide 行为）并继续导航。
+ * 只在 RECORDING 态才丢——弹窗开着时录满自动停可能已落盘，此时不得删文件。
+ * （on_ok 先关弹窗再执行业务：组件 settings 先例） */
+static void back_discard_ok_cb(void *ud)
+{
+    (void)ud;
+
+    if (voice_memo_recording()) {
+        audio_app_stop_rec(); /* 丢弃：内存录音不落盘 */
+    }
+    ui_app_launch(UI_APP_ID_LAUNCHER);
+}
+
+/* 返回键拦截器（shell 返回语义前的闸门）：录音中弹挽留弹窗并拦下导航，
+ * 其余放行（→ 启动器，on_hide 由注册表链自然执行） */
+static bool back_gate_cb(void)
+{
+    static const ui_ds_modal_cfg_t k_dlg = {
+        .title = "正在录音，返回将丢弃？",
+        .msg = "「留下」继续录音，「丢弃」放弃本条",
+        .ok_text = "丢弃",
+        .danger = true, /* 危险动作红色识别（§6.2-B3）；确认钮=丢弃 */
+        .on_ok = back_discard_ok_cb,
+        .on_cancel = NULL, /* "留下"：只关弹窗留在本页 */
+        .ud = NULL,
+    };
+
+    if (voice_memo_recording()) {
+        ui_ds_modal_open(s_pg, &k_dlg);
+        return false; /* 已处理：拦截默认导航 */
+    }
+    return true; /* 放行：shell 执行 BACK_LAUNCHER */
+}
+
+/* ---------- 列表事件（组件回调：item 指针本体，禁 index） ---------- */
+
+static void row_click_cb(const ui_ds_list_item_t *it)
+{
+    const VOICE_MEMO_ITEM_T *m = (const VOICE_MEMO_ITEM_T *)it->ud;
+    int rt = 0;
+
+    if (NULL == m) {
+        return;
+    }
+    if (0 == strcmp(m->name, s_playing_name) && voice_memo_play_active()) {
+        voice_memo_play_stop(); /* 再点同一条 = 停止 */
+        playing_highlight_sync();
+        ui_ds_page_status(s_pg, "已停止回放", UI_DS_ST_DIM);
         return;
     }
 
-    dlg_close();
-    snprintf(s_del_name, sizeof(s_del_name), "%s", s_items[idx].name); /* 名字快照，见声明处 */
-
-    /* 确认弹窗：挂 s_root（M1 规矩：按需应用弹层不得挂 screen） */
-    s_dlg = lv_obj_create(s_root);
-    lv_obj_remove_style_all(s_dlg);
-    lv_obj_set_size(s_dlg, 320, 412);
-    lv_obj_set_pos(s_dlg, 0, 0);
-    lv_obj_set_style_bg_color(s_dlg, lv_color_hex(0x000000), 0);
-    lv_obj_set_style_bg_opa(s_dlg, LV_OPA_60, 0);
-    lv_obj_remove_flag(s_dlg, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_add_flag(s_dlg, LV_OBJ_FLAG_CLICKABLE); /* 吃掉下层点击 */
-
-    panel = lv_obj_create(s_dlg);
-    lv_obj_set_size(panel, 300, 150);
-    lv_obj_set_pos(panel, 10, 80);
-    lv_obj_set_style_bg_color(panel, lv_color_hex(0x111827), 0);
-    lv_obj_set_style_border_color(panel, lv_color_hex(0x2563eb), 0);
-    lv_obj_set_style_border_width(panel, 1, 0);
-    lv_obj_set_style_radius(panel, 8, 0);
-    lv_obj_remove_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
-
-    lbl = label_new(panel, "删除这条录音？", 0xe5e7eb);
-    lv_obj_set_pos(lbl, 10, 8);
-
-    item_text(&s_items[idx], text, sizeof(text));
-    lbl = label_new(panel, text, 0xf87171);
-    lv_obj_set_pos(lbl, 10, 46);
-    lv_obj_set_width(lbl, 280);
-    lv_label_set_long_mode(lbl, LV_LABEL_LONG_DOT);
-
-    {
-        lv_obj_t *ok = btn_new(panel, 130, 100, 72, 36, "确定", 0x2563eb, dlg_ok_cb);
-
-        (void)ok;
-        (void)btn_new(panel, 210, 100, 80, 36, "取消", 0x475569, dlg_cancel_cb);
+    rt = voice_memo_play_open(m->name);
+    if (0 == rt) {
+        snprintf(s_playing_name, sizeof(s_playing_name), "%s", m->name);
+        ui_ds_list_set_active(s_list, it);
+        ui_ds_page_status(s_pg, "回放中…", UI_DS_ST_ACCENT);
+    } else if (OPRT_NOT_SUPPORTED == rt) {
+        ui_ds_page_status(s_pg, "文件不支持（非本机录音格式）", UI_DS_ST_WARN);
+        playing_highlight_sync();
+    } else if (OPRT_MALLOC_FAILED == rt) {
+        ui_ds_page_status(s_pg, "内存不足，无法回放", UI_DS_ST_ERR);
+        playing_highlight_sync();
+    } else if (voice_memo_recording()) {
+        /* play_open 因录音占用而拒绝：与文件/卡故障区分开（录音中点行播） */
+        ui_ds_page_status(s_pg, "录音中，先点「停止」再播放", UI_DS_ST_WARN);
+        playing_highlight_sync();
+    } else {
+        ui_ds_page_status(s_pg, "读取失败，文件或卡异常", UI_DS_ST_ERR);
+        playing_highlight_sync();
     }
 }
 
-static void rec_cb(lv_event_t *e)
+static void row_del_cb(const ui_ds_list_item_t *it)
 {
-    (void)e;
+    const VOICE_MEMO_ITEM_T *m = (const VOICE_MEMO_ITEM_T *)it->ud;
+    static const ui_ds_modal_cfg_t k_dlg = {
+        .title = "删除这条录音？",
+        .msg = s_del_msg, /* 点删时先写快照（见下），弹窗读的是同一缓冲 */
+        .ok_text = "确定",
+        .danger = true,   /* 删除一律 danger 型（§4.1 列表型规范） */
+        .on_ok = del_ok_cb,
+        .on_cancel = del_cancel_cb,
+        .ud = NULL,
+    };
+
+    if (NULL == m) {
+        return;
+    }
+    snprintf(s_del_name, sizeof(s_del_name), "%s", m->name); /* 名字快照，见声明处 */
+    /* 弹窗次行 = 快照的格式化显示（原"时刻 · 时长"形态，弹窗期间组件引用
+     * s_del_msg，持久缓冲） */
+    {
+        char when[24];
+        char dur[16];
+
+        item_when(m, when, sizeof(when));
+        item_dur(m, dur, sizeof(dur));
+        snprintf(s_del_msg, sizeof(s_del_msg), "%s  %s", when, dur);
+    }
+    ui_ds_modal_open(s_pg, &k_dlg);
+}
+
+/* ---------- 按钮行 ---------- */
+
+static void rec_cb(void *user_data)
+{
+    (void)user_data;
 
     if (FS_APP_STORAGE_TF != fs_app_storage()) {
-        status_set("未插 TF 卡，录音只在内存里", 0xfbbf24);
+        ui_ds_page_status(s_pg, "未插 TF 卡，录音只在内存里", UI_DS_ST_WARN);
         return;
     }
     if (voice_memo_recording()) {
         /* 防重入：audio_app_start_rec 不拒绝 RECORDING 态，重复点会把已录
          * 数据清零重录，必须在这里拦 */
-        status_set("已在录音中", 0xfbbf24);
+        ui_ds_page_status(s_pg, "已在录音中", UI_DS_ST_WARN);
         return;
     }
 
@@ -386,15 +361,16 @@ static void rec_cb(lv_event_t *e)
         int rt = voice_memo_rec_start();
 
         if (0 != rt) {
-            status_set("录音失败（回放中或音频未就绪）", 0xf87171);
+            ui_ds_page_status(s_pg, "录音失败（回放中或音频未就绪）", UI_DS_ST_ERR);
         }
     }
 }
 
-static void stop_rec_cb(lv_event_t *e)
+static void stop_rec_cb(void *user_data)
 {
-    (void)e;
+    (void)user_data;
 
+    /* 波 2a：非录音态按钮已切禁用态（timer 翻转沿），此处守卫兜底双保险 */
     if (!voice_memo_recording()) {
         return;
     }
@@ -403,38 +379,31 @@ static void stop_rec_cb(lv_event_t *e)
         char name[32] = {0};
         int rt = voice_memo_rec_stop_save(name, sizeof(name));
 
-        if (OPRT_OK == rt) {
-            status_set("已保存", 0x4ade80);
+        if (0 == rt) {
+            ui_ds_page_status(s_pg, "已保存", UI_DS_ST_OK);
             /* 手动路径已落盘：把 prev 同步到当前态。否则 200ms 后 timer 看到余
              * RECORDING→READY"翻转沿"会再走一次 rec_stop_save（守卫放宽后能
              * 过），重复落盘一条副本并覆盖"已保存"提示 */
             s_rec_prev = audio_app_state();
+            /* 转写完成事件预留（v0.13 转写功能，本波只立占位不接线）：
+             * 转写落地后，这里（落盘成功沿）与 memo_timer_cb 的录满自动停
+             * 成功分支各 post 一条全局事件：
+             *   ui_notify_post(UI_NOTIFY_DONE, "转写完成", UI_APP_ID_MEMO);
+             * "转写完成"四字已逐字核对 lv_font_cjk_16 字表，文案可直接用 */
         } else if (FS_APP_STORAGE_TF != fs_app_storage()) {
-            status_set("未插 TF 卡，录音已丢弃", 0xf87171);
+            ui_ds_page_status(s_pg, "未插 TF 卡，录音已丢弃", UI_DS_ST_ERR);
         } else {
-            status_set("保存失败（卡满或写卡出错）", 0xf87171);
+            ui_ds_page_status(s_pg, "保存失败（卡满或写卡出错）", UI_DS_ST_ERR);
         }
         refresh_list();
     }
 }
 
-static void del_cb(lv_event_t *e)
+static void refresh_btn_cb(void *user_data)
 {
-    (void)e;
-    /* 删除入口统一在列表行右侧的小"删"按钮（规格定义），顶部按钮只作提示，
-     * 避免无选中语义的重复入口 */
-    if (s_count <= 0) {
-        status_set("没有录音", 0xfbbf24);
-    } else {
-        status_set("删除：点列表条目右侧的「删」", 0xfbbf24);
-    }
-}
-
-static void refresh_btn_cb(lv_event_t *e)
-{
-    (void)e;
+    (void)user_data;
     refresh_list();
-    status_set("已刷新", 0x64748b);
+    ui_ds_page_status(s_pg, "已刷新", UI_DS_ST_DIM);
 }
 
 /* ---------- 周期任务 ---------- */
@@ -447,7 +416,7 @@ static void memo_timer_cb(lv_timer_t *t)
     uint32_t el = 0;
     uint32_t total = 0;
 
-    if (!s_visible || NULL == s_status_lbl) {
+    if (!s_visible || NULL == s_pg) {
         return;
     }
 
@@ -461,16 +430,28 @@ static void memo_timer_cb(lv_timer_t *t)
             char name[32] = {0};
             int rt = voice_memo_rec_stop_save(name, sizeof(name));
 
-            if (OPRT_OK == rt) {
-                status_set("录满 10 秒，已自动保存", 0x4ade80);
+            if (0 == rt) {
+                ui_ds_page_status(s_pg, "录满 10 秒，已自动保存", UI_DS_ST_OK);
                 refresh_list(); /* 只有真落了盘才重建列表 */
+                /* 转写完成事件预留：占位说明见 stop_rec_cb 成功分支（v0.13） */
             } else {
                 /* 保存失败不 refresh_list：目录里没有新文件，重建列表毫无意义，
                  * 反而可能用"存储不可用"等文案把失败提示盖掉 */
-                status_set("录音已停止，保存失败", 0xf87171);
+                ui_ds_page_status(s_pg, "录音已停止，保存失败", UI_DS_ST_ERR);
             }
         }
         s_rec_prev = st;
+    }
+
+    /* 波 2a：停止按钮禁用态（只在翻转沿切组件态，非录音时不可点感的灰 +
+     * 守卫兜底，消除"可点但无效"；200ms 轮询但不重刷样式） */
+    {
+        bool off = !voice_memo_recording();
+
+        if (off != s_stop_disabled) {
+            s_stop_disabled = off;
+            ui_ds_btn_set_enabled(s_stop_btn, !off);
+        }
     }
 
     /* 录音状态行 */
@@ -479,7 +460,7 @@ static void memo_timer_cb(lv_timer_t *t)
 
         snprintf(buf, sizeof(buf), "录音 %u.%us / 10.0s", (unsigned)(ms / 1000),
                  (unsigned)((ms / 100) % 10));
-        status_set(buf, 0xf87171);
+        ui_ds_page_status(s_pg, buf, UI_DS_ST_ERR);
         lv_bar_set_value(s_bar, 0, LV_ANIM_OFF); /* 录音期间进度条归零 */
         return;
     }
@@ -489,17 +470,16 @@ static void memo_timer_cb(lv_timer_t *t)
         snprintf(buf, sizeof(buf), "回放 %u.%us / %u.%us", (unsigned)(el / 1000),
                  (unsigned)((el / 100) % 10), (unsigned)(total / 1000),
                  (unsigned)((total / 100) % 10));
-        status_set(buf, 0x93c5fd);
+        ui_ds_page_status(s_pg, buf, UI_DS_ST_ACCENT);
         lv_bar_set_value(s_bar, (0 == total) ? 0 : (int32_t)(el * 100 / total), LV_ANIM_OFF);
         return;
     }
 
-    if (s_playing >= 0) {
+    if ('\0' != s_playing_name[0]) {
         /* 播放刚结束：收尾高亮与状态 */
-        s_playing = -1;
-        highlight_playing();
+        playing_highlight_sync();
         lv_bar_set_value(s_bar, 0, LV_ANIM_OFF);
-        status_set("回放结束", 0x64748b);
+        ui_ds_page_status(s_pg, "回放结束", UI_DS_ST_DIM);
     }
 }
 
@@ -507,70 +487,67 @@ static void memo_timer_cb(lv_timer_t *t)
 
 void ui_memo_create(lv_obj_t *parent)
 {
-    if (NULL != s_root) {
+    ui_ds_page_cfg_t page_cfg = {0};
+    ui_ds_list_cfg_t list_cfg = {0};
+    lv_obj_t *body = NULL;
+
+    if (NULL != s_pg) {
         return; /* 重复 create 防御（注册表机制下不应发生） */
     }
 
-    s_root = lv_obj_create(parent);
-    lv_obj_remove_style_all(s_root);
-    lv_obj_set_size(s_root, lv_pct(100), lv_pct(100));
-    lv_obj_remove_flag(s_root, LV_OBJ_FLAG_SCROLLABLE);
+    /* 页骨架：标题/右上返回/内容区/底部状态行全部组件拥有。
+     * 返回语义 BACK_LAUNCHER（按需页→启动器，on_hide 由注册表链自然执行）；
+     * back_gate 承接录音挽留弹窗（返回键可拦截导航） */
+    page_cfg.title = "备忘录";
+    page_cfg.back = UI_DS_BACK_LAUNCHER;
+    page_cfg.back_gate = back_gate_cb;
+    page_cfg.status0 = "空闲  最长 10 秒";
+    s_pg = ui_ds_page_shell(parent, &page_cfg);
+    body = ui_ds_page_body(s_pg);
 
-    {
-        lv_obj_t *title = label_new(s_root, "备忘录", 0x7dd3fc);
+    /* 列表：行高/按下态/空态/行内删钮/副头行（容量头）组件化。
+     * 几何按列表型模板：body(320x332) 内 (8,0,304,236)，可见约 6 行 */
+    list_cfg.empty_text = "暂无录音，点「录音」开始";
+    list_cfg.head_text = "共 0 条 · 0K";
+    list_cfg.on_click = row_click_cb;
+    list_cfg.on_del = row_del_cb;
+    s_list = ui_ds_list(s_pg, body, 8, 0, 304, 236, &list_cfg);
 
-        lv_obj_set_pos(title, 8, 2);
-    }
-
-    s_cap_lbl = label_new(s_root, "共 0 条 · 0K", 0x94a3b8);
-    lv_obj_set_pos(s_cap_lbl, 120, 2);
-    lv_obj_set_width(s_cap_lbl, 192);
-    lv_label_set_long_mode(s_cap_lbl, LV_LABEL_LONG_DOT);
-    lv_obj_set_style_text_align(s_cap_lbl, LV_TEXT_ALIGN_RIGHT, 0);
-
-    s_status_lbl = label_new(s_root, "空闲  最长 10 秒", 0x94a3b8);
-    lv_obj_set_pos(s_status_lbl, 8, 24);
-    lv_obj_set_width(s_status_lbl, 304);
-    lv_label_set_long_mode(s_status_lbl, LV_LABEL_LONG_DOT);
-
-    s_list = lv_obj_create(s_root);
-    lv_obj_set_pos(s_list, 6, 46);
-    lv_obj_set_size(s_list, 308, 214);
-    lv_obj_set_style_bg_color(s_list, lv_color_hex(0x111827), 0);
-    lv_obj_set_style_bg_opa(s_list, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_color(s_list, lv_color_hex(0x1e293b), 0);
-    lv_obj_set_style_border_width(s_list, 1, 0);
-    lv_obj_set_style_radius(s_list, 6, 0);
-    lv_obj_set_style_pad_all(s_list, 4, 0);
-    lv_obj_set_style_pad_row(s_list, 3, 0);
-    lv_obj_set_flex_flow(s_list, LV_FLEX_FLOW_COLUMN);
-    lv_obj_add_flag(s_list, LV_OBJ_FLAG_SCROLLABLE);
-
-    s_bar = lv_bar_create(s_root);
-    lv_obj_set_pos(s_bar, 8, 268);
+    /* 回放进度条（body 内自摆，只读） */
+    s_bar = lv_bar_create(body);
+    lv_obj_set_pos(s_bar, 8, 244);
     lv_obj_set_size(s_bar, 304, 14);
     lv_bar_set_range(s_bar, 0, 100);
     lv_bar_set_value(s_bar, 0, LV_ANIM_OFF);
-    lv_obj_set_style_bg_color(s_bar, lv_color_hex(0x1e293b), 0);
-    lv_obj_set_style_bg_color(s_bar, lv_color_hex(0x2563eb), LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(s_bar, lv_color_hex(UI_COL_CARD), 0);
+    lv_obj_set_style_bg_color(s_bar, lv_color_hex(UI_COL_PRIMARY), LV_PART_INDICATOR);
 
-    s_rec_btn = btn_new(s_root, 8, 296, 70, 36, "录音", 0xdc2626, rec_cb);
-    s_stop_btn = btn_new(s_root, 86, 296, 70, 36, "停止", 0x475569, stop_rec_cb);
-    s_del_btn = btn_new(s_root, 164, 296, 70, 36, "删除", 0xb45309, del_cb);
-    (void)btn_new(s_root, 242, 296, 70, 36, "刷新", 0x0f766e, refresh_btn_cb);
-    (void)s_rec_btn;
-    (void)s_stop_btn;
-    (void)s_del_btn;
+    /* 按钮行 3 键（波 2a 收敛后形态，组件化）：录音 DANGER / 停止 SECONDARY /
+     * 刷新 SECONDARY，高度 40 触控达标；停止初始禁用（未录音），timer 按翻转
+     * 沿切组件态 */
+    (void)ui_ds_btn_at(body, 8, 268, 96, "录音", UI_DS_BTN_DANGER, rec_cb);
+    s_stop_btn = ui_ds_btn_at(body, 112, 268, 96, "停止", UI_DS_BTN_SECONDARY, stop_rec_cb);
+    ui_ds_btn_set_enabled(s_stop_btn, false);
+    (void)ui_ds_btn_at(body, 216, 268, 96, "刷新", UI_DS_BTN_SECONDARY, refresh_btn_cb);
 
     s_timer = lv_timer_create(memo_timer_cb, 200, NULL);
 
-    PR_NOTICE("ui_memo created");
+    PR_NOTICE("ui_memo created (ui_ds)");
 }
 
 void ui_memo_on_show(void)
 {
     s_visible = true;
     s_rec_prev = audio_app_state();
+
+    /* shell 生命周期：状态行复位为"空闲  最长 10 秒"（本页无输入框，
+     * 键盘 unbind 义务由 shell on_hide 兜底） */
+    ui_ds_page_on_show(s_pg);
+
+    /* 波 2a：进页同步停止按钮禁用态（on_hide 已停录音，缓存可能停在可点态；
+     * 直接应用组件态，消除 timer 首拍前的 200ms 空窗） */
+    s_stop_disabled = !voice_memo_recording();
+    ui_ds_btn_set_enabled(s_stop_btn, !s_stop_disabled);
 
     /* wave3 增量（目录参数化配套，见 wip_wave3/INTEGRATION.md §3.4）：留言机
      * （family_note）与本页共用 voice_memo 目录上下文，该状态是跨页持久的
@@ -594,12 +571,27 @@ void ui_memo_on_show(void)
 
 void ui_memo_on_hide(void)
 {
-    /* 与 ui_media_on_hide 同语义：停录音/回放，录音数据不落盘（媒体页先例：
-     * 切走即丢弃内存录音）。落盘属长阻塞文件 IO，不放在 hide/destroy 路径 */
+    /* 波 2c 录音挽留（切 tab 路径）：本函数由注册表机制调用、导航不可取消，
+     * RECORDING 态改"自动保存"——录音数据还在 audio_app 缓冲，复用
+     * rec_stop_save 的 READY 态落盘路径（约 100~300ms 阻塞 IO，只发生在
+     * 用户主动切走的低频沿上，可接受；返回键路径走挽留弹窗，见 back_gate_cb）。
+     * 成功/失败都 post 全局事件（切走后状态行不可见，事件区是唯一知会通道） */
     if (voice_memo_recording()) {
-        audio_app_stop_rec();
+        char name[32] = {0};
+        int rt = voice_memo_rec_stop_save(name, sizeof(name));
+
+        if (0 == rt) {
+            ui_notify_post(UI_NOTIFY_INFO, "已自动保存", UI_APP_ID_MEMO);
+        } else {
+            ui_notify_post(UI_NOTIFY_ERROR, "保存失败", UI_APP_ID_MEMO);
+            PR_ERR("memo auto-save on hide failed: %d", rt);
+        }
     }
     voice_memo_play_stop();
+
+    /* shell 生命周期：收键盘（本页无输入框，no-op 防御）+ 关本页弹窗（挽留/
+     * 删除确认）+ 清状态行——切走后弹窗/状态不应残留到下次回页 */
+    ui_ds_page_on_hide(s_pg);
 
     if (s_exempt_ok) {
         (void)ui_power_exempt_unregister(voice_memo_power_busy);
@@ -607,6 +599,7 @@ void ui_memo_on_hide(void)
     }
 
     s_visible = false;
+    s_playing_name[0] = '\0';
 }
 
 void ui_memo_destroy(void)
@@ -614,32 +607,25 @@ void ui_memo_destroy(void)
     /* 幂等：重复调用 / 从未 create 过都必须安全 */
     ui_memo_on_hide();
 
-    if (NULL != s_dlg) {
-        lv_obj_delete(s_dlg);
-        s_dlg = NULL;
-    }
     if (NULL != s_timer) {
         lv_timer_del(s_timer);
         s_timer = NULL;
     }
-    if (NULL != s_root) {
-        lv_obj_del(s_root); /* 连带回收列表/弹窗外的全部本页对象 */
-        s_root = NULL;
-    }
-
-    voice_memo_deinit(); /* 停播 + 释放回放 PCM 缓冲 */
-
-    s_cap_lbl = NULL;
-    s_status_lbl = NULL;
+    /* 删页根即整页回收：列表/进度条/按钮/弹窗全是页根子孙件；
+     * shell 结构随 root 的 LV_EVENT_DELETE 释放 */
+    ui_ds_page_delete(s_pg);
+    s_pg = NULL;
     s_list = NULL;
     s_bar = NULL;
-    s_rec_btn = NULL;
     s_stop_btn = NULL;
-    s_del_btn = NULL;
-    memset(s_rows, 0, sizeof(s_rows));
+    s_stop_disabled = true; /* 与初始建页态一致（未录音 = 禁用） */
+    memset(s_rows_ui, 0, sizeof(s_rows_ui));
     s_count = 0;
-    s_playing = -1;
+    s_playing_name[0] = '\0';
     s_del_name[0] = '\0';
+    s_del_msg[0] = '\0';
+
+    voice_memo_deinit(); /* 停播 + 释放回放 PCM 缓冲 */
 
     PR_NOTICE("ui_memo destroyed");
 }

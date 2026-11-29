@@ -26,6 +26,7 @@
 
 #include "weather_client.h"
 #include "ui_font.h"
+#include "ui_theme.h" /* 波 2b：设计令牌（高低温分色/底部行口径） */
 #include "ui_power.h"
 #include "net_app.h"
 
@@ -81,7 +82,10 @@ static lv_obj_t *s_lbl_date = NULL;
 static lv_obj_t *s_canvas = NULL;
 static lv_obj_t *s_lbl_temp = NULL;
 static lv_obj_t *s_lbl_cond = NULL; /* 描述 + 风速湿度 */
-static lv_obj_t *s_lbl_fc[3] = {NULL, NULL, NULL};
+static lv_obj_t *s_lbl_fc[3] = {NULL, NULL, NULL};        /* 天名：今天/明天/后天 */
+static lv_obj_t *s_lbl_fc_desc[3] = {NULL, NULL, NULL};   /* 波 2b：现象文字（daily_code 映射） */
+static lv_obj_t *s_lbl_fc_hi[3] = {NULL, NULL, NULL};     /* 波 2b：高温（UI_COL_WARN） */
+static lv_obj_t *s_lbl_fc_lo[3] = {NULL, NULL, NULL};     /* 波 2b：低温（UI_COL_ACCENT） */
 static lv_obj_t *s_lbl_status = NULL;
 
 static bool s_visible = false;
@@ -424,6 +428,15 @@ static void __weather_refresh(void)
             if (NULL != s_lbl_fc[i]) {
                 lv_label_set_text(s_lbl_fc[i], "-");
             }
+            if (NULL != s_lbl_fc_desc[i]) {
+                lv_label_set_text(s_lbl_fc_desc[i], "-");
+            }
+            if (NULL != s_lbl_fc_hi[i]) {
+                lv_label_set_text(s_lbl_fc_hi[i], "-");
+            }
+            if (NULL != s_lbl_fc_lo[i]) {
+                lv_label_set_text(s_lbl_fc_lo[i], "-");
+            }
         }
         return;
     }
@@ -439,17 +452,37 @@ static void __weather_refresh(void)
         __icon_draw(d.cur_code);
     }
 
-    /* 3 天简报：daily[0] 是当地今天（timezone=auto 保证） */
+    /* 3 天简报：daily[0] 是当地今天（timezone=auto 保证）。
+     * 波 2b：加现象文字（weather_code_desc 映射 daily_code，客户端已解析）+
+     * 高低温分色（高=警告黄 / 低=浅蓝），一眼分清冷热走向 */
     for (i = 0; i < 3; i++) {
-        if (NULL == s_lbl_fc[i]) {
-            continue;
-        }
         if (i < d.daily_n) {
-            lv_label_set_text_fmt(s_lbl_fc[i], "%s %d/%d",
-                                  (0 == i) ? "今天" : ((1 == i) ? "明天" : "后天"),
-                                  d.daily_max[i], d.daily_min[i]);
+            if (NULL != s_lbl_fc[i]) {
+                lv_label_set_text(s_lbl_fc[i],
+                                  (0 == i) ? "今天" : ((1 == i) ? "明天" : "后天"));
+            }
+            if (NULL != s_lbl_fc_desc[i]) {
+                lv_label_set_text(s_lbl_fc_desc[i], weather_code_desc(d.daily_code[i]));
+            }
+            if (NULL != s_lbl_fc_hi[i]) {
+                lv_label_set_text_fmt(s_lbl_fc_hi[i], "高 %d", d.daily_max[i]);
+            }
+            if (NULL != s_lbl_fc_lo[i]) {
+                lv_label_set_text_fmt(s_lbl_fc_lo[i], "低 %d", d.daily_min[i]);
+            }
         } else {
-            lv_label_set_text(s_lbl_fc[i], "-");
+            if (NULL != s_lbl_fc[i]) {
+                lv_label_set_text(s_lbl_fc[i], "-");
+            }
+            if (NULL != s_lbl_fc_desc[i]) {
+                lv_label_set_text(s_lbl_fc_desc[i], "-");
+            }
+            if (NULL != s_lbl_fc_hi[i]) {
+                lv_label_set_text(s_lbl_fc_hi[i], "-");
+            }
+            if (NULL != s_lbl_fc_lo[i]) {
+                lv_label_set_text(s_lbl_fc_lo[i], "-");
+            }
         }
     }
 }
@@ -608,7 +641,8 @@ lv_obj_t *ui_weather_create(lv_obj_t *parent)
         }
     }
 
-    /* 温度大字 + 单位 */
+    /* 温度大字 + 单位（波 2b 字表结论：lv_font_cjk_16 的 --symbols 不含
+     * U+00B0（°），"°C" 无法显示——保留"度"并在此注明） */
     s_lbl_temp = __label(page, "--", WUI_FONT_BIG, WUI_COL_TEXT);
     lv_obj_set_pos(s_lbl_temp, 104, 92);
     lv_obj_set_width(s_lbl_temp, 140);
@@ -626,19 +660,39 @@ lv_obj_t *ui_weather_create(lv_obj_t *parent)
     lv_obj_set_width(s_lbl_cond, 204);
     lv_label_set_long_mode(s_lbl_cond, LV_LABEL_LONG_DOT);
 
-    /* 3 天简报：三列均分 */
+    /* 3 天简报：三列均分（波 2b：拆 4 行——天名/现象/高温/低温，高低分色） */
     for (i = 0; i < 3; i++) {
+        int x = 8 + i * 104;
+
         s_lbl_fc[i] = __label(page, "-", &lv_font_cjk_16, WUI_COL_TEXT);
-        lv_obj_set_pos(s_lbl_fc[i], 8 + i * 104, 200);
+        lv_obj_set_pos(s_lbl_fc[i], x, 200);
         lv_obj_set_width(s_lbl_fc[i], 100);
         lv_label_set_long_mode(s_lbl_fc[i], LV_LABEL_LONG_DOT);
         lv_obj_set_style_text_align(s_lbl_fc[i], LV_TEXT_ALIGN_CENTER, 0);
+
+        s_lbl_fc_desc[i] = __label(page, "-", &lv_font_cjk_16, WUI_COL_TEXT);
+        lv_obj_set_pos(s_lbl_fc_desc[i], x, 222);
+        lv_obj_set_width(s_lbl_fc_desc[i], 100);
+        lv_label_set_long_mode(s_lbl_fc_desc[i], LV_LABEL_LONG_DOT);
+        lv_obj_set_style_text_align(s_lbl_fc_desc[i], LV_TEXT_ALIGN_CENTER, 0);
+
+        s_lbl_fc_hi[i] = __label(page, "-", &lv_font_cjk_16, UI_COL_WARN);
+        lv_obj_set_pos(s_lbl_fc_hi[i], x, 244);
+        lv_obj_set_width(s_lbl_fc_hi[i], 50);
+        lv_label_set_long_mode(s_lbl_fc_hi[i], LV_LABEL_LONG_DOT);
+        lv_obj_set_style_text_align(s_lbl_fc_hi[i], LV_TEXT_ALIGN_CENTER, 0);
+
+        s_lbl_fc_lo[i] = __label(page, "-", &lv_font_cjk_16, UI_COL_ACCENT);
+        lv_obj_set_pos(s_lbl_fc_lo[i], x + 50, 244);
+        lv_obj_set_width(s_lbl_fc_lo[i], 50);
+        lv_label_set_long_mode(s_lbl_fc_lo[i], LV_LABEL_LONG_DOT);
+        lv_obj_set_style_text_align(s_lbl_fc_lo[i], LV_TEXT_ALIGN_CENTER, 0);
     }
 
-    /* 状态行：页底 */
+    /* 状态行：页底（波 2b：y 388→380、x 12→8，对齐他页底部行口径） */
     s_lbl_status = __label(page, "等待数据…", &lv_font_cjk_16, WUI_COL_DIM);
-    lv_obj_set_pos(s_lbl_status, 12, WUI_PAGE_H - 24);
-    lv_obj_set_width(s_lbl_status, 296);
+    lv_obj_set_pos(s_lbl_status, 8, 380);
+    lv_obj_set_width(s_lbl_status, 304);
     lv_label_set_long_mode(s_lbl_status, LV_LABEL_LONG_DOT);
 
     /* 数据客户端：幂等，首次调用创建常驻线程（只建线程/锁，不碰 LVGL 对象） */

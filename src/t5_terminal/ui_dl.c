@@ -4,12 +4,22 @@
  *
  * 线程约定：本文件全部逻辑都在 LVGL 线程里；网络在工作线程（http_dl.c），
  * 两侧只通过 http_dl_status() 快照交换数据，UI 永不等待网络。
+ *
+ * 波 2a 打磨：
+ * - "历"小钮改"历史"弹层列表（UI_MODAL 规范：遮罩 + 300 面板 + 40 高按钮），
+ *   历史 URL 直接点选填入，替代旧循环小钮；
+ * - 下载完成/失败在状态翻转沿调 ui_notify_post（DONE/ERROR，弹回本页），
+ *   人不在本页时事件区可见——注意定时器随页面销毁，post 只覆盖页面存活期；
+ * - 输入框常态描边 UI_COL_BORDER、聚焦 UI_COL_PRIMARY；右上补返回键回启动器。
  */
 
 #include "ui_dl.h"
 #include "ui_font.h"
 #include "ui_kbd.h"
 #include "ui_files.h"
+#include "ui_theme.h" /* 波 2a：设计令牌（色板/间距/弹窗规范） */
+#include "ui_notify.h" /* 波 2a：完成/失败全局事件 */
+#include "ui_app.h" /* UI_APP_ID_DL / ui_app_launch（返回键） */
 
 #include "http_dl.h"
 #include "fs_app.h"
@@ -34,6 +44,8 @@ static lv_obj_t *s_bar = NULL;        /* 进度条 */
 static lv_obj_t *s_lbl_prog = NULL;   /* 已收/总量 + 速率 */
 static bool s_refresh_files_on_done = false; /* 完成后自动刷新文件页，只刷一次 */
 static lv_timer_t *s_timer = NULL;    /* G8：进度定时器句柄，destroy 时删除 */
+static lv_obj_t *s_hist_dlg = NULL;   /* 波 2a：历史弹层（挂 s_page，M1 按需页规矩） */
+static HTTP_DL_STATE_E s_prev_state = HTTP_DL_IDLE; /* 波 2a：notify 只在状态翻转沿 post */
 
 /* G6：hist(1.3KB)+joined(1.3KB) 放 LVGL 线程栈（8KB）太奢侈，改静态区。
  * 仅 LVGL 线程调用（定时器/事件回调），LVGL 单线程天然无重入，无需加锁 */
@@ -108,23 +120,141 @@ static bool __hist_push(const char *url)
                                   strlen(s_hist_joined)));
 }
 
-/* "历史"按钮：循环把上一条历史填进输入框，不用列表控件，省纵向空间 */
-static void hist_cycle_cb(lv_event_t *e)
-{
-    static int idx = 0;
-    int n = __hist_load(s_hist_buf, DL_HIST_MAX);
+/* ---------- 历史弹层（波 2a：UI_MODAL 规范，替代旧"历"循环小钮） ---------- */
 
-    (void)e;
-    if (0 == n) {
-        lv_label_set_text(s_lbl_state, "还没有下载历史");
+static void hist_dlg_close(void)
+{
+    if (NULL != s_hist_dlg) {
+        lv_obj_delete(s_hist_dlg);
+        s_hist_dlg = NULL;
+    }
+}
+
+/* 点选一条历史：填入输入框并关弹层（替代旧循环小钮的"看不见第几条"） */
+static void hist_pick_cb(lv_event_t *e)
+{
+    int idx = (int)(intptr_t)lv_event_get_user_data(e);
+
+    if (idx < 0 || idx >= DL_HIST_MAX || '\0' == s_hist_buf[idx][0]) {
         return;
     }
-    if (idx >= n) {
-        idx = 0;
-    }
     lv_textarea_set_text(s_ta_url, s_hist_buf[idx]);
-    lv_label_set_text_fmt(s_lbl_state, "历史 %d/%d", idx + 1, n);
-    idx++;
+    lv_label_set_text_fmt(s_lbl_state, "已填入历史 %d/%d", idx + 1, DL_HIST_MAX);
+    hist_dlg_close();
+}
+
+static void hist_mask_cb(lv_event_t *e)
+{
+    (void)e;
+    hist_dlg_close(); /* 点遮罩空白处 = 关闭 */
+}
+
+/* "历史"按钮：弹层列表展示全部历史 URL，直接点选填入 */
+static void hist_open_cb(lv_event_t *e)
+{
+    lv_obj_t *panel = NULL;
+    lv_obj_t *list = NULL;
+    lv_obj_t *lbl = NULL;
+    int n = 0;
+    int y = 0;
+
+    (void)e;
+    hist_dlg_close(); /* 幂等：重复触发先关旧的 */
+    ui_kbd_hide();    /* 输入框可能正持有键盘：收起，避免压住弹层列表 */
+
+    n = __hist_load(s_hist_buf, DL_HIST_MAX);
+
+    /* 遮罩：全内容区黑 60%（UI_MODAL_SCRIM_OPA），挂 s_page（M1 规矩：
+     * 按需应用弹层不得挂 screen），CLICKABLE 吃掉下层点击，点空白关闭 */
+    s_hist_dlg = lv_obj_create(s_page);
+    lv_obj_remove_style_all(s_hist_dlg);
+    lv_obj_set_size(s_hist_dlg, 320, 412);
+    lv_obj_set_pos(s_hist_dlg, 0, 0);
+    lv_obj_set_style_bg_color(s_hist_dlg, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(s_hist_dlg, UI_MODAL_SCRIM_OPA, 0);
+    lv_obj_remove_flag(s_hist_dlg, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(s_hist_dlg, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(s_hist_dlg, hist_mask_cb, LV_EVENT_CLICKED, NULL);
+
+    /* 面板：宽 300（UI_MODAL_PANEL_W），圆角 8（UI_RADIUS_MODAL） */
+    panel = lv_obj_create(s_hist_dlg);
+    lv_obj_remove_style_all(panel);
+    lv_obj_set_size(panel, UI_MODAL_PANEL_W, 296);
+    lv_obj_set_pos(panel, 10, 58);
+    lv_obj_set_style_bg_color(panel, lv_color_hex(UI_COL_PANEL), 0);
+    lv_obj_set_style_bg_opa(panel, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(panel, lv_color_hex(UI_COL_BORDER), 0);
+    lv_obj_set_style_border_width(panel, 1, 0);
+    lv_obj_set_style_radius(panel, UI_RADIUS_MODAL, 0);
+    lv_obj_remove_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
+
+    lbl = lv_label_create(panel);
+    lv_label_set_text(lbl, "下载历史");
+    lv_obj_set_style_text_font(lbl, &lv_font_cjk_16, 0);
+    lv_obj_set_style_text_color(lbl, lv_color_hex(UI_COL_TEXT_HI), 0);
+    lv_obj_set_pos(lbl, 12, 10);
+
+    /* 列表区：行高 UI_ROW_H 34（列表行豁免，行宽全宽达标） */
+    list = lv_obj_create(panel);
+    lv_obj_remove_style_all(list);
+    lv_obj_set_pos(list, 12, 38);
+    lv_obj_set_size(list, UI_MODAL_PANEL_W - 24, 192);
+    lv_obj_set_style_pad_all(list, 0, 0);
+    lv_obj_set_style_pad_row(list, 3, 0);
+    lv_obj_set_flex_flow(list, LV_FLEX_FLOW_COLUMN);
+    lv_obj_add_flag(list, LV_OBJ_FLAG_SCROLLABLE);
+
+    if (0 == n) {
+        lbl = lv_label_create(list);
+        lv_label_set_text(lbl, "还没有下载历史");
+        lv_obj_set_style_text_font(lbl, &lv_font_cjk_16, 0);
+        lv_obj_set_style_text_color(lbl, lv_color_hex(UI_COL_TEXT_MID), 0);
+    } else {
+        for (int i = 0; i < n; i++) {
+            lv_obj_t *row = lv_button_create(list);
+            lv_obj_t *rlbl = NULL;
+
+            lv_obj_set_size(row, UI_MODAL_PANEL_W - 24, UI_ROW_H);
+            lv_obj_set_style_bg_color(row, lv_color_hex(UI_COL_CARD), 0);
+            lv_obj_set_style_bg_color(row, lv_color_hex(UI_COL_PRESSED), LV_STATE_PRESSED);
+            lv_obj_set_style_radius(row, UI_RADIUS, 0);
+            lv_obj_set_style_border_width(row, 0, 0);
+            lv_obj_set_style_shadow_width(row, 0, 0);
+            lv_obj_set_style_pad_all(row, 6, 0);
+            lv_obj_add_event_cb(row, hist_pick_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+
+            /* URL 纯 ASCII，DOT 截断即可；user_data 传索引，s_hist_buf 是
+             * LVGL 线程私有静态区（见顶部 G6 注释），弹层存活期内容不变 */
+            rlbl = lv_label_create(row);
+            lv_label_set_text(rlbl, s_hist_buf[i]);
+            lv_obj_set_style_text_font(rlbl, &lv_font_cjk_16, 0);
+            lv_obj_set_style_text_color(rlbl, lv_color_hex(UI_COL_TEXT_HI), 0);
+            lv_obj_set_width(rlbl, UI_MODAL_PANEL_W - 24 - 12);
+            lv_label_set_long_mode(rlbl, LV_LABEL_LONG_DOT);
+            lv_obj_center(rlbl);
+        }
+    }
+
+    /* 关闭按钮：UI_MODAL_BTN_W/H（72x40），底色取弹窗"取消"规范（禁用灰） */
+    y = lv_obj_get_y(list) + lv_obj_get_height(list) + 12;
+    {
+        lv_obj_t *close = lv_button_create(panel);
+
+        lv_obj_set_size(close, UI_MODAL_BTN_W, UI_MODAL_BTN_H);
+        lv_obj_set_pos(close, UI_MODAL_PANEL_W - UI_MODAL_BTN_W - 12, y);
+        lv_obj_set_style_bg_color(close, lv_color_hex(UI_COL_MODAL_CANCEL), 0);
+        lv_obj_set_style_bg_color(close, lv_color_hex(UI_COL_PRESSED), LV_STATE_PRESSED);
+        lv_obj_set_style_radius(close, UI_RADIUS, 0);
+        lv_obj_set_style_border_width(close, 0, 0);
+        lv_obj_set_style_shadow_width(close, 0, 0);
+        lv_obj_set_style_pad_all(close, 0, 0);
+        lv_obj_add_event_cb(close, hist_mask_cb, LV_EVENT_CLICKED, NULL);
+        lbl = lv_label_create(close);
+        lv_label_set_text(lbl, "关闭");
+        lv_obj_set_style_text_font(lbl, &lv_font_cjk_16, 0);
+        lv_obj_set_style_text_color(lbl, lv_color_hex(UI_COL_TEXT_HI), 0);
+        lv_obj_center(lbl);
+    }
 }
 
 /* ---------- 开始 / 停止 ---------- */
@@ -178,6 +308,13 @@ static void ta_focus_cb(lv_event_t *e)
     ui_kbd_bind(s_ta_url);
 }
 
+/* 波 2a：右上返回键回启动器（下载后台照跑，见 ui_dl_on_hide 注释） */
+static void back_btn_cb(lv_event_t *e)
+{
+    (void)e;
+    ui_app_launch(UI_APP_ID_LAUNCHER);
+}
+
 /* ---------- 显示格式 ---------- */
 
 /* 建议6：入参改 uint64，配合引擎侧 got/total 的 4GB+ 支持 */
@@ -212,18 +349,20 @@ static void timer_cb(lv_timer_t *t)
         return;
     }
 
-    /* 按钮态：忙时变"停止" */
+    /* 按钮态：忙时变"停止"（底色波 2c 收编 UI_COL_AMBER——运行中=忙碌暖橙，
+     * 色板已补齐，不再保留字面量） */
     if (NULL != s_btn_go) {
         lv_obj_t *lbl = lv_obj_get_child(s_btn_go, 0);
 
         if (NULL != lbl) {
             lv_label_set_text(lbl, http_dl_busy() ? "停止" : "开始");
         }
-        lv_obj_set_style_bg_color(s_btn_go, lv_color_hex(http_dl_busy() ? 0xb45309 : 0x2563eb), 0);
+        lv_obj_set_style_bg_color(s_btn_go,
+                                  lv_color_hex(http_dl_busy() ? UI_COL_AMBER : UI_COL_PRIMARY), 0);
     }
 
     if ('\0' != st.name[0] && NULL != s_lbl_file) {
-        lv_label_set_text_fmt(s_lbl_file, "存为: %s", st.name);
+        lv_label_set_text_fmt(s_lbl_file, "存为：%s", st.name);
     }
 
     if (http_dl_busy() || HTTP_DL_DONE == st.state) {
@@ -259,15 +398,15 @@ static void timer_cb(lv_timer_t *t)
             break;
         case HTTP_DL_CONNECT:
             lv_label_set_text(s_lbl_state, "连接中…");
-            lv_obj_set_style_text_color(s_lbl_state, lv_color_hex(0xfbbf24), 0);
+            lv_obj_set_style_text_color(s_lbl_state, lv_color_hex(UI_COL_WARN), 0);
             break;
         case HTTP_DL_RUN:
             lv_label_set_text(s_lbl_state, "下载中…");
-            lv_obj_set_style_text_color(s_lbl_state, lv_color_hex(0x4ade80), 0);
+            lv_obj_set_style_text_color(s_lbl_state, lv_color_hex(UI_COL_OK), 0);
             break;
         case HTTP_DL_DONE:
             lv_label_set_text(s_lbl_state, "完成");
-            lv_obj_set_style_text_color(s_lbl_state, lv_color_hex(0x4ade80), 0);
+            lv_obj_set_style_text_color(s_lbl_state, lv_color_hex(UI_COL_OK), 0);
             /* 无论用户当前停在哪页都刷文件列表：页面对象开机已全建，
              * ui_files_refresh 与本定时器同在 LVGL 线程，跨页调用安全 */
             if (s_refresh_files_on_done) {
@@ -277,16 +416,28 @@ static void timer_cb(lv_timer_t *t)
             break;
         case HTTP_DL_ABORTED:
             lv_label_set_text(s_lbl_state, st.err[0] ? st.err : "已中止");
-            lv_obj_set_style_text_color(s_lbl_state, lv_color_hex(0xfbbf24), 0);
+            lv_obj_set_style_text_color(s_lbl_state, lv_color_hex(UI_COL_WARN), 0);
             break;
         case HTTP_DL_ERROR:
             lv_label_set_text(s_lbl_state, st.err[0] ? st.err : "下载失败");
-            lv_obj_set_style_text_color(s_lbl_state, lv_color_hex(0xf87171), 0);
+            lv_obj_set_style_text_color(s_lbl_state, lv_color_hex(UI_COL_ERR_TEXT), 0);
             break;
         default:
             break;
         }
     }
+
+    /* 波 2a：完成/失败只在状态翻转沿 post 全局事件（防重入纪律见 ui_notify.h，
+     * RING 类禁止每拍 post，DONE/ERROR 同理）。ABORTED 是用户主动停止，不提示。
+     * 事件文案 ≤4 汉字（事件区可视宽 68px）："下载完成"/"下载失败"已逐字核对
+     * lv_font_cjk_16 字表。本定时器随页面销毁删除，post 覆盖页面存活期（页面
+     * 已关时下载引擎照跑，下次进页沿检测重新起步——快照不丢，只是不开门提醒） */
+    if (HTTP_DL_DONE == st.state && s_prev_state != HTTP_DL_DONE) {
+        ui_notify_post(UI_NOTIFY_DONE, "下载完成", UI_APP_ID_DL);
+    } else if (HTTP_DL_ERROR == st.state && s_prev_state != HTTP_DL_ERROR) {
+        ui_notify_post(UI_NOTIFY_ERROR, "下载失败", UI_APP_ID_DL);
+    }
+    s_prev_state = st.state;
 
     /* 完成沿检测：RUN/DONE 之外回到 IDLE/ERROR 等态时也允许下次完成再刷新 */
     if (HTTP_DL_RUN == st.state || HTTP_DL_CONNECT == st.state) {
@@ -304,8 +455,8 @@ static lv_obj_t *btn_new(lv_obj_t *parent, int x, int y, int w, int h, const cha
     lv_obj_set_pos(btn, x, y);
     lv_obj_set_size(btn, w, h);
     lv_obj_set_style_bg_color(btn, lv_color_hex(bg), 0);
-    lv_obj_set_style_bg_color(btn, lv_color_hex(0x4b5f7d), LV_STATE_PRESSED);
-    lv_obj_set_style_radius(btn, 4, 0);
+    lv_obj_set_style_bg_color(btn, lv_color_hex(UI_COL_PRESSED), LV_STATE_PRESSED);
+    lv_obj_set_style_radius(btn, UI_RADIUS, 0);
     lv_obj_set_style_border_width(btn, 0, 0);
     lv_obj_set_style_shadow_width(btn, 0, 0);
     lv_obj_set_style_pad_all(btn, 0, 0);
@@ -337,57 +488,64 @@ void ui_dl_create(lv_obj_t *parent)
 
     lv_label_set_text(l1, "下载 URL（http://）");
     lv_obj_set_style_text_font(l1, &lv_font_cjk_16, 0);
-    lv_obj_set_style_text_color(l1, lv_color_hex(0x94a3b8), 0);
-    lv_obj_set_pos(l1, 8, 4);
+    lv_obj_set_style_text_color(l1, lv_color_hex(UI_COL_TEXT_MID), 0);
+    lv_obj_set_pos(l1, 8, 8);
+    lv_obj_set_width(l1, 236); /* 返回键占右侧 252..312，标题让位 */
+
+    /* 波 2a：右上返回键回启动器（对齐其他按需页，触控 60x40） */
+    btn_new(parent, 252, 0, 60, 40, "返回", UI_COL_BORDER, back_btn_cb);
 
     s_ta_url = lv_textarea_create(parent);
-    lv_obj_set_pos(s_ta_url, 8, 24);
+    lv_obj_set_pos(s_ta_url, 8, 44);
     lv_obj_set_size(s_ta_url, 232, 36);
-    lv_obj_set_style_bg_color(s_ta_url, lv_color_hex(0x111827), 0);
+    lv_obj_set_style_bg_color(s_ta_url, lv_color_hex(UI_COL_PANEL), 0);
     lv_obj_set_style_bg_opa(s_ta_url, LV_OPA_COVER, 0);
-    lv_obj_set_style_text_color(s_ta_url, lv_color_hex(0xe5e7eb), 0);
-    lv_obj_set_style_border_color(s_ta_url, lv_color_hex(0x2563eb), 0);
+    lv_obj_set_style_text_color(s_ta_url, lv_color_hex(UI_COL_TEXT_HI), 0);
+    /* 波 2a：常态描边中性灰，聚焦主色（原常态即主色，聚焦无变化可辨） */
+    lv_obj_set_style_border_color(s_ta_url, lv_color_hex(UI_COL_BORDER), 0);
+    lv_obj_set_style_border_color(s_ta_url, lv_color_hex(UI_COL_PRIMARY), LV_STATE_FOCUSED);
     lv_obj_set_style_border_width(s_ta_url, 1, 0);
-    lv_obj_set_style_radius(s_ta_url, 6, 0);
+    lv_obj_set_style_radius(s_ta_url, UI_RADIUS, 0);
     lv_obj_set_style_pad_all(s_ta_url, 6, 0);
     lv_obj_set_style_text_font(s_ta_url, &lv_font_cjk_16, 0);
     lv_textarea_set_one_line(s_ta_url, true);
     lv_textarea_set_max_length(s_ta_url, HTTP_DL_URL_MAX);
     lv_obj_add_event_cb(s_ta_url, ta_focus_cb, LV_EVENT_FOCUSED, NULL);
 
-    btn_new(parent, 246, 24, 32, 36, "历", 0x334155, hist_cycle_cb);
+    /* 波 2a："历"32x36 循环小钮 → "历史"60x36，点击弹层列表点选填入 */
+    btn_new(parent, 252, 44, 60, 36, "历史", UI_COL_BORDER, hist_open_cb);
 
-    s_btn_go = btn_new(parent, 8, 68, 148, 38, "开始", 0x2563eb, go_cb);
+    s_btn_go = btn_new(parent, 8, 88, 148, 40, "开始", UI_COL_PRIMARY, go_cb);
 
     s_lbl_state = lv_label_create(parent);
-    lv_label_set_text(s_lbl_state, "PC 端先起服务: python3 -m http.server 8000");
+    lv_label_set_text(s_lbl_state, "PC 端先起服务：python3 -m http.server 8000");
     lv_obj_set_style_text_font(s_lbl_state, &lv_font_cjk_16, 0);
-    lv_obj_set_style_text_color(s_lbl_state, lv_color_hex(0x94a3b8), 0);
-    lv_obj_set_pos(s_lbl_state, 8, 118);
+    lv_obj_set_style_text_color(s_lbl_state, lv_color_hex(UI_COL_TEXT_MID), 0);
+    lv_obj_set_pos(s_lbl_state, 8, 140);
     lv_obj_set_width(s_lbl_state, 304);
     lv_label_set_long_mode(s_lbl_state, LV_LABEL_LONG_DOT);
 
     s_lbl_file = lv_label_create(parent);
     lv_label_set_text(s_lbl_file, "");
     lv_obj_set_style_text_font(s_lbl_file, &lv_font_cjk_16, 0);
-    lv_obj_set_style_text_color(s_lbl_file, lv_color_hex(0x7dd3fc), 0);
-    lv_obj_set_pos(s_lbl_file, 8, 142);
+    lv_obj_set_style_text_color(s_lbl_file, lv_color_hex(UI_COL_ACCENT), 0);
+    lv_obj_set_pos(s_lbl_file, 8, 164);
     lv_obj_set_width(s_lbl_file, 304);
     lv_label_set_long_mode(s_lbl_file, LV_LABEL_LONG_DOT);
 
     s_bar = lv_bar_create(parent);
-    lv_obj_set_pos(s_bar, 8, 168);
+    lv_obj_set_pos(s_bar, 8, 190);
     lv_obj_set_size(s_bar, 304, 14);
     lv_bar_set_range(s_bar, 0, 100);
     lv_bar_set_value(s_bar, 0, LV_ANIM_OFF);
-    lv_obj_set_style_bg_color(s_bar, lv_color_hex(0x1e293b), 0);
-    lv_obj_set_style_bg_color(s_bar, lv_color_hex(0x2563eb), LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(s_bar, lv_color_hex(UI_COL_CARD), 0);
+    lv_obj_set_style_bg_color(s_bar, lv_color_hex(UI_COL_PRIMARY), LV_PART_INDICATOR);
 
     s_lbl_prog = lv_label_create(parent);
     lv_label_set_text(s_lbl_prog, "");
     lv_obj_set_style_text_font(s_lbl_prog, &lv_font_cjk_16, 0);
-    lv_obj_set_style_text_color(s_lbl_prog, lv_color_hex(0x64748b), 0);
-    lv_obj_set_pos(s_lbl_prog, 8, 190);
+    lv_obj_set_style_text_color(s_lbl_prog, lv_color_hex(UI_COL_TEXT_LO), 0);
+    lv_obj_set_pos(s_lbl_prog, 8, 212);
     lv_obj_set_width(s_lbl_prog, 304);
     lv_label_set_long_mode(s_lbl_prog, LV_LABEL_LONG_DOT);
 
@@ -396,11 +554,11 @@ void ui_dl_create(lv_obj_t *parent)
 
         lv_label_set_text(l2,
                           "下载目录 " HTTP_DL_DIR "\n"
-                          "例: http://192.0.2.3:8000/file.zip\n"
+                          "例：http://192.0.2.3:8000/file.zip\n"
                           "中断保留 .part；完成后文件页可见");
         lv_obj_set_style_text_font(l2, &lv_font_cjk_16, 0);
-        lv_obj_set_style_text_color(l2, lv_color_hex(0x64748b), 0);
-        lv_obj_set_pos(l2, 8, 226);
+        lv_obj_set_style_text_color(l2, lv_color_hex(UI_COL_TEXT_LO), 0);
+        lv_obj_set_pos(l2, 8, 248);
         lv_obj_set_width(l2, 304);
         lv_label_set_long_mode(l2, LV_LABEL_LONG_WRAP);
     }
@@ -443,6 +601,8 @@ void ui_dl_destroy(void)
     s_lbl_file = NULL;
     s_bar = NULL;
     s_lbl_prog = NULL;
+    s_hist_dlg = NULL; /* 弹层挂 s_page，随页面对象树连带回收，只清指针 */
+    s_prev_state = HTTP_DL_IDLE; /* 重建后沿检测重新起步 */
     s_refresh_files_on_done = false;
     PR_NOTICE("DL page destroyed");
 }

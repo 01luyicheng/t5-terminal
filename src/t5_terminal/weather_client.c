@@ -239,6 +239,12 @@ static const char *__code_desc(int code)
     }
 }
 
+/* 波 2b：给 UI 的 3 天简报现象文字（复用内部映射表，字表同源零新增字） */
+const char *weather_code_desc(int code)
+{
+    return __code_desc(code);
+}
+
 /* ---------- SNTP 对时（自写，UDP 123，一次一来回） ---------- */
 
 /**

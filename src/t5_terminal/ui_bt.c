@@ -8,6 +8,7 @@
 #include "ui_bt.h"
 #include "ui_font.h"
 #include "bt_app.h"
+#include "ui_theme.h" /* 波 2c：设计令牌（按钮语义色收编） */
 #include "tal_api.h"
 
 #include <stdint.h>
@@ -144,7 +145,7 @@ static void tick_cb(lv_timer_t *t)
 
     lbl_set(s_scan_lbl, (BT_APP_SCANNING == st) ? "停止扫描" : "扫描");
     lv_obj_set_style_bg_color(s_scan_btn,
-                              lv_color_hex((BT_APP_SCANNING == st) ? 0xb45309 : 0x0f766e), 0);
+                              lv_color_hex((BT_APP_SCANNING == st) ? UI_COL_AMBER : UI_COL_TEAL), 0);
     lv_obj_set_style_opa(s_scan_btn, bt_app_enabled() ? LV_OPA_COVER : LV_OPA_40, 0);
 
     lv_obj_set_style_opa(s_disc_btn, (BT_APP_CONNECTED == st) ? LV_OPA_COVER : LV_OPA_40, 0);
@@ -204,7 +205,7 @@ void ui_bt_open(void)
     lbl = lv_label_create(s_ov);
     lv_label_set_text(lbl, "蓝牙（BLE）");
     lv_obj_set_style_text_font(lbl, &lv_font_cjk_16, 0);
-    lv_obj_set_style_text_color(lbl, lv_color_hex(0xe2e8f0), 0);
+    lv_obj_set_style_text_color(lbl, lv_color_hex(UI_COL_TEXT_HI), 0);
     lv_obj_set_pos(lbl, 12, 10);
 
     /* 关闭按钮（右侧） */
@@ -223,7 +224,7 @@ void ui_bt_open(void)
 
     s_power_btn = btn_make(s_ov, 12, 66, 96, 32, "开启蓝牙", 0x2563eb, power_cb, NULL);
     s_power_lbl = lv_obj_get_child(s_power_btn, 0);
-    s_scan_btn = btn_make(s_ov, 112, 66, 96, 32, "扫描", 0x0f766e, scan_cb, NULL);
+    s_scan_btn = btn_make(s_ov, 112, 66, 96, 32, "扫描", UI_COL_TEAL, scan_cb, NULL);
     s_scan_lbl = lv_obj_get_child(s_scan_btn, 0);
     s_disc_btn = btn_make(s_ov, 212, 66, 96, 32, "断开", 0x334155, disc_cb, NULL);
 

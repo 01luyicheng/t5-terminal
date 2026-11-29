@@ -9,12 +9,22 @@
  *
  * 线程约定：本文件全在 LVGL 线程；倒计时/铃声/统计在 pomo.c 工作线程，
  * UI 每 250ms 用 pomo_status() 拉快照刷新。
+ *
+ * 波 2a 打磨：
+ * - "放弃"加二次确认弹窗（厨房"取消计时"同款卡片规范：280x120 + 边框 +
+ *   双按钮）——误触即作废整轮，痛感最高的单点；
+ * - 顶行 y=2 → y=8（UI_PAD_PAGE 节奏），返回键 50x24 → 60x36（触控达标），
+ *   下方数码管/进度条/按钮/柱图整链下移对齐；
+ * - 长休段色 0x34d399（与休息 0x4ade80 难分）→ UI_COL_ACCENT，配合
+ *   "长休"文字双通道区分；全页硬编码色并入 ui_theme.h 令牌。
+ * - RING 全局事件波 1 已接（pomo.c ui_notify_post），本页无需重复。
  */
 
 #include "ui_pomo.h"
 #include "ui_font.h"
 #include "ui_app.h"
 #include "ui_power.h" /* 息屏豁免注册表：pomo_hold_screen 运行期常亮 */
+#include "ui_theme.h" /* 波 2a：设计令牌 */
 
 #include "pomo.h"
 
@@ -29,7 +39,7 @@
 #define DIGIT_GAP  6
 #define COLON_W    12
 #define CLOCK_X0   62
-#define CLOCK_Y0   36
+#define CLOCK_Y0   52 /* 波 2a：顶行下移后整链顺延（原 36，phase 行让位） */
 #define BARS_MAX_H 64
 
 /* 7 段位图：bit0=a(顶) 1=b(右上) 2=c(右下) 3=d(底) 4=e(左下) 5=f(左上) 6=g(中) */
@@ -66,6 +76,7 @@ static bool s_blink = false;
 static uint32_t s_tick = 0;
 static lv_timer_t *s_timer = NULL;   /* G8：刷新定时器句柄，destroy 时删除 */
 static POMO_PHASE_E s_seg_color_phase = (POMO_PHASE_E)-1;
+static lv_obj_t *s_dlg_giveup = NULL; /* 波 2a：放弃二次确认弹窗（挂 s_page） */
 
 /* ---------- 基础控件 ---------- */
 
@@ -89,8 +100,8 @@ static lv_obj_t *btn_new(lv_obj_t *parent, int x, int y, int w, int h, const cha
     lv_obj_set_pos(btn, x, y);
     lv_obj_set_size(btn, w, h);
     lv_obj_set_style_bg_color(btn, lv_color_hex(bg), 0);
-    lv_obj_set_style_bg_color(btn, lv_color_hex(0x4b5f7d), LV_STATE_PRESSED);
-    lv_obj_set_style_radius(btn, 4, 0);
+    lv_obj_set_style_bg_color(btn, lv_color_hex(UI_COL_PRESSED), LV_STATE_PRESSED);
+    lv_obj_set_style_radius(btn, UI_RADIUS, 0);
     lv_obj_set_style_border_width(btn, 0, 0);
     lv_obj_set_style_shadow_width(btn, 0, 0);
     lv_obj_set_style_pad_all(btn, 0, 0);
@@ -123,7 +134,8 @@ static void seg_rect_new(lv_obj_t *parent, lv_obj_t *out[7])
     for (int i = 0; i < 7; i++) {
         lv_obj_t *r = lv_obj_create(parent);
 
-        deco_obj(r, lv_area_get_width(&SEG_GEO[i]), lv_area_get_height(&SEG_GEO[i]), 0x60a5fa, 4);
+        deco_obj(r, lv_area_get_width(&SEG_GEO[i]), lv_area_get_height(&SEG_GEO[i]),
+                 UI_COL_ACCENT, 4);
         lv_obj_set_pos(r, SEG_GEO[i].x1, SEG_GEO[i].y1);
         lv_obj_add_flag(r, LV_OBJ_FLAG_HIDDEN); /* 初始全灭 */
         out[i] = r;
@@ -202,21 +214,22 @@ static void refresh_bars(const POMO_STATUS_T *st)
 
 static void refresh(const POMO_STATUS_T *st)
 {
-    uint32_t color = 0x60a5fa;
+    uint32_t color = UI_COL_ACCENT;
     const char *phase_txt = "专注";
 
     switch (st->phase) {
     case POMO_PHASE_FOCUS:
         phase_txt = "专注";
-        color = 0x60a5fa;
+        color = UI_COL_ACCENT;
         break;
     case POMO_PHASE_BREAK:
         phase_txt = "休息";
-        color = 0x4ade80;
+        color = UI_COL_OK; /* 0x4ade80，收编进色板 */
         break;
     case POMO_PHASE_LBREAK:
-        phase_txt = "长休";
-        color = 0x34d399;
+        phase_txt = "长休"; /* 波 2a：原 0x34d399 与休息绿难分——色改浅蓝主强调
+                             * + "长休"文字，颜色/文字双通道区分 */
+        color = UI_COL_ACCENT;
         break;
     }
     if (s_seg_color_phase != st->phase) {
@@ -268,7 +281,7 @@ static void refresh(const POMO_STATUS_T *st)
 
         if (POMO_ST_IDLE == st->st) {
             lv_label_set_text(main_lbl, "开始");
-            lv_obj_set_style_bg_color(s_btn_main, lv_color_hex(0x2563eb), 0);
+            lv_obj_set_style_bg_color(s_btn_main, lv_color_hex(UI_COL_PRIMARY), 0);
             lv_obj_add_flag(s_btn_giveup, LV_OBJ_FLAG_HIDDEN);
             lv_obj_add_flag(s_btn_ack, LV_OBJ_FLAG_HIDDEN);
         } else if (POMO_ST_RING == st->st) {
@@ -278,7 +291,10 @@ static void refresh(const POMO_STATUS_T *st)
         } else {
             lv_obj_remove_flag(s_btn_main, LV_OBJ_FLAG_HIDDEN);
             lv_label_set_text(main_lbl, st->paused ? "继续" : "暂停");
-            lv_obj_set_style_bg_color(s_btn_main, lv_color_hex(st->paused ? 0x0f766e : 0xb45309), 0);
+            /* 继续=UI_COL_TEAL（次操作）/暂停=UI_COL_AMBER（暂停/忙碌）：
+             * 波 2c 色板补齐后收编原 0x0f766e/0xb45309 字面量 */
+            lv_obj_set_style_bg_color(s_btn_main,
+                                      lv_color_hex(st->paused ? UI_COL_TEAL : UI_COL_AMBER), 0);
             lv_obj_remove_flag(s_btn_giveup, LV_OBJ_FLAG_HIDDEN);
             lv_obj_add_flag(s_btn_ack, LV_OBJ_FLAG_HIDDEN);
         }
@@ -301,12 +317,12 @@ static void refresh(const POMO_STATUS_T *st)
                                   "今日 %u 轮（放弃 %u）· 本周 %u 轮 · 统计未落盘（TF 卡？）",
                                   (unsigned)st->today_ok, (unsigned)st->today_fail,
                                   (unsigned)st->week_ok);
-            lv_obj_set_style_text_color(s_lbl_today, lv_color_hex(0xfbbf24), 0);
+            lv_obj_set_style_text_color(s_lbl_today, lv_color_hex(UI_COL_WARN), 0);
         } else {
             lv_label_set_text_fmt(s_lbl_today, "今日 %u 轮（放弃 %u）· 本周 %u 轮",
                                   (unsigned)st->today_ok, (unsigned)st->today_fail,
                                   (unsigned)st->week_ok);
-            lv_obj_set_style_text_color(s_lbl_today, lv_color_hex(0x94a3b8), 0);
+            lv_obj_set_style_text_color(s_lbl_today, lv_color_hex(UI_COL_TEXT_MID), 0);
         }
         refresh_bars(st);
     }
@@ -347,10 +363,82 @@ static void main_btn_cb(lv_event_t *e)
     /* RING 态主按钮已隐藏；确认必须走 ack（显式按钮或整页点击） */
 }
 
-static void giveup_btn_cb(lv_event_t *e)
+/* ---------- 放弃二次确认（波 2a，厨房"取消计时"同款卡片规范） ---------- */
+
+static void dlg_giveup_close(void)
+{
+    if (NULL != s_dlg_giveup) {
+        lv_obj_del(s_dlg_giveup);
+        s_dlg_giveup = NULL;
+    }
+}
+
+static void dlg_giveup_ok_cb(lv_event_t *e)
+{
+    POMO_STATUS_T st;
+    (void)e;
+
+    /* 弹窗期间会话可能自己跑完进 RING（giveup 按钮已被 refresh 藏起）：
+     * 只有运行态（含暂停，paused 是 RUN 下的标志）才执行放弃，RING 态直接
+     * 关弹窗（确认响铃走整页点击） */
+    if (pomo_status(&st) && POMO_ST_RUN == st.st) {
+        pomo_giveup(); /* UI 已确认，数据层直接执行（厨房同款） */
+    }
+    dlg_giveup_close();
+}
+
+static void dlg_giveup_no_cb(lv_event_t *e)
 {
     (void)e;
-    pomo_giveup();
+    dlg_giveup_close();
+}
+
+/* "放弃"不再一键执行：先弹确认（误触即作废整轮，代价高，厨房同款）。
+ * 弹窗挂 s_page（M1 规矩：按需页弹层不得挂 screen）。波 2c 对齐 UI_MODAL
+ * 规范：补全屏黑 60% 遮罩层（原裸面板浮在页上、四周点击穿透），面板
+ * 280 → 300（UI_MODAL_PANEL_W）。运行中本页 overlay 隐藏，点遮罩外/遮罩
+ * 本身不会误触"点哪都行"层（遮罩 CLICKABLE 吃掉点击）；若弹窗期间段恰好
+ * 跑完进 RING，overlay 恢复且垫底，点空白 = 确认响铃（铃优先，行为可预期） */
+static void giveup_btn_cb(lv_event_t *e)
+{
+    lv_obj_t *panel = NULL;
+    lv_obj_t *lbl = NULL;
+
+    (void)e;
+    dlg_giveup_close(); /* 幂等：重复触发先关旧的 */
+
+    /* 全屏遮罩层（dlg_giveup_close 删它即整组回收） */
+    s_dlg_giveup = lv_obj_create(s_page);
+    lv_obj_remove_style_all(s_dlg_giveup);
+    lv_obj_set_pos(s_dlg_giveup, 0, 0);
+    lv_obj_set_size(s_dlg_giveup, 320, 412);
+    lv_obj_set_style_bg_color(s_dlg_giveup, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(s_dlg_giveup, UI_MODAL_SCRIM_OPA, 0);
+    lv_obj_remove_flag(s_dlg_giveup, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(s_dlg_giveup, LV_OBJ_FLAG_CLICKABLE); /* 吃掉下层点击 */
+
+    panel = lv_obj_create(s_dlg_giveup);
+    lv_obj_set_pos(panel, 10, 130);
+    lv_obj_set_size(panel, UI_MODAL_PANEL_W, 120);
+    lv_obj_set_style_bg_color(panel, lv_color_hex(UI_COL_CARD), 0);
+    lv_obj_set_style_radius(panel, UI_RADIUS_MODAL, 0);
+    lv_obj_set_style_border_color(panel, lv_color_hex(UI_COL_WARN), 0);
+    lv_obj_set_style_border_width(panel, 1, 0);
+    lv_obj_remove_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
+
+    lbl = label_new(panel, "确认放弃本次专注？当前进度将作废", UI_COL_WARN);
+    lv_obj_set_pos(lbl, 12, 14);
+    lv_obj_set_width(lbl, 276);
+    lv_label_set_long_mode(lbl, LV_LABEL_LONG_WRAP);
+
+    {
+        lv_obj_t *ok = btn_new(panel, 12, 70, 120, 40, "放弃", UI_COL_DANGER,
+                               dlg_giveup_ok_cb);
+
+        (void)ok;
+        (void)btn_new(panel, 148, 70, 120, 40, "继续", UI_COL_MODAL_CANCEL,
+                      dlg_giveup_no_cb);
+    }
 }
 
 static void ack_btn_cb(lv_event_t *e)
@@ -407,21 +495,23 @@ void ui_pomo_create(lv_obj_t *parent)
     lv_obj_remove_style_all(s_overlay);
     lv_obj_set_pos(s_overlay, 0, 0);
     lv_obj_set_size(s_overlay, 320, 412);
-    lv_obj_set_style_bg_color(s_overlay, lv_color_hex(0x2563eb), 0);
+    lv_obj_set_style_bg_color(s_overlay, lv_color_hex(UI_COL_PRIMARY), 0);
     lv_obj_set_style_bg_opa(s_overlay, LV_OPA_TRANSP, 0);
     lv_obj_add_flag(s_overlay, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(s_overlay, overlay_cb, LV_EVENT_CLICKED, NULL);
 
-    /* 顶行 */
-    s_lbl_status = label_new(parent, "点屏幕任意处 = 开始专注", 0x60a5fa);
-    lv_obj_set_pos(s_lbl_status, 8, 2);
-    lv_obj_set_width(s_lbl_status, 246);
+    /* 顶行（波 2a：y=2 → y=8，对齐 UI_PAD_PAGE 节奏；返回键加高触控达标） */
+    s_lbl_status = label_new(parent, "点屏幕任意处 = 开始专注", UI_COL_ACCENT);
+    lv_obj_set_pos(s_lbl_status, 8, 8);
+    lv_obj_set_width(s_lbl_status, 240);
     lv_label_set_long_mode(s_lbl_status, LV_LABEL_LONG_DOT);
 
-    btn_new(parent, 262, 0, 50, 24, "返回", 0x334155, back_btn_cb);
+    btn_new(parent, 252, 0, 60, 40, "返回", UI_COL_BORDER, back_btn_cb);
 
-    s_lbl_phase = label_new(parent, "", 0xfbbf24);
-    lv_obj_set_pos(s_lbl_phase, 8, 20);
+    s_lbl_phase = label_new(parent, "", UI_COL_WARN);
+    lv_obj_set_pos(s_lbl_phase, 8, 28);
+    lv_obj_set_width(s_lbl_phase, 240); /* 限宽避让加高后的返回键（x 方向分离） */
+    lv_label_set_long_mode(s_lbl_phase, LV_LABEL_LONG_DOT);
 
     /* 数码管时钟：4 位数 + 冒号（第 2、3 位之间） */
     for (int d = 0; d < 4; d++) {
@@ -436,54 +526,55 @@ void ui_pomo_create(lv_obj_t *parent)
     for (int i = 0; i < 2; i++) {
         s_colon[i] = lv_obj_create(parent);
 
-        deco_obj(s_colon[i], COLON_W - 2, COLON_W - 2, 0x60a5fa, LV_RADIUS_CIRCLE);
+        deco_obj(s_colon[i], COLON_W - 2, COLON_W - 2, UI_COL_ACCENT, LV_RADIUS_CIRCLE);
         lv_obj_set_pos(s_colon[i], CLOCK_X0 + 2 * (SEG_W + DIGIT_GAP) + 1,
                        CLOCK_Y0 + (0 == i ? 26 : 46));
         lv_obj_add_flag(s_colon[i], LV_OBJ_FLAG_HIDDEN);
     }
     s_seg_color_phase = (POMO_PHASE_E)-1;
 
-    /* 段进度条 */
+    /* 段进度条（波 2a：随数码管下移） */
     s_bar = lv_bar_create(parent);
-    lv_obj_set_pos(s_bar, 16, 128);
+    lv_obj_set_pos(s_bar, 16, 140);
     lv_obj_set_size(s_bar, 288, 10);
     lv_bar_set_range(s_bar, 0, 100);
     lv_bar_set_value(s_bar, 0, LV_ANIM_OFF);
-    lv_obj_set_style_bg_color(s_bar, lv_color_hex(0x1e293b), 0);
-    lv_obj_set_style_bg_color(s_bar, lv_color_hex(0x2563eb), LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(s_bar, lv_color_hex(UI_COL_CARD), 0);
+    lv_obj_set_style_bg_color(s_bar, lv_color_hex(UI_COL_PRIMARY), LV_PART_INDICATOR);
 
-    /* 按钮行 */
-    s_btn_main = btn_new(parent, 16, 150, 92, 38, "开始", 0x2563eb, main_btn_cb);
-    s_btn_giveup = btn_new(parent, 114, 150, 92, 38, "放弃", 0x7f1d1d, giveup_btn_cb);
-    s_btn_ack = btn_new(parent, 212, 150, 92, 38, "确认", 0x15803d, ack_btn_cb);
+    /* 按钮行（波 2a：下移 + 高度 38 → 40 触控达标；放弃键改危险红令牌，
+     * 确认绿波 2c 收编 UI_COL_OK_DEEP（止铃确认语义）） */
+    s_btn_main = btn_new(parent, 16, 160, 92, 40, "开始", UI_COL_PRIMARY, main_btn_cb);
+    s_btn_giveup = btn_new(parent, 114, 160, 92, 40, "放弃", UI_COL_DANGER, giveup_btn_cb);
+    s_btn_ack = btn_new(parent, 212, 160, 92, 40, "确认", UI_COL_OK_DEEP, ack_btn_cb);
     lv_obj_add_flag(s_btn_giveup, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(s_btn_ack, LV_OBJ_FLAG_HIDDEN);
 
     /* 统计行。建议3：固定宽度 + DOT 截断——文字里有动态数字，不固定宽度时
      * "统计未落盘"等长文案可能把柱图区顶乱 */
-    s_lbl_today = label_new(parent, "今日 0 轮（放弃 0）· 本周 0 轮", 0x94a3b8);
-    lv_obj_set_pos(s_lbl_today, 16, 202);
+    s_lbl_today = label_new(parent, "今日 0 轮（放弃 0）· 本周 0 轮", UI_COL_TEXT_MID);
+    lv_obj_set_pos(s_lbl_today, 16, 208);
     lv_obj_set_width(s_lbl_today, 288);
     lv_label_set_long_mode(s_lbl_today, LV_LABEL_LONG_DOT);
 
-    /* 7 天柱图：底座 + 按值填充 + 日期标签 */
+    /* 7 天柱图：底座 + 按值填充 + 日期标签（波 2a：整体下移 8px） */
     for (int i = 0; i < 7; i++) {
         int x = 52 + i * 32;
 
         {
             lv_obj_t *col = lv_obj_create(parent);
 
-            deco_obj(col, 24, BARS_MAX_H, 0x1e293b, 3);
-            lv_obj_set_pos(col, x, 296 - BARS_MAX_H);
+            deco_obj(col, 24, BARS_MAX_H, UI_COL_CARD, 3);
+            lv_obj_set_pos(col, x, 304 - BARS_MAX_H);
 
             s_bar_fills[i] = lv_obj_create(col);
-            deco_obj(s_bar_fills[i], 24, 0, 0x2563eb, 3);
+            deco_obj(s_bar_fills[i], 24, 0, UI_COL_PRIMARY, 3);
             lv_obj_align(s_bar_fills[i], LV_ALIGN_BOTTOM_MID, 0, 0);
             lv_obj_add_flag(s_bar_fills[i], LV_OBJ_FLAG_HIDDEN);
         }
 
-        s_bar_lbls[i] = label_new(parent, "-", 0x64748b);
-        lv_obj_set_pos(s_bar_lbls[i], x, 298);
+        s_bar_lbls[i] = label_new(parent, "-", UI_COL_TEXT_LO);
+        lv_obj_set_pos(s_bar_lbls[i], x, 306);
     }
 
     s_timer = lv_timer_create(timer_cb, 250, NULL);
@@ -516,6 +607,7 @@ void ui_pomo_destroy(void)
         s_timer = NULL;
     }
     s_page = NULL;
+    s_dlg_giveup = NULL; /* 弹窗挂 s_page，随对象树连带回收，只清指针 */
     memset(s_digits, 0, sizeof(s_digits));
     s_colon[0] = NULL;
     s_colon[1] = NULL;

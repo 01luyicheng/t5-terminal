@@ -24,6 +24,9 @@
 
 #include "ui_app.h"
 #include "ui_font.h"
+#include "ui_theme.h" /* 波 2c：色值收编全局令牌（原 LCH_COL_* 六宏与
+                       * UI_COL_BG/CARD/BORDER/ACCENT/TEXT_HI/TEXT_LO 逐值
+                       * 相等，删双源改引唯一权威取值表） */
 
 #include "lvgl.h"
 
@@ -32,14 +35,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* ---------- 视觉参数（对齐全局深色主题） ---------- */
-
-#define LCH_COL_BG      0x0b111a /* 页底色（与 screen 一致） */
-#define LCH_COL_CARD    0x1e293b /* 格子底 */
-#define LCH_COL_BORDER  0x334155 /* 格子描边 */
-#define LCH_COL_ICON    0x7dd3fc /* 图标（状态栏标题同款天蓝） */
-#define LCH_COL_TEXT    0xe5e7eb /* 格子名 */
-#define LCH_COL_DIM     0x64748b /* 分组标题 */
+/* ---------- 视觉参数（色值见 ui_theme.h；布局尺寸留本文件） ---------- */
 
 #define LCH_CELL_W 100 /* 任务规格：格子 ≥100x72 */
 #define LCH_CELL_H 72
@@ -127,9 +123,9 @@ static void cell_create(lv_obj_t *parent, const lch_cell_t *c)
     lv_obj_t *cell = lv_obj_create(parent);
 
     lv_obj_set_size(cell, LCH_CELL_W, LCH_CELL_H);
-    lv_obj_set_style_bg_color(cell, lv_color_hex(LCH_COL_CARD), 0);
+    lv_obj_set_style_bg_color(cell, lv_color_hex(UI_COL_CARD), 0);
     lv_obj_set_style_bg_opa(cell, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_color(cell, lv_color_hex(LCH_COL_BORDER), 0);
+    lv_obj_set_style_border_color(cell, lv_color_hex(UI_COL_BORDER), 0);
     lv_obj_set_style_border_width(cell, 1, 0);
     lv_obj_set_style_radius(cell, 8, 0);
     lv_obj_set_style_pad_all(cell, 0, 0);
@@ -142,14 +138,14 @@ static void cell_create(lv_obj_t *parent, const lch_cell_t *c)
 
     lv_label_set_text(icon, c->icon);
     lv_obj_set_style_text_font(icon, LCH_FONT_ICON, 0);
-    lv_obj_set_style_text_color(icon, lv_color_hex(LCH_COL_ICON), 0);
+    lv_obj_set_style_text_color(icon, lv_color_hex(UI_COL_ACCENT), 0);
     lv_obj_align(icon, LV_ALIGN_TOP_MID, 0, 10);
 
     lv_obj_t *lbl = lv_label_create(cell);
 
     lv_label_set_text(lbl, c->name);
     lv_obj_set_style_text_font(lbl, &lv_font_cjk_16, 0);
-    lv_obj_set_style_text_color(lbl, lv_color_hex(LCH_COL_TEXT), 0);
+    lv_obj_set_style_text_color(lbl, lv_color_hex(UI_COL_TEXT_HI), 0);
     lv_obj_align(lbl, LV_ALIGN_BOTTOM_MID, 0, -8);
 }
 
@@ -159,7 +155,7 @@ static void group_create(lv_obj_t *scroll, const lch_group_t *g)
 
     lv_label_set_text(title, g->title);
     lv_obj_set_style_text_font(title, &lv_font_cjk_16, 0);
-    lv_obj_set_style_text_color(title, lv_color_hex(LCH_COL_DIM), 0);
+    lv_obj_set_style_text_color(title, lv_color_hex(UI_COL_TEXT_LO), 0);
 
     /* 格子行：flex row wrap，一行最多 3 格（312px 内），超出自动换行 */
     lv_obj_t *row = lv_obj_create(scroll);
@@ -185,7 +181,7 @@ lv_obj_t *ui_launcher_create(lv_obj_t *parent)
 
     lv_obj_set_size(scroll, lv_pct(100), lv_pct(100));
     lv_obj_set_pos(scroll, 0, 0);
-    lv_obj_set_style_bg_color(scroll, lv_color_hex(LCH_COL_BG), 0);
+    lv_obj_set_style_bg_color(scroll, lv_color_hex(UI_COL_BG), 0);
     lv_obj_set_style_bg_opa(scroll, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(scroll, 0, 0);
     lv_obj_set_style_radius(scroll, 0, 0);

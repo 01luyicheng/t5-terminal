@@ -8,6 +8,7 @@
 
 #include "ui_font.h"
 #include "ui_kbd.h"
+#include "ui_theme.h" /* 波 2c：设计令牌（按钮语义色收编） */
 #include "net_app.h"
 #include "tal_api.h"
 
@@ -304,7 +305,7 @@ void ui_wifi_open(void)
     lbl = lv_label_create(s_ov);
     lv_label_set_text(lbl, "Wi-Fi");
     lv_obj_set_style_text_font(lbl, &lv_font_cjk_16, 0);
-    lv_obj_set_style_text_color(lbl, lv_color_hex(0xe2e8f0), 0);
+    lv_obj_set_style_text_color(lbl, lv_color_hex(UI_COL_TEXT_HI), 0);
     lv_obj_set_pos(lbl, 12, 10);
 
     btn_make(s_ov, 244, 6, 64, 28, "关闭", 0x334155, close_cb, NULL);
@@ -318,7 +319,7 @@ void ui_wifi_open(void)
     lv_label_set_long_mode(s_state_lbl, LV_LABEL_LONG_DOT);
 
     btn_make(s_ov, 12, 64, 96, 32, "扫描", 0x2563eb, scan_cb, NULL);
-    btn_make(s_ov, 112, 64, 96, 32, "连接", 0x0f766e, conn_cb, NULL);
+    btn_make(s_ov, 112, 64, 96, 32, "连接", UI_COL_TEAL, conn_cb, NULL);
     btn_make(s_ov, 212, 64, 96, 32, "保存", 0x334155, save_cb, NULL);
 
     lbl = lv_label_create(s_ov);

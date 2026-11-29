@@ -23,6 +23,7 @@
 #include "ebook.h"
 #include "ui_font.h"
 #include "ui_text.h"
+#include "ui_theme.h" /* 波 2c：设计令牌（按钮语义色收编） */
 #include "ui_app.h"
 #include "fs_app.h"
 
@@ -514,7 +515,7 @@ void ui_ebook_create(lv_obj_t *parent)
     lv_obj_set_flex_flow(s_lib_list, LV_FLEX_FLOW_COLUMN);
     lv_obj_add_flag(s_lib_list, LV_OBJ_FLAG_SCROLLABLE);
 
-    (void)btn_new(s_view_lib, 8, 380, 70, 28, "刷新", 0x0f766e, refresh_btn_cb);
+    (void)btn_new(s_view_lib, 8, 380, 70, 28, "刷新", UI_COL_TEAL, refresh_btn_cb);
 
     /* --- 阅读视图 --- */
     s_view_read = lv_obj_create(s_root);

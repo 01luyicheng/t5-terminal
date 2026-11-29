@@ -7,11 +7,16 @@
 #include "ui_font.h"
 #include "ui_text.h"
 #include "ui_kbd.h"
+#include "ui_theme.h" /* 波 2b：设计令牌（按下态/危险色统一/文字三级） */
 #include "fs_app.h"
 #include "tal_api.h"
 
 #include <stdio.h>
 #include <string.h>
+
+/* 统一按钮手感（波 2b）：手写按钮一律引用本宏补按下态 */
+#define FILES_BTN_PRESSED(btn) \
+    lv_obj_set_style_bg_color((btn), lv_color_hex(UI_COL_PRESSED), LV_STATE_PRESSED)
 
 #define FILES_MAX_ITEMS 64
 #define FILES_NAME_LEN  64
@@ -46,6 +51,35 @@ static void status_set(const char *text, uint32_t color)
     }
     lv_label_set_text(s_status_lbl, text);
     lv_obj_set_style_text_color(s_status_lbl, lv_color_hex(color), 0);
+}
+
+/* 波 2b：统一手写按钮构造（补 pressed 态 + UI_RADIUS；原先 8 个按钮各自裸写） */
+static lv_obj_t *files_btn_new(lv_obj_t *parent, int x, int y, int w, int h, const char *text,
+                               uint32_t bg, lv_event_cb_t cb)
+{
+    lv_obj_t *btn = lv_button_create(parent);
+    lv_obj_t *lbl = NULL;
+
+    lv_obj_set_pos(btn, x, y);
+    lv_obj_set_size(btn, w, h);
+    lv_obj_set_style_bg_color(btn, lv_color_hex(bg), 0);
+    FILES_BTN_PRESSED(btn);
+    lv_obj_set_style_radius(btn, UI_RADIUS, 0);
+    lv_obj_set_style_border_width(btn, 0, 0);
+    lv_obj_set_style_shadow_width(btn, 0, 0);
+    lv_obj_set_style_pad_all(btn, 0, 0);
+
+    lbl = lv_label_create(btn);
+    lv_label_set_text(lbl, text);
+    lv_obj_set_style_text_font(lbl, &lv_font_cjk_16, 0);
+    lv_obj_set_style_text_color(lbl, lv_color_hex(0xffffff), 0);
+    lv_obj_center(lbl);
+
+    if (NULL != cb) {
+        lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
+    }
+
+    return btn;
 }
 
 static void dlg_close(void)
@@ -144,22 +178,22 @@ static void dialog_create(int mode, const char *title)
     lv_obj_set_size(s_dlg, 320, 480);
     lv_obj_set_pos(s_dlg, 0, 0);
     lv_obj_set_style_bg_color(s_dlg, lv_color_hex(0x000000), 0);
-    lv_obj_set_style_bg_opa(s_dlg, LV_OPA_60, 0);
+    lv_obj_set_style_bg_opa(s_dlg, UI_MODAL_SCRIM_OPA, 0);
     lv_obj_remove_flag(s_dlg, LV_OBJ_FLAG_SCROLLABLE);
 
     panel = lv_obj_create(s_dlg);
     lv_obj_set_size(panel, 300, 150);
     lv_obj_set_pos(panel, 10, 80);
-    lv_obj_set_style_bg_color(panel, lv_color_hex(0x111827), 0);
-    lv_obj_set_style_border_color(panel, lv_color_hex(0x2563eb), 0);
+    lv_obj_set_style_bg_color(panel, lv_color_hex(UI_COL_PANEL), 0);
+    lv_obj_set_style_border_color(panel, lv_color_hex(UI_COL_PRIMARY), 0);
     lv_obj_set_style_border_width(panel, 1, 0);
-    lv_obj_set_style_radius(panel, 8, 0);
+    lv_obj_set_style_radius(panel, UI_RADIUS_MODAL, 0);
     lv_obj_remove_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
 
     lbl = lv_label_create(panel);
     lv_label_set_text(lbl, title);
     lv_obj_set_style_text_font(lbl, &lv_font_cjk_16, 0);
-    lv_obj_set_style_text_color(lbl, lv_color_hex(0xe5e7eb), 0);
+    lv_obj_set_style_text_color(lbl, lv_color_hex(UI_COL_TEXT_HI), 0);
     lv_obj_set_pos(lbl, 10, 8);
 
     if (2 == mode) {
@@ -171,7 +205,7 @@ static void dialog_create(int mode, const char *title)
             lbl = lv_label_create(panel);
             lv_label_set_text(lbl, buf);
             lv_obj_set_style_text_font(lbl, &lv_font_cjk_16, 0);
-            lv_obj_set_style_text_color(lbl, lv_color_hex(0xf87171), 0);
+            lv_obj_set_style_text_color(lbl, lv_color_hex(UI_COL_ERR_TEXT), 0);
             lv_obj_set_pos(lbl, 10, 46);
             lv_obj_set_width(lbl, 280);
             lv_label_set_long_mode(lbl, LV_LABEL_LONG_DOT);
@@ -181,8 +215,8 @@ static void dialog_create(int mode, const char *title)
         lv_obj_set_pos(s_dlg_ta, 10, 36);
         lv_obj_set_size(s_dlg_ta, 280, 48);
         lv_obj_set_style_text_font(s_dlg_ta, &lv_font_cjk_16, 0);
-        lv_obj_set_style_bg_color(s_dlg_ta, lv_color_hex(0x0b111a), 0);
-        lv_obj_set_style_text_color(s_dlg_ta, lv_color_hex(0xe5e7eb), 0);
+        lv_obj_set_style_bg_color(s_dlg_ta, lv_color_hex(UI_COL_BG), 0);
+        lv_obj_set_style_text_color(s_dlg_ta, lv_color_hex(UI_COL_TEXT_HI), 0);
         lv_textarea_set_one_line(s_dlg_ta, true);
         lv_textarea_set_max_length(s_dlg_ta, FILES_NAME_LEN - 1);
 
@@ -194,9 +228,10 @@ static void dialog_create(int mode, const char *title)
 
     lv_obj_t *ok = lv_button_create(panel);
     lv_obj_set_pos(ok, 130, 100);
-    lv_obj_set_size(ok, 72, 36);
-    lv_obj_set_style_bg_color(ok, lv_color_hex(0x2563eb), 0);
-    lv_obj_set_style_radius(ok, 6, 0);
+    lv_obj_set_size(ok, UI_MODAL_BTN_W, UI_MODAL_BTN_H);
+    lv_obj_set_style_bg_color(ok, lv_color_hex(UI_COL_PRIMARY), 0);
+    FILES_BTN_PRESSED(ok);
+    lv_obj_set_style_radius(ok, UI_RADIUS, 0);
     lv_obj_add_event_cb(ok, dialog_ok_cb, LV_EVENT_CLICKED, NULL);
     lbl = lv_label_create(ok);
     lv_label_set_text(lbl, "确定");
@@ -206,9 +241,10 @@ static void dialog_create(int mode, const char *title)
 
     lv_obj_t *cancel = lv_button_create(panel);
     lv_obj_set_pos(cancel, 210, 100);
-    lv_obj_set_size(cancel, 80, 36);
-    lv_obj_set_style_bg_color(cancel, lv_color_hex(0x475569), 0);
-    lv_obj_set_style_radius(cancel, 6, 0);
+    lv_obj_set_size(cancel, 80, UI_MODAL_BTN_H);
+    lv_obj_set_style_bg_color(cancel, lv_color_hex(UI_COL_MODAL_CANCEL), 0);
+    FILES_BTN_PRESSED(cancel);
+    lv_obj_set_style_radius(cancel, UI_RADIUS, 0);
     lv_obj_add_event_cb(cancel, dialog_cancel_cb, LV_EVENT_CLICKED, NULL);
     lbl = lv_label_create(cancel);
     lv_label_set_text(lbl, "取消");
@@ -226,10 +262,17 @@ static void row_click_cb(lv_event_t *e)
     s_sel = idx;
 
     for (int i = 0; i < s_count; i++) {
-        lv_obj_set_style_bg_color(s_rows[i], lv_color_hex(i == s_sel ? 0x1d4ed8 : 0x1e293b), 0);
+        lv_obj_set_style_bg_color(s_rows[i], lv_color_hex(i == s_sel ? 0x1d4ed8 : UI_COL_CARD), 0);
     }
 
-    status_set(s_names[idx], 0x94a3b8);
+    /* 波 2b：目录行点击无反馈之谜 → 明说（子目录导航需 cwd 状态+按钮重排+
+     * 复制/导出路径审计，本波只加说明；fs_app_list 本身已支持子目录，
+     * 后续波次要接的话从 s_cwd 开始） */
+    if (TRUE == s_isdir[idx]) {
+        status_set("目录仅支持根目录，不能进入查看", UI_COL_TEXT_MID);
+        return;
+    }
+    status_set(s_names[idx], UI_COL_TEXT_MID);
 }
 
 static int list_cb(const char *name, BOOL_T is_dir, uint32_t size, void *arg)
@@ -258,7 +301,7 @@ static int list_cb(const char *name, BOOL_T is_dir, uint32_t size, void *arg)
 
     row = lv_button_create(s_list);
     lv_obj_set_size(row, 288, 34);
-    lv_obj_set_style_bg_color(row, lv_color_hex(0x1e293b), 0);
+    lv_obj_set_style_bg_color(row, lv_color_hex(UI_COL_CARD), 0);
     lv_obj_set_style_radius(row, 4, 0);
     lv_obj_set_style_border_width(row, 0, 0);
     lv_obj_set_style_shadow_width(row, 0, 0);
@@ -280,7 +323,7 @@ static int list_cb(const char *name, BOOL_T is_dir, uint32_t size, void *arg)
         lbl = lv_label_create(row);
         lv_label_set_text(lbl, size_text);
         lv_obj_set_style_text_font(lbl, &lv_font_cjk_16, 0);
-        lv_obj_set_style_text_color(lbl, lv_color_hex(0x94a3b8), 0);
+        lv_obj_set_style_text_color(lbl, lv_color_hex(UI_COL_TEXT_MID), 0);
         lv_obj_align(lbl, LV_ALIGN_RIGHT_MID, 0, 0);
     }
 
@@ -300,7 +343,7 @@ static void list_hint_empty(void)
     lbl = lv_label_create(s_list);
     lv_label_set_text(lbl, "未检测到 TF 卡（需 FAT32）");
     lv_obj_set_style_text_font(lbl, &lv_font_cjk_16, 0);
-    lv_obj_set_style_text_color(lbl, lv_color_hex(0xfbbf24), 0);
+    lv_obj_set_style_text_color(lbl, lv_color_hex(UI_COL_WARN), 0);
     lv_obj_set_width(lbl, 288);
     lv_obj_set_style_text_align(lbl, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_long_mode(lbl, LV_LABEL_LONG_DOT);
@@ -308,7 +351,7 @@ static void list_hint_empty(void)
     lbl = lv_label_create(s_list);
     lv_label_set_text(lbl, "插入后自动检测，无需重启");
     lv_obj_set_style_text_font(lbl, &lv_font_cjk_16, 0);
-    lv_obj_set_style_text_color(lbl, lv_color_hex(0x64748b), 0);
+    lv_obj_set_style_text_color(lbl, lv_color_hex(UI_COL_TEXT_LO), 0);
     lv_obj_set_width(lbl, 288);
     lv_obj_set_style_text_align(lbl, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_long_mode(lbl, LV_LABEL_LONG_DOT);
@@ -595,13 +638,13 @@ static void ext_cb(lv_event_t *e)
     lv_obj_set_style_bg_opa(panel, LV_OPA_COVER, 0);
     lv_obj_set_style_radius(panel, 8, 0);
     lv_obj_set_style_border_width(panel, 1, 0);
-    lv_obj_set_style_border_color(panel, lv_color_hex(0x2563eb), 0);
+    lv_obj_set_style_border_color(panel, lv_color_hex(UI_COL_PRIMARY), 0);
     lv_obj_set_style_pad_all(panel, 8, 0);
 
     lbl = lv_label_create(panel);
     lv_label_set_text(lbl, "TF 扩展（只读） /t5_term/");
     lv_obj_set_style_text_font(lbl, &lv_font_cjk_16, 0);
-    lv_obj_set_style_text_color(lbl, lv_color_hex(0x93c5fd), 0);
+    lv_obj_set_style_text_color(lbl, lv_color_hex(UI_COL_ACCENT), 0);
     lv_obj_set_pos(lbl, 0, 0);
 
     list = lv_obj_create(panel);
@@ -618,27 +661,28 @@ static void ext_cb(lv_event_t *e)
         lbl = lv_label_create(list);
         lv_label_set_text(lbl, "未检测到 /t5_term/ 目录（需已挂载 TF 卡）");
         lv_obj_set_style_text_font(lbl, &lv_font_cjk_16, 0);
-        lv_obj_set_style_text_color(lbl, lv_color_hex(0xfbbf24), 0);
+        lv_obj_set_style_text_color(lbl, lv_color_hex(UI_COL_WARN), 0);
         lv_obj_set_width(lbl, 276);
         lv_label_set_long_mode(lbl, LV_LABEL_LONG_WRAP);
     } else if (0 == s_ext_n) {
         lbl = lv_label_create(list);
         lv_label_set_text(lbl, "目录为空");
         lv_obj_set_style_text_font(lbl, &lv_font_cjk_16, 0);
-        lv_obj_set_style_text_color(lbl, lv_color_hex(0x94a3b8), 0);
+        lv_obj_set_style_text_color(lbl, lv_color_hex(UI_COL_TEXT_MID), 0);
     }
 
     lbl = lv_label_create(panel);
     lv_label_set_text(lbl, "扩展文件由外部写入，设备只读");
     lv_obj_set_style_text_font(lbl, &lv_font_cjk_16, 0);
-    lv_obj_set_style_text_color(lbl, lv_color_hex(0x94a3b8), 0);
+    lv_obj_set_style_text_color(lbl, lv_color_hex(UI_COL_TEXT_MID), 0);
     lv_obj_set_pos(lbl, 0, 198);
 
     lv_obj_t *btn = lv_button_create(panel);
     lv_obj_set_pos(btn, 190, 218);
-    lv_obj_set_size(btn, 90, 32);
-    lv_obj_set_style_bg_color(btn, lv_color_hex(0x334155), 0);
-    lv_obj_set_style_radius(btn, 5, 0);
+    lv_obj_set_size(btn, 90, 40);
+    lv_obj_set_style_bg_color(btn, lv_color_hex(UI_COL_BORDER), 0);
+    FILES_BTN_PRESSED(btn);
+    lv_obj_set_style_radius(btn, UI_RADIUS, 0);
     lv_obj_set_style_border_width(btn, 0, 0);
     lv_obj_set_style_shadow_width(btn, 0, 0);
     lbl = lv_label_create(btn);
@@ -678,13 +722,13 @@ void ui_files_create(lv_obj_t *parent)
     s_head_lbl = lv_label_create(s_page);
     lv_label_set_text(s_head_lbl, "文件");
     lv_obj_set_style_text_font(s_head_lbl, &lv_font_cjk_16, 0);
-    lv_obj_set_style_text_color(s_head_lbl, lv_color_hex(0x7dd3fc), 0);
+    lv_obj_set_style_text_color(s_head_lbl, lv_color_hex(UI_COL_ACCENT), 0);
     lv_obj_set_pos(s_head_lbl, 8, 2);
 
     s_path_lbl = lv_label_create(s_page);
     lv_label_set_text(s_path_lbl, "-");
     lv_obj_set_style_text_font(s_path_lbl, &lv_font_cjk_16, 0);
-    lv_obj_set_style_text_color(s_path_lbl, lv_color_hex(0x64748b), 0);
+    lv_obj_set_style_text_color(s_path_lbl, lv_color_hex(UI_COL_TEXT_LO), 0);
     lv_obj_set_pos(s_path_lbl, 8, 22);
     lv_obj_set_width(s_path_lbl, 300);
     lv_label_set_long_mode(s_path_lbl, LV_LABEL_LONG_DOT);
@@ -692,9 +736,9 @@ void ui_files_create(lv_obj_t *parent)
     s_list = lv_obj_create(s_page);
     lv_obj_set_pos(s_list, 6, 44);
     lv_obj_set_size(s_list, 308, 246);
-    lv_obj_set_style_bg_color(s_list, lv_color_hex(0x111827), 0);
+    lv_obj_set_style_bg_color(s_list, lv_color_hex(UI_COL_PANEL), 0);
     lv_obj_set_style_bg_opa(s_list, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_color(s_list, lv_color_hex(0x1e293b), 0);
+    lv_obj_set_style_border_color(s_list, lv_color_hex(UI_COL_CARD), 0);
     lv_obj_set_style_border_width(s_list, 1, 0);
     lv_obj_set_style_radius(s_list, 6, 0);
     lv_obj_set_style_pad_all(s_list, 4, 0);
@@ -702,108 +746,28 @@ void ui_files_create(lv_obj_t *parent)
     lv_obj_set_flex_flow(s_list, LV_FLEX_FLOW_COLUMN);
     lv_obj_add_flag(s_list, LV_OBJ_FLAG_SCROLLABLE);
 
-    lv_obj_t *btn = lv_button_create(s_page);
-    lv_obj_set_pos(btn, 8, 294);
-    lv_obj_set_size(btn, 70, 32);
-    lv_obj_set_style_bg_color(btn, lv_color_hex(0x2563eb), 0);
-    lv_obj_set_style_radius(btn, 6, 0);
-    lv_obj_add_event_cb(btn, new_cb, LV_EVENT_CLICKED, NULL);
-    lv_obj_t *lbl = lv_label_create(btn);
-    lv_label_set_text(lbl, "新建");
-    lv_obj_set_style_text_font(lbl, &lv_font_cjk_16, 0);
-    lv_obj_set_style_text_color(lbl, lv_color_hex(0xffffff), 0);
-    lv_obj_center(lbl);
+    /* 波 2c 触控整改：八钮 32 → 40（UI_TOUCH_MIN）。行 1 y294..334，行 2
+     * 下移 330→338（y338..378），状态行随之 374→382——两行各留 4px 间距，
+     * 底部不越界（内容区 412） */
+    files_btn_new(s_page, 8, 294, 70, 40, "新建", UI_COL_PRIMARY, new_cb);
+    files_btn_new(s_page, 86, 294, 70, 40, "重命名", UI_COL_DISABLED, ren_cb);
+    files_btn_new(s_page, 164, 294, 70, 40, "删除", UI_COL_DANGER, del_cb);
+    files_btn_new(s_page, 242, 294, 70, 40, "刷新", UI_COL_TEAL, ref_cb);
 
-    btn = lv_button_create(s_page);
-    lv_obj_set_pos(btn, 86, 294);
-    lv_obj_set_size(btn, 70, 32);
-    lv_obj_set_style_bg_color(btn, lv_color_hex(0x475569), 0);
-    lv_obj_set_style_radius(btn, 6, 0);
-    lv_obj_add_event_cb(btn, ren_cb, LV_EVENT_CLICKED, NULL);
-    lbl = lv_label_create(btn);
-    lv_label_set_text(lbl, "改名");
-    lv_obj_set_style_text_font(lbl, &lv_font_cjk_16, 0);
-    lv_obj_set_style_text_color(lbl, lv_color_hex(0xffffff), 0);
-    lv_obj_center(lbl);
-
-    btn = lv_button_create(s_page);
-    lv_obj_set_pos(btn, 164, 294);
-    lv_obj_set_size(btn, 70, 32);
-    lv_obj_set_style_bg_color(btn, lv_color_hex(0xdc2626), 0);
-    lv_obj_set_style_radius(btn, 6, 0);
-    lv_obj_add_event_cb(btn, del_cb, LV_EVENT_CLICKED, NULL);
-    lbl = lv_label_create(btn);
-    lv_label_set_text(lbl, "删除");
-    lv_obj_set_style_text_font(lbl, &lv_font_cjk_16, 0);
-    lv_obj_set_style_text_color(lbl, lv_color_hex(0xffffff), 0);
-    lv_obj_center(lbl);
-
-    btn = lv_button_create(s_page);
-    lv_obj_set_pos(btn, 242, 294);
-    lv_obj_set_size(btn, 70, 32);
-    lv_obj_set_style_bg_color(btn, lv_color_hex(0x0f766e), 0);
-    lv_obj_set_style_radius(btn, 6, 0);
-    lv_obj_add_event_cb(btn, ref_cb, LV_EVENT_CLICKED, NULL);
-    lbl = lv_label_create(btn);
-    lv_label_set_text(lbl, "刷新");
-    lv_obj_set_style_text_font(lbl, &lv_font_cjk_16, 0);
-    lv_obj_set_style_text_color(lbl, lv_color_hex(0xffffff), 0);
-    lv_obj_center(lbl);
-
-    /* 第二行：复制 / 导出 / 安全弹出 / 扩展清单 */
-    btn = lv_button_create(s_page);
-    lv_obj_set_pos(btn, 8, 330);
-    lv_obj_set_size(btn, 70, 32);
-    lv_obj_set_style_bg_color(btn, lv_color_hex(0x0891b2), 0);
-    lv_obj_set_style_radius(btn, 6, 0);
-    lv_obj_add_event_cb(btn, copy_cb, LV_EVENT_CLICKED, NULL);
-    lbl = lv_label_create(btn);
-    lv_label_set_text(lbl, "复制");
-    lv_obj_set_style_text_font(lbl, &lv_font_cjk_16, 0);
-    lv_obj_set_style_text_color(lbl, lv_color_hex(0xffffff), 0);
-    lv_obj_center(lbl);
-
-    btn = lv_button_create(s_page);
-    lv_obj_set_pos(btn, 86, 330);
-    lv_obj_set_size(btn, 70, 32);
-    lv_obj_set_style_bg_color(btn, lv_color_hex(0x7c3aed), 0);
-    lv_obj_set_style_radius(btn, 6, 0);
-    lv_obj_add_event_cb(btn, export_cb, LV_EVENT_CLICKED, NULL);
-    lbl = lv_label_create(btn);
-    lv_label_set_text(lbl, "导出");
-    lv_obj_set_style_text_font(lbl, &lv_font_cjk_16, 0);
-    lv_obj_set_style_text_color(lbl, lv_color_hex(0xffffff), 0);
-    lv_obj_center(lbl);
-
-    btn = lv_button_create(s_page);
-    lv_obj_set_pos(btn, 164, 330);
-    lv_obj_set_size(btn, 70, 32);
-    lv_obj_set_style_bg_color(btn, lv_color_hex(0xb45309), 0);
-    lv_obj_set_style_radius(btn, 6, 0);
-    lv_obj_add_event_cb(btn, eject_cb, LV_EVENT_CLICKED, NULL);
-    lbl = lv_label_create(btn);
-    lv_label_set_text(lbl, "弹出");
-    lv_obj_set_style_text_font(lbl, &lv_font_cjk_16, 0);
-    lv_obj_set_style_text_color(lbl, lv_color_hex(0xffffff), 0);
-    lv_obj_center(lbl);
-
-    btn = lv_button_create(s_page);
-    lv_obj_set_pos(btn, 242, 330);
-    lv_obj_set_size(btn, 70, 32);
-    lv_obj_set_style_bg_color(btn, lv_color_hex(0x334155), 0);
-    lv_obj_set_style_radius(btn, 6, 0);
-    lv_obj_add_event_cb(btn, ext_cb, LV_EVENT_CLICKED, NULL);
-    lbl = lv_label_create(btn);
-    lv_label_set_text(lbl, "扩展");
-    lv_obj_set_style_text_font(lbl, &lv_font_cjk_16, 0);
-    lv_obj_set_style_text_color(lbl, lv_color_hex(0xffffff), 0);
-    lv_obj_center(lbl);
+    /* 第二行：复制 / 导出 / 安全弹出 / 扩展清单。
+     * "复制"青蓝 0x0891b2 保留字面量（色板无 cyan 对应值，注明豁免）；
+     * "导出"紫 0x7c3aed 保留（色板紫语义为 SSH/AI/远程，文件导出与之不符）；
+     * "弹出"暖橙收编 UI_COL_AMBER（警示级操作） */
+    files_btn_new(s_page, 8, 338, 70, 40, "复制", 0x0891b2 /* 青蓝，色板暂缺对应值，豁免 */, copy_cb);
+    files_btn_new(s_page, 86, 338, 70, 40, "导出", 0x7c3aed /* 导出紫，与 SSH/AI 紫同值不同义，豁免 */, export_cb);
+    files_btn_new(s_page, 164, 338, 70, 40, "弹出", UI_COL_AMBER, eject_cb);
+    files_btn_new(s_page, 242, 338, 70, 40, "扩展", UI_COL_BORDER, ext_cb);
 
     s_status_lbl = lv_label_create(s_page);
     lv_label_set_text(s_status_lbl, "就绪");
     lv_obj_set_style_text_font(s_status_lbl, &lv_font_cjk_16, 0);
-    lv_obj_set_style_text_color(s_status_lbl, lv_color_hex(0x64748b), 0);
-    lv_obj_set_pos(s_status_lbl, 8, 374);
+    lv_obj_set_style_text_color(s_status_lbl, lv_color_hex(UI_COL_TEXT_LO), 0);
+    lv_obj_set_pos(s_status_lbl, 8, 382);
 
     lv_timer_create(hotplug_timer_cb, 1000, NULL);
 }

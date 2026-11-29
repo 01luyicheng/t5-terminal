@@ -1,6 +1,6 @@
 /**
  * @file vt.h
- * @brief VT100/ANSI 子集终端缓冲：40x22 字符网格 + 脏行位图渲染成 RGB565
+ * @brief VT100/ANSI 子集终端缓冲：40x21 字符网格 + 脏行位图渲染成 RGB565
  *
  * 纯 C 实现，不依赖 LVGL / tal；调用者负责把点阵字体和 RGB565 缓冲接上。
  * vt_feed() 可在任意线程调用，vt_render()/vt_take_update() 只在渲染线程调用。
@@ -17,7 +17,7 @@ extern "C" {
 #endif
 
 #define VT_COLS   40
-#define VT_ROWS   22
+#define VT_ROWS   21 /* 波 2b：22→21（信息条 20→32 高规范，canvas 让位 16px） */
 #define VT_CELL_W 8
 #define VT_CELL_H 16
 

@@ -19,6 +19,8 @@
 #include "kitchen.h"
 #include "audio_app.h"
 #include "sleepbox.h"
+#include "ui_notify.h" /* 波 1：到点全局事件（事件区 + 亮屏弹回计时页） */
+#include "ui_app.h"    /* UI_APP_ID_KITCHEN（弹回目标） */
 
 #include "tal_api.h"
 #include "tal_kv.h"
@@ -412,6 +414,10 @@ static void __tick_cb(lv_timer_t *t)
             __ring_push(i);
             ln->st = KTC_ST_RING;
             PR_NOTICE("ktc lane %d done (%s)", i, ln->name[0] ? ln->name : "-");
+            /* 波 1：全局事件（翻转沿才走这里，RING 持续期不重入）。人不在
+             * 计时页时事件区提示 + 亮屏 + 弹回；同类覆盖防抖，多路同拍到
+             * 点只发一条 */
+            ui_notify_post(UI_NOTIFY_RING, "计时到点", UI_APP_ID_KITCHEN);
         }
     }
 

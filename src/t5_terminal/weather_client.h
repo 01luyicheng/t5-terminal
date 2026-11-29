@@ -75,6 +75,12 @@ void weather_client_stop(void);
 bool weather_client_snapshot(WEATHER_DATA_T *out);
 
 /**
+ * @brief WMO 天气代码 -> 简短中文描述（波 2b：3 天简报现象文字用；
+ * 文案取自内部映射表，字表已核对，未知代码返回"未知"）
+ */
+const char *weather_code_desc(int code);
+
+/**
  * @brief 数据代数号：每次成功刷新 +1；UI 对比发现变化才重绘
  */
 uint32_t weather_client_seq(void);

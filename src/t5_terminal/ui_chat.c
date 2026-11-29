@@ -6,6 +6,7 @@
 #include "ui_chat.h"
 #include "ui_font.h"
 #include "ui_kbd.h"
+#include "ui_theme.h" /* 波 2c：设计令牌（按钮语义色收编） */
 #include "llm_client.h"
 #include "tal_api.h"
 
@@ -209,13 +210,13 @@ static void cfg_open_cb(lv_event_t *e)
     snprintf(host, sizeof(host), "%s", llm_pin_text());
     lv_label_set_text(lbl, (host[0] != '\0') ? host : "指纹未设置");
     lv_obj_set_style_text_font(lbl, &lv_font_cjk_16, 0);
-    lv_obj_set_style_text_color(lbl, lv_color_hex(0x94a3b8), 0);
+    lv_obj_set_style_text_color(lbl, lv_color_hex(UI_COL_TEXT_MID), 0);
     lv_obj_set_pos(lbl, 10, 172);
 
     btn = lv_button_create(panel);
     lv_obj_set_pos(btn, 10, 200);
     lv_obj_set_size(btn, 130, 34);
-    lv_obj_set_style_bg_color(btn, lv_color_hex(0xb45309), 0);
+    lv_obj_set_style_bg_color(btn, lv_color_hex(UI_COL_AMBER), 0);
     lv_obj_set_style_radius(btn, 5, 0);
     lv_obj_set_style_border_width(btn, 0, 0);
     lv_obj_add_event_cb(btn, cfg_reset_pin_cb, LV_EVENT_CLICKED, NULL);
@@ -483,7 +484,7 @@ void ui_chat_open(void)
     btn = lv_button_create(s_ov);
     lv_obj_set_pos(btn, 8, 306);
     lv_obj_set_size(btn, 70, 30);
-    lv_obj_set_style_bg_color(btn, lv_color_hex(0x7c3aed), 0);
+    lv_obj_set_style_bg_color(btn, lv_color_hex(UI_COL_PURPLE), 0);
     lv_obj_set_style_radius(btn, 5, 0);
     lv_obj_set_style_border_width(btn, 0, 0);
     lv_obj_add_event_cb(btn, cfg_open_cb, LV_EVENT_CLICKED, NULL);
@@ -509,7 +510,7 @@ void ui_chat_open(void)
     btn = lv_button_create(s_ov);
     lv_obj_set_pos(btn, 164, 306);
     lv_obj_set_size(btn, 70, 30);
-    lv_obj_set_style_bg_color(btn, lv_color_hex(0xb45309), 0);
+    lv_obj_set_style_bg_color(btn, lv_color_hex(UI_COL_AMBER), 0);
     lv_obj_set_style_radius(btn, 5, 0);
     lv_obj_set_style_border_width(btn, 0, 0);
     lv_obj_add_event_cb(btn, stop_cb, LV_EVENT_CLICKED, NULL);
@@ -522,7 +523,7 @@ void ui_chat_open(void)
     s_status_lbl = lv_label_create(s_ov);
     lv_label_set_text(s_status_lbl, llm_has_key() ? "就绪" : "请先点「配置」填写 API Key");
     lv_obj_set_style_text_font(s_status_lbl, &lv_font_cjk_16, 0);
-    lv_obj_set_style_text_color(s_status_lbl, lv_color_hex(0x94a3b8), 0);
+    lv_obj_set_style_text_color(s_status_lbl, lv_color_hex(UI_COL_TEXT_MID), 0);
     lv_obj_set_pos(s_status_lbl, 8, 344);
     lv_obj_set_width(s_status_lbl, 304);
     lv_label_set_long_mode(s_status_lbl, LV_LABEL_LONG_WRAP);

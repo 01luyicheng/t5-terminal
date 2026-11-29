@@ -4,7 +4,7 @@
  *
  * 布局（320x412 内容区，全部挂 s_root，弹窗也挂 s_root——M1 按需页规矩）：
  *   标题行 + 3 列（每列 102px）：命名钮 / 7 段管 MM:SS（17x34 数字）/ 状态行 /
- *   快捷时长 2x2（常用时长优先）/ ±1 分 / 主钮（开始-取消-知道了三态）。
+ *   快捷时长 2x2（常用时长优先）/ ±5 分 / 主钮（开始-取消-知道了三态）。
  *   计时数据在 kitchen.c（模块级 1s timer），本页 250ms timer 只拉快照刷新；
  *   页面切走/销毁计时照走。
  *
@@ -19,6 +19,7 @@
 #include "ui_font.h"
 #include "ui_app.h"
 #include "ui_kbd.h"
+#include "ui_theme.h" /* 波 2b：设计令牌（按下态/圆角/弹窗遮罩规范） */
 
 #include "kitchen.h"
 
@@ -174,7 +175,7 @@ typedef struct {
     lv_obj_t *btn_dec;                   /* -1 分 */
     lv_obj_t *btn_inc;                   /* +1 分 */
     lv_obj_t *btn_main;                  /* 开始/取消/知道了 */
-    uint32_t set_min;                    /* 自定义设定值（±1 分编辑） */
+    uint32_t set_min;                    /* 自定义设定值（±5 分步进编辑） */
     char edit_name[16];                  /* UI 侧编辑名（启动时传数据层） */
 } KUI_COL_T;
 
@@ -214,8 +215,8 @@ static lv_obj_t *btn_new(lv_obj_t *parent, int x, int y, int w, int h, const cha
     lv_obj_set_pos(btn, x, y);
     lv_obj_set_size(btn, w, h);
     lv_obj_set_style_bg_color(btn, lv_color_hex(bg), 0);
-    lv_obj_set_style_bg_color(btn, lv_color_hex(0x4b5f7d), LV_STATE_PRESSED);
-    lv_obj_set_style_radius(btn, 4, 0);
+    lv_obj_set_style_bg_color(btn, lv_color_hex(UI_COL_PRESSED), LV_STATE_PRESSED);
+    lv_obj_set_style_radius(btn, UI_RADIUS, 0);
     lv_obj_set_style_border_width(btn, 0, 0);
     lv_obj_set_style_shadow_width(btn, 0, 0);
     lv_obj_set_style_pad_all(btn, 0, 0);
@@ -353,15 +354,28 @@ static void dlg_cancel_no_cb(lv_event_t *e)
 static void dlg_build_cancel(int i, const KTC_TIMER_T *lanes)
 {
     char buf[48];
+    lv_obj_t *scrim = NULL;
+    lv_obj_t *panel = NULL;
 
     dlg_close_cancel(); /* 幂等：重复触发先关旧的 */
 
-    s_dlg_cancel = lv_obj_create(s_root);
-    lv_obj_set_pos(s_dlg_cancel, 20, 130);
-    lv_obj_set_size(s_dlg_cancel, 280, 120);
-    lv_obj_set_style_bg_color(s_dlg_cancel, lv_color_hex(0x1e293b), 0);
-    lv_obj_set_style_radius(s_dlg_cancel, 8, 0);
-    lv_obj_set_style_border_color(s_dlg_cancel, lv_color_hex(0xf59e0b), 0);
+    /* 波 2b：黑 60% 遮罩（UI_MODAL 规范），点遮罩 = 不取消 */
+    scrim = lv_obj_create(s_root);
+    lv_obj_remove_style_all(scrim);
+    lv_obj_set_pos(scrim, 0, 0);
+    lv_obj_set_size(scrim, 320, 412);
+    lv_obj_set_style_bg_color(scrim, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(scrim, UI_MODAL_SCRIM_OPA, 0);
+    lv_obj_add_flag(scrim, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(scrim, dlg_cancel_no_cb, LV_EVENT_CLICKED, NULL);
+
+    panel = lv_obj_create(scrim);
+    lv_obj_set_pos(panel, 10, 120);
+    lv_obj_set_size(panel, UI_MODAL_PANEL_W, 140);
+    lv_obj_set_style_bg_color(panel, lv_color_hex(UI_COL_CARD), 0);
+    lv_obj_set_style_radius(panel, UI_RADIUS_MODAL, 0);
+    lv_obj_set_style_border_color(panel, lv_color_hex(0xf59e0b), 0);
+    lv_obj_remove_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
 
     if ('\0' != s_col[i].edit_name[0]) {
         snprintf(buf, sizeof(buf), "确认取消「%s」的计时？", s_col[i].edit_name);
@@ -371,13 +385,14 @@ static void dlg_build_cancel(int i, const KTC_TIMER_T *lanes)
         snprintf(buf, sizeof(buf), "确认取消第 %d 路计时？", i + 1);
     }
     {
-        lv_obj_t *lbl = label_new(s_dlg_cancel, buf, 0xfbbf24);
+        lv_obj_t *lbl = label_new(panel, buf, UI_COL_WARN);
 
         lv_obj_set_pos(lbl, 12, 14);
     }
-    btn_new(s_dlg_cancel, 12, 70, 120, 34, "取消计时", 0x7f1d1d, dlg_cancel_ok_cb);
-    btn_new(s_dlg_cancel, 148, 70, 120, 34, "不取消", 0x334155, dlg_cancel_no_cb);
+    btn_new(panel, 16, 84, 130, 40, "取消计时", UI_COL_DANGER, dlg_cancel_ok_cb);
+    btn_new(panel, 154, 84, 130, 40, "不取消", UI_COL_MODAL_CANCEL, dlg_cancel_no_cb);
 
+    s_dlg_cancel = scrim;
     s_cancel_col = i;
 }
 
@@ -450,18 +465,18 @@ static void dlg_build_name(int i)
 
     s_dlg_name = lv_obj_create(s_root);
     /* 固定挂顶部（wave3b 真机修复 §4）：原 y=84、确定按钮 y=190（屏幕
-     * 274~308），与软键盘顶（屏幕 480-188=292）冲突——点输入框唤起键盘后
+     * 274~308），与软键盘顶（屏幕 480-196=284，键帽 34→36 后）冲突——点输入框唤起键盘后
      * "确定"下半截被键帽盖住，点上半截=点到键盘。上移后弹窗 8~168，全窗
      * 口避让键盘，不依赖键盘 show 事件（收到弹窗即已是最终位置） */
     lv_obj_set_pos(s_dlg_name, 10, 8);
     lv_obj_set_size(s_dlg_name, 300, 160);
-    lv_obj_set_style_bg_color(s_dlg_name, lv_color_hex(0x1e293b), 0);
-    lv_obj_set_style_radius(s_dlg_name, 8, 0);
-    lv_obj_set_style_border_color(s_dlg_name, lv_color_hex(0x60a5fa), 0);
+    lv_obj_set_style_bg_color(s_dlg_name, lv_color_hex(UI_COL_CARD), 0);
+    lv_obj_set_style_radius(s_dlg_name, UI_RADIUS_MODAL, 0);
+    lv_obj_set_style_border_color(s_dlg_name, lv_color_hex(UI_COL_ACCENT), 0);
 
     snprintf(buf, sizeof(buf), "第 %d 路名称（可留空）", i + 1);
     {
-        lv_obj_t *lbl = label_new(s_dlg_name, buf, 0xe2e8f0);
+        lv_obj_t *lbl = label_new(s_dlg_name, buf, UI_COL_TEXT_HI);
 
         lv_obj_set_pos(lbl, 12, 8);
     }
@@ -478,14 +493,15 @@ static void dlg_build_name(int i)
 
     for (int k = 0; k < 6; k++) {
         /* cb 传 NULL：只挂一次带 user_data 的事件。btn_new 的 cb 参数也会挂
-         * CLICKED，重复挂会连触发两次且第一次 user_data=NULL（set_text(NULL)） */
-        lv_obj_t *b = btn_new(s_dlg_name, 12 + k * 48, 74, 44, 26, QUICK[k][0] ? QUICK[k] : "无",
-                              0x334155, NULL);
+         * CLICKED，重复挂会连触发两次且第一次 user_data=NULL（set_text(NULL)）。
+         * 波 2b：26 高 → 40（间距 48→46 收进面板内沿） */
+        lv_obj_t *b = btn_new(s_dlg_name, 12 + k * 46, 74, 44, 40, QUICK[k][0] ? QUICK[k] : "无",
+                              UI_COL_BORDER, NULL);
 
         lv_obj_add_event_cb(b, dlg_name_quick_cb, LV_EVENT_CLICKED, (void *)QUICK[k]);
     }
 
-    btn_new(s_dlg_name, 12, 110, 276, 34, "确定", 0x0f766e, dlg_name_ok_cb); /* 快捷行(74~100)下方 10px，键盘弹出也可见 */
+    btn_new(s_dlg_name, 12, 118, 276, 40, "确定", UI_COL_TEAL, dlg_name_ok_cb); /* 快捷行(74~114)下方 4px，键盘弹出也可见 */
 
     s_name_col = i;
 }
@@ -545,10 +561,11 @@ static void dec_inc_cb(lv_event_t *e)
     if (!kitchen_status(lanes) || KTC_ST_IDLE != lanes[i].st) {
         return; /* 仅未计时态可编辑设定值 */
     }
+    /* 波 2b：±1 分 → ±5 分步进（做饭场景减少连点；细调交给快捷时长直达） */
     if (s_col[i].btn_inc == btn) {
-        s_col[i].set_min = (s_col[i].set_min >= KTC_MAX_MIN) ? KTC_MAX_MIN : s_col[i].set_min + 1;
+        s_col[i].set_min = (s_col[i].set_min + 5 > KTC_MAX_MIN) ? KTC_MAX_MIN : s_col[i].set_min + 5;
     } else {
-        s_col[i].set_min = (s_col[i].set_min <= 1) ? 1 : s_col[i].set_min - 1;
+        s_col[i].set_min = (s_col[i].set_min <= 5) ? 1 : s_col[i].set_min - 5;
     }
 }
 
@@ -591,57 +608,61 @@ static void refresh(void)
         const KTC_TIMER_T *ln = &lanes[i];
         lv_obj_t *lbl = lv_obj_get_child(c->btn_main, 0);
 
-        /* 7 段管：IDLE 显设定值 / RUN 显剩余 / RING 00:00 闪红 */
+        /* 7 段管：IDLE 显设定值 / RUN 显剩余 / RING 00:00 闪红。
+         * RING 闪烁对色保留字面量：亮红 0xef4444 是"到点警示闪烁"非错误文本
+         * （UI_COL_ERR_TEXT 语义不符），暗红 0x7f1d1d 无对应宏——成对取值
+         * 不拆，波 2c 注明豁免 */
         if (KTC_ST_RUN == ln->st) {
             seg_clock_show(&c->clk, (int)(ln->remain_s / 60u), (int)(ln->remain_s % 60u), blink);
-            seg_clock_color(&c->clk, 0x60a5fa);
+            seg_clock_color(&c->clk, UI_COL_ACCENT);
         } else if (KTC_ST_RING == ln->st) {
             seg_clock_show(&c->clk, 0, 0, blink);
             seg_clock_color(&c->clk, blink ? 0xef4444u : 0x7f1d1du);
         } else {
             seg_clock_show(&c->clk, (int)c->set_min, 0, false);
-            seg_clock_color(&c->clk, 0x475569);
+            seg_clock_color(&c->clk, UI_COL_DISABLED);
         }
 
         /* 状态行 */
         if (KTC_ST_RUN == ln->st) {
             lv_label_set_text(c->lbl_st, "计时中");
-            lv_obj_set_style_text_color(c->lbl_st, lv_color_hex(0x60a5fa), 0);
+            lv_obj_set_style_text_color(c->lbl_st, lv_color_hex(UI_COL_ACCENT), 0);
         } else if (KTC_ST_RING == ln->st) {
             lv_label_set_text(c->lbl_st, "到点！");
-            lv_obj_set_style_text_color(c->lbl_st, lv_color_hex(0xef4444), 0);
+            lv_obj_set_style_text_color(c->lbl_st, lv_color_hex(UI_COL_ERR_TEXT), 0);
         } else {
             lv_label_set_text(c->lbl_st, "未计时");
-            lv_obj_set_style_text_color(c->lbl_st, lv_color_hex(0x64748b), 0);
+            lv_obj_set_style_text_color(c->lbl_st, lv_color_hex(UI_COL_TEXT_LO), 0);
         }
 
-        /* 主钮三态（颜色随语义切换） */
+        /* 主钮三态（颜色随语义切换）：开始=主色 / 运行取消=暖橙（忙碌）/
+         * 到点知道了=深绿（止铃确认），波 2c 全部收编令牌 */
         if (KTC_ST_IDLE == ln->st) {
             lv_label_set_text(lbl, "开始");
-            lv_obj_set_style_bg_color(c->btn_main, lv_color_hex(0x2563eb), 0);
+            lv_obj_set_style_bg_color(c->btn_main, lv_color_hex(UI_COL_PRIMARY), 0);
         } else if (KTC_ST_RUN == ln->st) {
             lv_label_set_text(lbl, "取消");
-            lv_obj_set_style_bg_color(c->btn_main, lv_color_hex(0xb45309), 0);
+            lv_obj_set_style_bg_color(c->btn_main, lv_color_hex(UI_COL_AMBER), 0);
         } else {
             lv_label_set_text(lbl, "知道了");
-            lv_obj_set_style_bg_color(c->btn_main, lv_color_hex(0x15803d), 0);
+            lv_obj_set_style_bg_color(c->btn_main, lv_color_hex(UI_COL_OK_DEEP), 0);
         }
         lv_obj_center(lbl);
 
         refresh_name_btn(i, lanes);
     }
 
-    /* 底部提示行 */
+    /* 底部提示行（波 2b：说明书式静态文案 → 上下文提示） */
     if (rings > 0) {
         snprintf(buf, sizeof(buf), "到点 %d 路，按知道了停止（多路按先后响）", rings);
         lv_label_set_text(s_lbl_hint, buf);
-        lv_obj_set_style_text_color(s_lbl_hint, lv_color_hex(0xef4444), 0);
+        lv_obj_set_style_text_color(s_lbl_hint, lv_color_hex(UI_COL_ERR_TEXT), 0);
     } else if (kitchen_busy()) {
-        lv_label_set_text(s_lbl_hint, "计时中（切走页面照常响铃）");
-        lv_obj_set_style_text_color(s_lbl_hint, lv_color_hex(0x94a3b8), 0);
+        lv_label_set_text(s_lbl_hint, "到点自动响铃，可在任意页面听到");
+        lv_obj_set_style_text_color(s_lbl_hint, lv_color_hex(UI_COL_TEXT_MID), 0);
     } else {
-        lv_label_set_text(s_lbl_hint, "快捷时长直达；自定义时长；取消需确认");
-        lv_obj_set_style_text_color(s_lbl_hint, lv_color_hex(0x64748b), 0);
+        lv_label_set_text(s_lbl_hint, "点快捷时长直达；加减调自定义时长");
+        lv_obj_set_style_text_color(s_lbl_hint, lv_color_hex(UI_COL_TEXT_LO), 0);
     }
 }
 
@@ -672,11 +693,11 @@ void ui_kitchen_create(lv_obj_t *parent)
     lv_obj_clear_flag(s_root, LV_OBJ_FLAG_SCROLLABLE);
 
     {
-        lv_obj_t *lbl = label_new(s_root, "厨房计时", 0xe2e8f0);
+        lv_obj_t *lbl = label_new(s_root, "厨房计时", UI_COL_TEXT_HI);
 
-        lv_obj_set_pos(lbl, 8, 4);
+        lv_obj_set_pos(lbl, 8, 12);
     }
-    btn_new(s_root, 262, 0, 50, 24, "返回", 0x334155, back_btn_cb);
+    btn_new(s_root, 262, 0, 50, 40, "返回", UI_COL_BORDER, back_btn_cb);
 
     for (int i = 0; i < KTC_TIMER_MAX; i++) {
         KUI_COL_T *c = &s_col[i];
@@ -685,8 +706,8 @@ void ui_kitchen_create(lv_obj_t *parent)
         memset(c, 0, sizeof(*c));
         c->set_min = 3;
 
-        /* 名字钮 */
-        c->btn_name = btn_new(s_root, x, 28, KUI_COL_W, 22, "命名", 0x334155, name_btn_cb);
+        /* 名字钮（波 2b：22 高 → 40） */
+        c->btn_name = btn_new(s_root, x, 28, KUI_COL_W, 40, "命名", UI_COL_BORDER, name_btn_cb);
         lv_obj_set_user_data(c->btn_name, (void *)(intptr_t)i);
         {
             lv_obj_t *lbl = lv_obj_get_child(c->btn_name, 0);
@@ -695,27 +716,28 @@ void ui_kitchen_create(lv_obj_t *parent)
             lv_label_set_long_mode(lbl, LV_LABEL_LONG_DOT);
         }
 
-        seg_clock_new(s_root, &c->clk, x + 11, 54, KUI_SEG_DW, KUI_SEG_DH, KUI_SEG_GAP,
-                      KUI_COLON_W, 0x475569);
+        seg_clock_new(s_root, &c->clk, x + 11, 72, KUI_SEG_DW, KUI_SEG_DH, KUI_SEG_GAP,
+                      KUI_COLON_W, UI_COL_DISABLED);
 
-        c->lbl_st = label_new(s_root, "未计时", 0x64748b);
-        lv_obj_set_pos(c->lbl_st, x + 17, 92);
+        c->lbl_st = label_new(s_root, "未计时", UI_COL_TEXT_LO);
+        lv_obj_set_pos(c->lbl_st, x + 17, 108);
 
-        /* 快捷时长 2x2（常用时长优先，见 quick_slots） */
+        /* 快捷时长 2x2（常用时长优先，见 quick_slots；波 2b：24 高 → 40） */
         for (int k = 0; k < 4; k++) {
             int bx = x + ((0 == (k & 1)) ? 0 : 53);
-            int by = 110 + (k >> 1) * 28;
+            int by = 128 + (k >> 1) * 44;
 
-            c->btn_quick[k] = btn_new(s_root, bx, by, 49, 24, "-", 0x0f766e, quick_cb);
+            c->btn_quick[k] = btn_new(s_root, bx, by, 49, 40, "-", UI_COL_TEAL, quick_cb);
             lv_obj_set_user_data(c->btn_quick[k], (void *)(intptr_t)i);
         }
 
-        c->btn_dec = btn_new(s_root, x, 166, 49, 24, "-1分", 0x334155, dec_inc_cb);
+        /* ±5 分步进（波 2b：±1 分 24 高 → ±5 分 40 高，减少连点） */
+        c->btn_dec = btn_new(s_root, x, 216, 49, 40, "-5分", UI_COL_BORDER, dec_inc_cb);
         lv_obj_set_user_data(c->btn_dec, (void *)(intptr_t)i);
-        c->btn_inc = btn_new(s_root, x + 53, 166, 49, 24, "+1分", 0x334155, dec_inc_cb);
+        c->btn_inc = btn_new(s_root, x + 53, 216, 49, 40, "+5分", UI_COL_BORDER, dec_inc_cb);
         lv_obj_set_user_data(c->btn_inc, (void *)(intptr_t)i);
 
-        c->btn_main = btn_new(s_root, x, 194, KUI_COL_W, 28, "开始", 0x2563eb, main_btn_cb);
+        c->btn_main = btn_new(s_root, x, 260, KUI_COL_W, 40, "开始", UI_COL_PRIMARY, main_btn_cb);
         lv_obj_set_user_data(c->btn_main, (void *)(intptr_t)i);
     }
 
@@ -731,7 +753,7 @@ void ui_kitchen_create(lv_obj_t *parent)
         refresh_quick_btns(i);
     }
 
-    s_lbl_hint = label_new(s_root, "快捷时长直达；自定义时长；取消需确认", 0x64748b);
+    s_lbl_hint = label_new(s_root, "点快捷时长直达；加减调自定义时长", UI_COL_TEXT_LO);
     lv_obj_set_pos(s_lbl_hint, 8, 380);
     lv_obj_set_width(s_lbl_hint, 304);
     lv_label_set_long_mode(s_lbl_hint, LV_LABEL_LONG_DOT);

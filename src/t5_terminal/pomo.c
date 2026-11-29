@@ -17,6 +17,8 @@
 #include "pomo.h"
 #include "audio_app.h"
 #include "sleepbox.h"
+#include "ui_notify.h" /* 波 1：段完成全局事件（事件区 + 亮屏弹回专注页） */
+#include "ui_app.h"    /* UI_APP_ID_POMO（弹回目标） */
 
 #include "cJSON.h"
 #include "fs_posix_shim.h"
@@ -418,6 +420,8 @@ static const char *__phase_name(POMO_PHASE_E ph)
  */
 static void __phase_complete(uint32_t now)
 {
+    POMO_PHASE_E done_ph = s_phase; /* 波 1：记刚完成的一段（切换前），供事件文案 */
+
     if (POMO_PHASE_FOCUS == s_phase) {
         s_round++;
         __stats_add(true, POMO_FOCUS_MIN * 60u);
@@ -434,6 +438,12 @@ static void __phase_complete(uint32_t now)
     s_group_ms = now;         /* 立即响第一声 */
     s_last_ring_ms = now - 5000u;
     s_ring_cnt = 0;           /* S4：新一组从 0 计数 */
+    /* 波 1：全局事件（段完成翻转沿才进本函数，RING 持续期不重入）。
+     * 本函数跑在 pomo 工作线程：post 只锁内写队列+代数号，LVGL 侧由
+     * 1s 心跳消费（亮屏 + 弹回专注页），线程规矩见 ui_notify.h */
+    ui_notify_post(UI_NOTIFY_RING,
+                   (POMO_PHASE_FOCUS == done_ph) ? "专注完成" : "休息完成",
+                   UI_APP_ID_POMO);
     PR_NOTICE("pomo -> %s %us, ring for ack", __phase_name(s_phase), (unsigned)s_total_s);
 }
 

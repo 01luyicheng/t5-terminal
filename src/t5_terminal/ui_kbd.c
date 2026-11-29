@@ -5,12 +5,13 @@
 
 #include "ui_kbd.h"
 #include "ui_font.h"
+#include "ui_theme.h" /* 波 2b：按下态令牌（键帽按下高亮） */
 #include "tal_api.h"
 
 #include <string.h>
 
-#define KBD_H 188
-#define KEY_H 34
+#define KBD_H 196 /* 波 2b：188→196（键帽 34→36：5*36 + 4*2 行距 + 上下 pad 8） */
+#define KEY_H 36  /* 波 2b：34→36（触控豁免密度带内取上限，见 ui_theme.h 注释） */
 
 static lv_obj_t *s_kbd = NULL;
 static lv_obj_t *s_ta = NULL;
@@ -52,8 +53,8 @@ static lv_obj_t *key_base(lv_obj_t *row, const char *text, uint32_t bg)
     lv_obj_set_style_pad_all(btn, 0, 0);
     lv_obj_set_style_radius(btn, 6, 0);
     lv_obj_set_style_bg_color(btn, lv_color_hex(bg), 0);
-    lv_obj_set_style_bg_color(btn, lv_color_hex(0x4b5f7d), LV_STATE_PRESSED);
-    lv_obj_set_style_text_color(btn, lv_color_hex(0xe5e7eb), 0);
+    lv_obj_set_style_bg_color(btn, lv_color_hex(UI_COL_PRESSED), LV_STATE_PRESSED);
+    lv_obj_set_style_text_color(btn, lv_color_hex(UI_COL_TEXT_HI), 0);
     lv_obj_set_style_border_width(btn, 0, 0);
     lv_obj_set_style_shadow_width(btn, 0, 0);
 
@@ -66,7 +67,7 @@ static lv_obj_t *key_base(lv_obj_t *row, const char *text, uint32_t bg)
     return btn;
 }
 
-static void key_fixed(lv_obj_t *row, const char *text, int w, uint32_t bg, lv_event_cb_t cb)
+static lv_obj_t *key_fixed(lv_obj_t *row, const char *text, int w, uint32_t bg, lv_event_cb_t cb)
 {
     lv_obj_t *btn = key_base(row, text, bg);
 
@@ -75,6 +76,8 @@ static void key_fixed(lv_obj_t *row, const char *text, int w, uint32_t bg, lv_ev
     if (cb) {
         lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
     }
+
+    return btn;
 }
 
 /* ---------- 回调 ---------- */
@@ -99,10 +102,37 @@ static void symbols_cb(lv_event_t *e)
     ui_kbd_action(s_mode == 2 ? UI_KBD_KEY_LETTERS : UI_KBD_KEY_SYMBOLS, NULL);
 }
 
-static void del_cb(lv_event_t *e)
+/* 波 2b：DEL 长按 250ms 连删。不用 CLICKED（长按后松手还会补一次 CLICKED
+ * 造成双删），改为 PRESSED 立即删一个 + 250ms lv_timer 连删，
+ * RELEASED/PRESS_LOST/布局重建时停表。 */
+static lv_timer_t *s_del_timer = NULL;
+
+static void del_timer_cb(lv_timer_t *t)
+{
+    (void)t;
+    ui_kbd_action(UI_KBD_KEY_DEL, NULL);
+}
+
+static void del_timer_stop(void)
+{
+    if (NULL != s_del_timer) {
+        lv_timer_del(s_del_timer);
+        s_del_timer = NULL;
+    }
+}
+
+static void del_press_cb(lv_event_t *e)
 {
     (void)e;
-    ui_kbd_action(UI_KBD_KEY_DEL, NULL);
+    del_timer_stop();
+    ui_kbd_action(UI_KBD_KEY_DEL, NULL); /* 按下即删一个 */
+    s_del_timer = lv_timer_create(del_timer_cb, 250, NULL); /* 之后每 250ms 连删 */
+}
+
+static void del_release_cb(lv_event_t *e)
+{
+    (void)e;
+    del_timer_stop();
 }
 
 static void space_cb(lv_event_t *e)
@@ -131,13 +161,14 @@ static void rebuild_async(void *arg)
         return;
     }
 
+    del_timer_stop(); /* 键帽重建会让按住的 DEL 悬空，先停连删表 */
     lv_obj_clean(s_kbd);
 
     /* 行 0：数字（始终存在） */
     lv_obj_t *r0 = row_new();
 
     for (int i = 0; i < 10; i++) {
-        lv_obj_t *btn = key_base(r0, s_row_digits[i], 0x1e293b);
+        lv_obj_t *btn = key_base(r0, s_row_digits[i], UI_COL_CARD);
 
         lv_obj_set_width(btn, 0);
         lv_obj_set_flex_grow(btn, 1);
@@ -170,7 +201,15 @@ static void rebuild_async(void *arg)
         lv_obj_set_user_data(btn, (void *)row2[i]);
         lv_obj_add_event_cb(btn, char_cb, LV_EVENT_CLICKED, NULL);
     }
-    key_fixed(r2, "DEL", 44, 0x3a4a63, del_cb);
+    {
+        /* DEL：不走 CLICKED，按下即删 + 长按 250ms 连删（见 del_press_cb） */
+        lv_obj_t *del = key_fixed(r2, "DEL", 44, 0x3a4a63, NULL);
+
+        lv_obj_add_event_cb(del, del_press_cb, LV_EVENT_PRESSED, NULL);
+        lv_obj_add_event_cb(del, del_release_cb, LV_EVENT_RELEASED, NULL);
+        lv_obj_add_event_cb(del, del_release_cb, LV_EVENT_PRESS_LOST, NULL);
+        lv_obj_add_event_cb(del, del_release_cb, LV_EVENT_CANCEL, NULL);
+    }
 
     /* 行 3 */
     lv_obj_t *r3 = row_new();
@@ -184,9 +223,9 @@ static void rebuild_async(void *arg)
             lv_obj_set_user_data(btn, (void *)s_row_s3[i]);
             lv_obj_add_event_cb(btn, char_cb, LV_EVENT_CLICKED, NULL);
         }
-        key_fixed(r3, "ENTER", 44, 0x2563eb, enter_cb);
+        key_fixed(r3, "回车", 44, UI_COL_PRIMARY, enter_cb);
     } else {
-        key_fixed(r3, "SHIFT", 44, (s_mode == 1) ? 0x2563eb : 0x3a4a63, shift_cb);
+        key_fixed(r3, "SHIFT", 44, (s_mode == 1) ? UI_COL_PRIMARY : 0x3a4a63, shift_cb);
         for (int i = 0; i < 7; i++) {
             const char *ch = s_row_l3[i];
             char up[2] = {(char)(ch[0] - 32), 0};
@@ -203,19 +242,20 @@ static void rebuild_async(void *arg)
         lv_obj_set_flex_grow(dot, 1);
         lv_obj_set_user_data(dot, (void *)".");
         lv_obj_add_event_cb(dot, char_cb, LV_EVENT_CLICKED, NULL);
-        key_fixed(r3, "ENTER", 44, 0x2563eb, enter_cb);
+        key_fixed(r3, "回车", 44, UI_COL_PRIMARY, enter_cb);
     }
 
-    /* 行 4：布局切换 / 空格 / 隐藏 */
+    /* 行 4：布局切换 / 空格 / 隐藏（波 2b：英文键帽 → 中文，字表已核对：
+     * 空格/回车/收起 逐字在 lv_font_cjk_16 --symbols 中） */
     lv_obj_t *r4 = row_new();
 
     key_fixed(r4, (s_mode == 2) ? "ABC" : "123", 64, 0x3a4a63, symbols_cb);
-    lv_obj_t *sp = key_base(r4, "SPACE", 0x2a3546);
+    lv_obj_t *sp = key_base(r4, "空格", 0x2a3546);
 
     lv_obj_set_width(sp, 0);
     lv_obj_set_flex_grow(sp, 1);
     lv_obj_add_event_cb(sp, space_cb, LV_EVENT_CLICKED, NULL);
-    key_fixed(r4, "HIDE", 64, 0x3a4a63, hide_cb);
+    key_fixed(r4, "收起", 64, 0x3a4a63, hide_cb);
 }
 
 static void request_rebuild(void)
@@ -288,6 +328,7 @@ void ui_kbd_unbind(void)
     /* 解绑即断开两种按键模式：textarea 绑定与 raw 回调一并清掉，再隐藏键盘。
      * M1 无调用点（页面切换的键盘显隐逻辑保持原样）；M2 按需页退出时调用，
      * 防止按需页的输入框/回调悬垂到已销毁对象。 */
+    del_timer_stop(); /* 波 2b：切页时若手指仍按住 DEL，停掉连删表 */
     s_ta = NULL;
     s_raw_cb = NULL;
     s_raw_owner = NULL;

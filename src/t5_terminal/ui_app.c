@@ -1,8 +1,11 @@
 /**
  * @file ui_app.c
  * @brief M2 主界面：状态栏 / 5 固定标签栏 / 14 应用注册表 / 启动器 / 自测
- * （v0.12：注册表追加 睡眠盒/厨房计时器 2 个 ON_DEMAND（wip_wave3b），
- *   心跳装响铃切页钩子，见 s_apps 尾部与 __ui_1s_cb）
+ * （v0.12：注册表追加 睡眠盒/厨房计时器 2 个 ON_DEMAND（wip_wave3b）。
+ *   波 1（UI 打磨）：v0.12 的 sleepbox 专用响铃弹回钩子迁入全局提示层
+ *   ui_notify（__ui_1s_cb 消费事件：RING/ALARM 亮屏+弹回，见 ui_notify.c）；
+ *   状态栏重排为 标题(左)/时钟(中)/存储徽标+事件区(右)，内存信息移至
+ *   配置页底部）
  *
  * M1 重构：页面切换改为 s_apps[] 注册表驱动，close 走"请求-执行"模式。
  * M2 收敛：标签栏 5 个固定 tab（时钟/终端/远程/应用/配置），原 HOME 换壳为
@@ -12,6 +15,8 @@
  */
 
 #include "ui_app.h"
+#include "ui_notify.h" /* 波 1：全局提示层（状态栏事件区 + 响铃亮屏弹回） */
+#include "ui_theme.h"  /* 波 1：设计令牌（状态栏色值收编，见 ui_theme.h） */
 #include "ui_font.h"
 #include "ui_text.h"
 #include "ui_kbd.h"
@@ -30,7 +35,8 @@
 #include "ui_note.h" /* v0.11：玄关留言机页（启动器"生活"组，ON_DEMAND） */
 #include "ui_sleep.h" /* v0.12：睡眠盒页（启动器"生活"组，ON_DEMAND，wip_wave3b） */
 #include "ui_kitchen.h"/* v0.12：厨房计时页（启动器"工具"组，ON_DEMAND，wip_wave3b） */
-#include "sleepbox.h" /* v0.12：睡眠盒数据层（心跳响铃切页钩子 + P9c 探针） */
+#include "sleepbox.h" /* v0.12：睡眠盒数据层（P9c 探针；原心跳弹回钩子已迁
+                       * ui_notify——sleepbox.c __goto_ring 置沿 post ALARM） */
 #include "kitchen.h"  /* v0.12：厨房计时数据层（P9d 探针，stats_mute 包裹） */
 #include "voice_memo.h" /* v0.11 P9 探针：备忘录数据层 */
 #include "ebook.h"      /* v0.11 P9 探针：电子书引擎 */
@@ -137,16 +143,10 @@ static void __ui_1s_cb(lv_timer_t *t)
     ui_power_tick();      /* 息屏状态机 */
     soak_app_tick();      /* 浸泡工具页切换请求（未启用时为空函数） */
     __app_close_exec();   /* close 请求-执行（无请求时立即返回） */
-
-    /* v0.12（wip_wave3b INTEGRATION §5，推荐安装）：响铃待确认自动弹回睡眠页。
-     * 闹钟可能在任何页面触发（睡前模式中切走过/白天亮屏使用中），不装钩子
-     * 只有铃声+渐亮、"起床啦"弹层只在睡眠页可见。launch 在 LVGL 线程（心跳）
-     * 调用安全；已在睡眠页时 no-op（s_cur == id 早退防抖，ui_app_launch 现行
-     * 逻辑已具备）。弹回只切前台：用户原页面保持 BUILT（按需页仅隐藏不销毁，
-     * RESIDENT 照旧），停止响铃后可再切回——响铃期页面被拽走为已知取舍（R7） */
-    if (sleepbox_alarm_ring_active() && UI_APP_ID_SLEEP != ui_app_current_app()) {
-        (void)ui_app_launch(UI_APP_ID_SLEEP);
-    }
+    ui_notify_tick();     /* 波 1：全局事件消费（事件区显示 + RING/ALARM 亮屏
+                           * 弹回）。v0.12 的 sleepbox 专用弹回钩子已迁入此
+                           * 通用机制（sleepbox.c __goto_ring 置沿 post ALARM，
+                           * 亮屏/launch 本函数同为 LVGL 线程，语义不变） */
 
     /* 状态栏中部时钟：与时钟页同一数据源（SNTP 时刻 + 天气响应时区偏移），
      * 直接现算不缓存；文本 diff 避免每秒无谓重绘 */
@@ -377,8 +377,8 @@ static void __app_switch_to(int id)
     for (int t = 0; t < UI_PAGE_COUNT; t++) {
         lv_obj_add_flag(s_pages[t], LV_OBJ_FLAG_HIDDEN);
         lv_obj_set_style_bg_color(s_tabs[t], lv_color_hex(0x1e293b), 0);
-        lv_obj_set_style_text_color(s_tabs[t], lv_color_hex(0x94a3b8), 0);
-        lv_obj_set_style_text_color(s_tab_labels[t], lv_color_hex(0x94a3b8), 0);
+        lv_obj_set_style_text_color(s_tabs[t], lv_color_hex(UI_COL_TEXT_MID), 0);
+        lv_obj_set_style_text_color(s_tab_labels[t], lv_color_hex(UI_COL_TEXT_MID), 0);
     }
     /* 旧前台若是无 tab 应用，藏它的独立容器 */
     if (out != NULL && out->legacy_page < 0 && s_app_page[s_cur] != NULL) {
@@ -562,35 +562,30 @@ void ui_app_create(void)
     lv_obj_remove_style_all(status);
     lv_obj_set_size(status, SCR_W, STATUS_H);
     lv_obj_set_pos(status, 0, 0);
-    lv_obj_set_style_bg_color(status, lv_color_hex(0x111827), 0);
+    lv_obj_set_style_bg_color(status, lv_color_hex(UI_COL_PANEL), 0);
     lv_obj_set_style_bg_opa(status, LV_OPA_COVER, 0);
     lv_obj_remove_flag(status, LV_OBJ_FLAG_SCROLLABLE);
 
-    lv_obj_t *title = label_new(status, "T5 TERMINAL", &lv_font_cjk_16, 0x7dd3fc);
+    lv_obj_t *title = label_new(status, "T5 TERMINAL", &lv_font_cjk_16, UI_COL_ACCENT);
 
-    lv_obj_align(title, LV_ALIGN_LEFT_MID, 8, 0);
-
-    lv_obj_t *store = label_new(status, fs_app_tag(), &lv_font_cjk_16,
-                                (FS_APP_STORAGE_TF == fs_app_storage()) ? 0x4ade80 : 0xfbbf24);
-
-    /* x=100：标题 "T5 TERMINAL" 以 cjk_16 渲染约 88px 止于 ~96，
-     * 原起点 96 与标题零缝、字宽稍差即叠字（审查一般项 5），挪到 100 留 4px */
-    lv_obj_align(store, LV_ALIGN_LEFT_MID, 100, 0);
+    lv_obj_align(title, LV_ALIGN_LEFT_MID, UI_PAD_PAGE, 0);
 
     /* 中部时钟：数据源与时钟页一致（ui_weather_status_time），1s 心跳刷新 */
-    s_clock_lbl = label_new(status, "--:--", &lv_font_cjk_16, 0xe5e7eb);
+    s_clock_lbl = label_new(status, "--:--", &lv_font_cjk_16, UI_COL_TEXT_HI);
     lv_obj_align(s_clock_lbl, LV_ALIGN_CENTER, 0, 0);
 
-    /* 右侧内存：原"SRAM %dk PS %dk"约 154px，与居中时钟必然叠字，缩为
-     * "内存 %dk/%dk"（≈121px：内存=SRAM 空闲，斜杠后=PSRAM 空闲；最坏 5 位
-     * PSRAM 值时与时钟仍留 ~6px 空隙，无叠字） */
-    char mem_buf[48];
+    /* 波 1 布局重排：状态栏 = 标题(左) + 时钟(中) + 存储徽标(最右) + 事件区
+     * （事件区在徽标左侧，ui_notify_ui_create 内对齐 -46px）。原左侧存储
+     * 徽标与右侧"内存 %dk/%dk"让位事件区：内存信息移到配置页底部只读行
+     * （ui_settings.c），存储徽标语义不变（TF 绿 / INT 黄） */
+    lv_obj_t *store = label_new(status, fs_app_tag(), &lv_font_cjk_16,
+                                (FS_APP_STORAGE_TF == fs_app_storage()) ? UI_COL_OK : UI_COL_WARN);
 
-    snprintf(mem_buf, sizeof(mem_buf), "内存 %dk/%dk",
-             tal_system_get_free_heap_size() / 1024, tal_psram_get_free_heap_size() / 1024);
-    lv_obj_t *mem = label_new(status, mem_buf, &lv_font_cjk_16, 0x64748b);
+    lv_obj_align(store, LV_ALIGN_RIGHT_MID, -UI_PAD_PAGE, 0);
 
-    lv_obj_align(mem, LV_ALIGN_RIGHT_MID, -8, 0);
+    /* 全局事件区（波 1 基建）：显示最近一条事件（图标+短文本，语义色），
+     * 10s 自动淡出；RING/ALARM 类事件由心跳亮屏+弹回对应页，见 ui_notify.c */
+    ui_notify_ui_create(status);
 
     /* 标签栏：5 个固定 tab（时钟/终端/远程/应用/配置），文字取注册表归属应用名 */
     lv_obj_t *tabbar = lv_obj_create(scr);
@@ -611,6 +606,8 @@ void ui_app_create(void)
 
         lv_obj_t *btn = lv_button_create(tabbar);
 
+        /* tab 钮高 = TAB_H - 8 = 32：标签栏总高 40（状态栏 28 + 标签栏 40 的
+         * 全局框架尺寸），M2 存量布局，触控高度豁免（波 2c 审查口径） */
         lv_obj_set_height(btn, TAB_H - 8);
         lv_obj_set_width(btn, 0);
         lv_obj_set_flex_grow(btn, 1);
@@ -622,7 +619,7 @@ void ui_app_create(void)
 
         s_tabs[t] = btn;
         s_tab_labels[t] = label_new(btn, (app >= 0) ? s_apps[app].name : "?", &lv_font_cjk_16,
-                                    0x94a3b8);
+                                    UI_COL_TEXT_MID);
         lv_obj_center(s_tab_labels[t]);
     }
 
@@ -670,7 +667,8 @@ void ui_app_create(void)
     /* 开机默认页 = 时钟页（tab 0） */
     ui_app_switch_page(UI_PAGE_CLOCK);
 
-    /* 1 s 心跳：Wi-Fi 自愈 + 息屏 + 浸泡切页 + close 消费 + 状态栏时钟 */
+    /* 1 s 心跳：Wi-Fi 自愈 + 息屏 + 浸泡切页 + close 消费 + 全局事件
+     * （事件区/RING 弹回） + 状态栏时钟 */
     lv_timer_create(__ui_1s_cb, 1000, NULL);
 
     PR_NOTICE("P2 UI built: 320x480, %d tabs / %d apps (M2), kbd hidden", UI_PAGE_COUNT,
