@@ -28,6 +28,13 @@
  * 弱提示 0x64748b=TEXT_LO、底 0x0b111a=BG；雨滴浅蓝 0x60a5fa 并入
  * UI_COL_ACCENT（0x7dd3fc，同"0x38bdf8/0x93c5fd 散值并入"口径）。大字/
  * 简报/状态行/M3.2b 三天分色（高=WARN 低=ACCENT）与现象文字全部保留。
+ *
+ * 床头场景闭环（v0.12.1，仍不改 RESIDENT 结构）：
+ * - 夜间暗色：__timer_cb（每秒已跑）读 ui_power_state()==DIM 时大字/日期/
+ *   温度换暗琥珀令牌（UI_COL_NIGHT），天气行/建议行 text_opa 降至 60%；
+ *   状态沿判断（记"已应用的样式态"，只在翻转沿重设），AWAKE 恢复原样。
+ * - 人话建议：weather_daily_advice(code, temp)（雨雪带伞/路滑，温度防寒/
+ *   加外套/防暑）一句放简报下方建议行（WARN 黄），无建议/无数据隐藏。
  */
 
 #include "ui_weather.h"
@@ -87,6 +94,7 @@ static lv_obj_t *s_lbl_fc[3] = {NULL, NULL, NULL};        /* 天名：今天/明
 static lv_obj_t *s_lbl_fc_desc[3] = {NULL, NULL, NULL};   /* 波 2b：现象文字（daily_code 映射） */
 static lv_obj_t *s_lbl_fc_hi[3] = {NULL, NULL, NULL};     /* 波 2b：高温（UI_COL_WARN） */
 static lv_obj_t *s_lbl_fc_lo[3] = {NULL, NULL, NULL};     /* 波 2b：低温（UI_COL_ACCENT） */
+static lv_obj_t *s_lbl_advice = NULL;                     /* 床头闭环：人话建议行 */
 static lv_obj_t *s_lbl_status = NULL;
 
 static bool s_visible = false;
@@ -94,7 +102,12 @@ static uint32_t s_data_seq = 0;      /* 上次绘制时的数据代数号 */
 static int s_drawn_code = -1;        /* 上次绘制的天气代码（图标只在变化时重画） */
 static char s_last_hhmm[8] = {0};    /* 文本缓存：相同内容不 set_text，避免整分钟也重绘 */
 static char s_last_date[48] = {0};
+static char s_last_advice[64] = {0}; /* 建议行文本缓存（数据变了才 set） */
 static uint32_t s_last_force_ms = 0; /* 上次 force 请求时刻：30s 最小间隔（审查项 12） */
+
+static bool s_night = false;         /* 夜间暗色已应用（沿判断：只在 DIM/AWAKE
+                                      * 翻转沿重设样式，防每秒重刷——同 ui_power
+                                      * 状态机"沿驱动"的做法） */
 
 /* ---------- 小工具 ---------- */
 
@@ -425,6 +438,11 @@ static void __weather_refresh(void)
         if (NULL != s_lbl_cond) {
             lv_label_set_text(s_lbl_cond, "等待数据…");
         }
+        /* 建议行（床头闭环）：无数据隐藏（缓存清零保下次数据到手必刷新） */
+        if (NULL != s_lbl_advice && '\0' != s_last_advice[0]) {
+            s_last_advice[0] = '\0';
+            lv_label_set_text(s_lbl_advice, "");
+        }
         for (i = 0; i < 3; i++) {
             if (NULL != s_lbl_fc[i]) {
                 lv_label_set_text(s_lbl_fc[i], "-");
@@ -485,6 +503,48 @@ static void __weather_refresh(void)
                 lv_label_set_text(s_lbl_fc_lo[i], "-");
             }
         }
+    }
+
+    /* 人话建议（床头闭环）：当前 code + 温度出一句（雨雪优先于温度分档），
+     * 温和天气为空串=隐藏；文本级 diff，数据代数变化才走到这里 */
+    if (NULL != s_lbl_advice) {
+        const char *adv = weather_daily_advice(d.cur_code, d.cur_temp);
+
+        if (0 != strcmp(adv, s_last_advice)) {
+            snprintf(s_last_advice, sizeof(s_last_advice), "%s", adv);
+            lv_label_set_text(s_lbl_advice, adv);
+        }
+    }
+}
+
+/* ---------- 夜间暗色（床头场景：DIM 态压暗，半夜看时间不刺眼） ---------- */
+
+/**
+ * @brief 应用/恢复夜间样式（只在状态翻转沿调用，见 __timer_cb）
+ *
+ * DIM 态：大字/日期/温度换暗琥珀令牌 UI_COL_NIGHT（0x9a3412），天气行/
+ * 建议行 text_opa 降至 60%；AWAKE/OFF 恢复正常（OFF 屏幕已黑，恢复无感，
+ * 醒来即正常色）。只动 text_color/text_opa 两个属性，无布局变化。
+ */
+static void __night_apply(bool night)
+{
+    uint32_t big = night ? UI_COL_NIGHT : UI_COL_TEXT_HI;
+    lv_opa_t opa = night ? LV_OPA_60 : LV_OPA_COVER;
+
+    if (NULL != s_lbl_time) {
+        lv_obj_set_style_text_color(s_lbl_time, lv_color_hex(big), 0);
+    }
+    if (NULL != s_lbl_date) {
+        lv_obj_set_style_text_color(s_lbl_date, lv_color_hex(big), 0);
+    }
+    if (NULL != s_lbl_temp) {
+        lv_obj_set_style_text_color(s_lbl_temp, lv_color_hex(big), 0);
+    }
+    if (NULL != s_lbl_cond) {
+        lv_obj_set_style_text_opa(s_lbl_cond, opa, 0);
+    }
+    if (NULL != s_lbl_advice) {
+        lv_obj_set_style_text_opa(s_lbl_advice, opa, 0);
     }
 }
 
@@ -549,6 +609,18 @@ static void __timer_cb(lv_timer_t *t)
 
     /* 3. 状态行：每秒比对，内容变了才 set（网络状态/失败原因变化时生效） */
     __status_refresh();
+
+    /* 4. 夜间暗色（床头闭环）：ui_power 状态沿才重设样式——每秒读一次状态
+     * （LVGL 线程内读，与 ui_power tick 同线程无竞争），只在 AWAKE/DIM 翻转
+     * 沿应用/恢复一次，省每秒重刷样式；OFF 不算夜间（屏幕已黑，醒来即恢复） */
+    {
+        bool night = (UI_POWER_DIM == ui_power_state());
+
+        if (night != s_night) {
+            s_night = night;
+            __night_apply(night);
+        }
+    }
 }
 
 /* ---------- 页面生命周期 ---------- */
@@ -695,6 +767,13 @@ lv_obj_t *ui_weather_create(lv_obj_t *parent)
     lv_obj_set_pos(s_lbl_status, 8, 380);
     lv_obj_set_width(s_lbl_status, 304);
     lv_label_set_long_mode(s_lbl_status, LV_LABEL_LONG_DOT);
+
+    /* 人话建议行（床头闭环）：简报下方一句出门提示（雨雪带伞/温度穿衣，
+     * WARN 黄显眼但不刺眼）；夜间 DIM 态与天气行同降 60% 透明度 */
+    s_lbl_advice = __label(page, "", &lv_font_cjk_16, UI_COL_WARN);
+    lv_obj_set_pos(s_lbl_advice, 8, 278);
+    lv_obj_set_width(s_lbl_advice, 304);
+    lv_label_set_long_mode(s_lbl_advice, LV_LABEL_LONG_DOT);
 
     /* 数据客户端：幂等，首次调用创建常驻线程（只建线程/锁，不碰 LVGL 对象） */
     weather_client_init();

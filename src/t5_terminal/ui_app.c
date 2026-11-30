@@ -390,11 +390,16 @@ static void __app_switch_to(int id)
         int t = s_apps[id].legacy_page;
 
         lv_obj_remove_flag(s_pages[t], LV_OBJ_FLAG_HIDDEN);
+        /* 切页 120ms 淡入（惊艳包 B；30fps 实测卡可降 80ms——只此一处
+         * duration，改时同步本注释） */
+        lv_obj_fade_in(s_pages[t], 120, 0);
         lv_obj_set_style_bg_color(s_tabs[t], lv_color_hex(UI_COL_TAB_ACT_BG), 0);
         lv_obj_set_style_text_color(s_tabs[t], lv_color_hex(UI_COL_TAB_ACT_FG), 0);
         lv_obj_set_style_text_color(s_tab_labels[t], lv_color_hex(UI_COL_TAB_ACT_FG), 0);
     } else if (s_app_page[id] != NULL) {
         lv_obj_remove_flag(s_app_page[id], LV_OBJ_FLAG_HIDDEN);
+        /* 按需页同款淡入（启动器格子进入的页） */
+        lv_obj_fade_in(s_app_page[id], 120, 0);
     }
     s_cur = id;
 

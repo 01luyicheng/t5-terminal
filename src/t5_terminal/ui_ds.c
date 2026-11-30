@@ -214,9 +214,11 @@ static lv_obj_t *ds_btn_build(lv_obj_t *parent, int x, int y, int w, const char 
     lv_obj_set_style_pad_bottom(btn, 0, 0);
 
     ds_btn_apply_style(btn, style);
-    /* 按下态一次写死（wifi/bt 缺按下态的问题在组件层消失） */
+    /* 按下态一次写死（wifi/bt 缺按下态的问题在组件层消失）+ 按下位移反馈
+     * （惊艳包 B）：translate 是渲染期平移，不触发布局，零成本 */
     lv_obj_set_style_bg_color(btn, lv_color_hex(UI_COL_PRESSED), LV_STATE_PRESSED);
     lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, LV_STATE_PRESSED);
+    lv_obj_set_style_translate_y(btn, 2, LV_STATE_PRESSED);
 
     lbl = lv_label_create(btn);
     lv_label_set_text(lbl, text);
@@ -546,14 +548,43 @@ struct ui_ds_modal {
     lv_obj_t *scrim;
     lv_obj_t *ta;          /* prompt 型输入框，确认/content 型 NULL */
     lv_obj_t *content;     /* content 型内容用户区，其余 NULL */
+    bool closing;          /* 淡出删除中（惊艳包 B）：close 幂等 + 回调不重入 */
 };
 
-/** modal 结构随 scrim 的 DELETE 释放；先摘 pg->modal（此时 pg 必存活） */
+/* ---------- 弹窗动效（惊艳包 B，全部 modal 动画 exec 集中此处） ---------- */
+
+static void modal_panel_y_anim_cb(void *var, int32_t v)
+{
+    lv_obj_set_y((lv_obj_t *)var, v);
+}
+
+static void modal_panel_opa_anim_cb(void *var, int32_t v)
+{
+    lv_obj_set_style_opa((lv_obj_t *)var, (lv_opa_t)v, 0);
+}
+
+/* 弹窗延迟删除动画（惊艳包 B）：exec 空转只做 100ms 载体，ready_cb 删 scrim
+ * （DELETE 回调清 pg->modal + free m）。var 即 scrim，ready_cb 取回 */
+static void modal_del_anim_exec_cb(void *var, int32_t v)
+{
+    (void)var;
+    (void)v;
+}
+
+static void modal_del_anim_ready_cb(lv_anim_t *a)
+{
+    /* lv_anim_t 结构体公开（v9.1 无 getter），var 即 scrim */
+    lv_obj_delete((lv_obj_t *)a->var);
+}
+
+/** modal 结构随 scrim 的 DELETE 释放；先摘 pg->modal（此时 pg 必存活）。
+ * pg->modal==m 才摘：防重入 open 已把 pg->modal 换成新弹窗时，旧弹窗的
+ * 延迟删除不得清掉新注册 */
 static void modal_scrim_delete_cb(lv_event_t *e)
 {
     ui_ds_modal_t *m = (ui_ds_modal_t *)lv_event_get_user_data(e);
 
-    if (NULL != m && NULL != m->pg) {
+    if (NULL != m && NULL != m->pg && m->pg->modal == m) {
         m->pg->modal = NULL;
     }
     lv_free(m);
@@ -604,8 +635,8 @@ static void modal_ok_btn_cb(void *user_data)
     void *ud = NULL;
     char textbuf[96];
 
-    if (NULL == m) {
-        return;
+    if (NULL == m || m->closing) {
+        return; /* 淡出中：按钮仍在屏上 100ms，连点不重入（惊艳包 B） */
     }
     /* prompt 型带 on_ok_text：先取走输入文本（close 后输入框已随遮罩销毁），
      * 再走"先关弹窗再执行业务"的统一顺序 */
@@ -632,8 +663,8 @@ static void modal_cancel_exec(ui_ds_modal_t *m)
     void (*on_cancel)(void *ud) = NULL;
     void *ud = NULL;
 
-    if (NULL == m) {
-        return;
+    if (NULL == m || m->closing) {
+        return; /* 淡出中：遮罩/取消/返回键连点不重入 */
     }
     on_cancel = m->cfg.on_cancel; /* 先取走回调（close 后 m 已释放） */
     ud = m->cfg.ud;
@@ -765,20 +796,62 @@ ui_ds_modal_t *ui_ds_modal_open(ui_ds_page_t *pg, const ui_ds_modal_cfg_t *cfg)
     if (NULL != clbl) {
         lv_obj_set_style_text_color(clbl, lv_color_hex(UI_COL_BTN_TEXT), 0);
     }
+
+    /* 弹入动效（惊艳包 B）：遮罩 120ms 淡入；面板 150ms 从上 6px + 全透明
+     * 滑到位（ease_out）。lv_anim 纯样式写入，30fps 下无渲染压力 */
+    lv_obj_fade_in(m->scrim, 120, 0);
+    {
+        lv_anim_t a;
+
+        lv_anim_init(&a);
+        lv_anim_set_var(&a, panel);
+        lv_anim_set_exec_cb(&a, modal_panel_y_anim_cb);
+        lv_anim_set_values(&a, panel_y - 6, panel_y);
+        lv_anim_set_time(&a, 150);
+        lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
+        lv_anim_start(&a);
+
+        lv_anim_init(&a);
+        lv_anim_set_var(&a, panel);
+        lv_anim_set_exec_cb(&a, modal_panel_opa_anim_cb);
+        lv_anim_set_values(&a, LV_OPA_TRANSP, LV_OPA_COVER);
+        lv_anim_set_time(&a, 150);
+        lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
+        lv_anim_start(&a);
+    }
     return m;
 }
 
+/* 弹窗延迟删除动画（惊艳包 B）：exec 空转只做 100ms 载体，ready_cb 删 scrim
+ * （DELETE 回调清 pg->modal + free m）。var 即 scrim，ready_cb 取回 */
 void ui_ds_modal_close(ui_ds_modal_t *m)
 {
+    lv_anim_t a;
+
     if (NULL == m || NULL == m->scrim) {
         return;
     }
+    if (m->closing) {
+        return; /* 淡出中：幂等（连点取消/确认/返回键不重入、不再重启动画） */
+    }
+    m->closing = true;
     /* prompt 输入框绑着键盘：只在本框是当前绑定者时解（防误伤页面上其他
      * 输入框的绑定） */
     if (NULL != m->ta && ui_kbd_active_ta() == m->ta) {
         ui_kbd_unbind();
     }
-    lv_obj_delete(m->scrim); /* DELETE 回调：pg->modal=NULL + lv_free(m) */
+    /* 淡出 100ms + 延迟删（惊艳包 B）："先关弹窗再回调"的统一时序不变——
+     * close 同步返回后业务回调照常执行；m 结构在淡出结束（DELETE）才释放，
+     * closing 标志保证 on_ok/on_cancel 在这 100ms 内只走一次。遮罩 CLICKABLE
+     * 保留：淡出窗口内点击仍被遮罩吃掉（不穿透下层），回调被 closing 挡住 */
+    lv_obj_fade_out(m->scrim, 100, 0);
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, m->scrim);
+    lv_anim_set_exec_cb(&a, modal_del_anim_exec_cb);
+    lv_anim_set_values(&a, 0, 0);
+    lv_anim_set_time(&a, 100);
+    lv_anim_set_ready_cb(&a, modal_del_anim_ready_cb);
+    lv_anim_start(&a);
 }
 
 bool ui_ds_modal_active(ui_ds_page_t *pg)
@@ -1318,6 +1391,7 @@ lv_obj_t *ui_ds_cell(lv_obj_t *parent, const char *icon_sym, const char *name,
     lv_obj_set_style_bg_opa(cell, LV_OPA_COVER, 0);
     lv_obj_set_style_bg_color(cell, lv_color_hex(UI_COL_PRESSED), LV_STATE_PRESSED);
     lv_obj_set_style_bg_opa(cell, LV_OPA_COVER, LV_STATE_PRESSED);
+    lv_obj_set_style_translate_y(cell, 2, LV_STATE_PRESSED); /* 按下位移（惊艳包 B） */
     lv_obj_set_style_border_color(cell, lv_color_hex(UI_COL_BORDER), 0);
     lv_obj_set_style_border_width(cell, 1, 0);
     lv_obj_set_style_radius(cell, UI_RADIUS, 0);
@@ -1348,6 +1422,16 @@ lv_obj_t *ui_ds_cell(lv_obj_t *parent, const char *icon_sym, const char *name,
         s_badge_cell[app_id] = cell;
     }
     return cell;
+}
+
+/* 红点出现沿微动效（惊艳包 B）：50%→100% overshoot 200ms。transform scale
+ * 是渲染期缩放（12x12 小区域），零重排零布局成本；LV_SCALE_NONE=256 基准 */
+static void badge_scale_anim_cb(void *var, int32_t v)
+{
+    lv_obj_t *badge = (lv_obj_t *)var;
+
+    lv_obj_set_style_transform_scale_x(badge, v, 0);
+    lv_obj_set_style_transform_scale_y(badge, v, 0);
 }
 
 void ui_ds_cell_set_badge(lv_obj_t *cell, int n)
@@ -1388,7 +1472,24 @@ void ui_ds_cell_set_badge(lv_obj_t *cell, int n)
         lv_obj_add_flag(badge, LV_OBJ_FLAG_HIDDEN);
         return;
     }
-    lv_obj_remove_flag(badge, LV_OBJ_FLAG_HIDDEN);
+    {
+        /* 出现沿（隐藏→显示）播 overshoot 弹入；持续刷新（同 n 重复 set）不重播 */
+        bool was_hidden = lv_obj_has_flag(badge, LV_OBJ_FLAG_HIDDEN);
+
+        lv_obj_remove_flag(badge, LV_OBJ_FLAG_HIDDEN);
+        if (was_hidden) {
+            lv_anim_t a;
+
+            lv_anim_del(badge, badge_scale_anim_cb);
+            lv_anim_init(&a);
+            lv_anim_set_var(&a, badge);
+            lv_anim_set_exec_cb(&a, badge_scale_anim_cb);
+            lv_anim_set_values(&a, LV_SCALE_NONE / 2, LV_SCALE_NONE);
+            lv_anim_set_time(&a, 200);
+            lv_anim_set_path_cb(&a, lv_anim_path_overshoot);
+            lv_anim_start(&a);
+        }
+    }
     if (n > 9) {
         snprintf(txt, sizeof(txt), "9+");
         lv_obj_set_size(badge, 22, 12);

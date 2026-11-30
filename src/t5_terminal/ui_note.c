@@ -55,6 +55,7 @@
 #include "tal_api.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define NOTE_LIST_MAX 64
@@ -126,6 +127,11 @@ static bool s_unheard_prev = false;   /* 红点出门沿缓存（只在无→有
 
 /* ---------- 小工具 ---------- */
 
+/* 留言人标识（v0.12.1 惊艳包 B）：文件名前缀 b_/m_/w_ ↔ 显示名。定义在小
+ * 工具段（item_when 与录音人选择弹窗共用；选择弹窗在下方） */
+static const char *const NOTE_WHO_NAME[3] = {"爸爸", "妈妈", "我"};
+static const char *const NOTE_WHO_PFX[3] = {"b_", "m_", "w_"};
+
 /** 一级白字/按钮内文本（自绘区展示型标签，内联建；组件无 HI 档） */
 static lv_obj_t *hi_label(lv_obj_t *parent, const char *text)
 {
@@ -139,17 +145,30 @@ static lv_obj_t *hi_label(lv_obj_t *parent, const char *text)
 }
 
 /**
- * @brief 文件名 → 显示文本拆两段：主文本 "MM-DD HH:MM"（bootNNN 原样）+
- *        副文本 "3.2s"（>=1s）/"850ms"，与 ui_memo 同款（文件名规范一致）
+ * @brief 文件名 → 显示两段（v0.12.1 留言人标识）：新前缀名
+ *        "爸爸·11-30 14:32"（b_/m_/w_ 前缀 + 时间戳）；旧时间戳名（无
+ *        前缀）"留言·11-30 14:32"；boot/rec 名"爸爸·boot001"/"留言·boot001"。
+ *        与 ui_memo 同款（文件名规范一致）
  */
 static void item_when(const VOICE_MEMO_ITEM_T *it, char *out, size_t n)
 {
-    if (19 == strlen(it->name) && '_' == it->name[8] &&
-        it->name[0] >= '2') { /* 时间戳名形态粗校验：非此形态按原名显示 */
-        snprintf(out, n, "%.2s-%.2s %.2s:%.2s", it->name + 4, it->name + 6,
-                 it->name + 9, it->name + 11);
+    const char *who;
+    const char *ts;
+    size_t len;
+
+    if ((it->name[0] == 'b' || it->name[0] == 'm' || it->name[0] == 'w') && it->name[1] == '_') {
+        who = NOTE_WHO_NAME[(it->name[0] == 'b') ? 0 : (it->name[0] == 'm') ? 1 : 2];
+        ts = it->name + 2;
+        len = strlen(ts);
     } else {
-        snprintf(out, n, "%.10s", it->name); /* bootNNN 原样 */
+        who = "留言"; /* 旧文件名兼容：无前缀一律显示"留言" */
+        ts = it->name;
+        len = strlen(ts);
+    }
+    if (19 == len && '_' == ts[8] && ts[0] >= '2') { /* YYYYMMDD_HHMMSS.wav=19 */
+        snprintf(out, n, "%s·%.2s-%.2s %.2s:%.2s", who, ts + 4, ts + 6, ts + 9, ts + 11);
+    } else {
+        snprintf(out, n, "%s·%.10s", who, ts); /* bootNNN/rec_NNN 原样（DOT 截断兜底） */
     }
 }
 
@@ -330,6 +349,100 @@ static void rec_page_update(void)
     }
 }
 
+/* ---------- 留言人选择（v0.12.1 惊艳包 B 场景闭环） ----------
+ * 录音前弹"爸爸/妈妈/我"三选（上次选择 KV 记忆 + 主色高亮，点按即录）；
+ * 文件名带前缀 b_/m_/w_（voice_memo 层生成），列表行显示"爸爸·14:32"，
+ * 旧文件名（无前缀）显示"留言·时间"。KV key note_who 值 0/1/2 */
+#define NOTE_WHO_KV "note_who"
+
+static ui_ds_modal_t *s_who_modal = NULL; /* 当前选择弹窗（三钮回调关闭用） */
+
+static uint8_t note_who_load(void)
+{
+    uint8_t *val = NULL;
+    size_t len = 0;
+    uint8_t who = 1; /* 默认妈妈：玄关常见第一位录音人 */
+
+    if (0 == tal_kv_get(NOTE_WHO_KV, &val, &len) && NULL != val && len > 0) {
+        char num[8];
+        size_t n = (len < sizeof(num) - 1) ? len : (sizeof(num) - 1);
+
+        memcpy(num, val, n);
+        num[n] = '\0';
+        tal_kv_free(val);
+        if (atoi(num) >= 0 && atoi(num) <= 2) {
+            who = (uint8_t)atoi(num);
+        }
+    } else if (NULL != val) {
+        tal_kv_free(val);
+    }
+    return who;
+}
+
+static void who_btn_cb(void *user_data)
+{
+    int who = (int)(intptr_t)user_data;
+    ui_ds_modal_t *m = s_who_modal;
+
+    if (who < 0 || who > 2) {
+        return; /* 非法 who 不碰弹窗（防御） */
+    }
+    if (family_note_recording()) {
+        return; /* 双点防重入：首钮已开录，第二钮不重复（弹窗 fading 窗口连点） */
+    }
+    s_who_modal = NULL;
+    if (NULL != m) {
+        ui_ds_modal_close(m); /* 弹窗先关再开录（组件先关后执行业务惯例） */
+    }
+    {
+        char buf[4];
+        char pfx[4];
+
+        snprintf(buf, sizeof(buf), "%u", who);
+        if (0 != tal_kv_set(NOTE_WHO_KV, (const uint8_t *)buf, strlen(buf))) {
+            PR_ERR("note who kv save failed");
+        }
+        snprintf(pfx, sizeof(pfx), "%s", NOTE_WHO_PFX[who]);
+        if (0 != voice_memo_pfx_set(pfx)) {
+            PR_ERR("note pfx set failed: %s", pfx);
+        }
+    }
+    {
+        int rt = family_note_rec_start();
+
+        if (0 != rt) {
+            ui_ds_status_line_set(s_rec_hint, "录音失败（回放中或音频未就绪）", UI_DS_ST_ERR);
+        }
+    }
+}
+
+static void rec_btn_open_who_dialog(void)
+{
+    ui_ds_modal_cfg_t cfg = {0};
+    lv_obj_t *content = NULL;
+    uint8_t last = note_who_load();
+    int x = 0;
+
+    cfg.title = "谁在留言？";
+    cfg.content_h = 56; /* 三钮 40 高 + 上下留白（content 型三段布局） */
+    s_who_modal = ui_ds_modal_open(s_pg, &cfg);
+    content = ui_ds_modal_content(s_who_modal);
+    if (NULL == content) {
+        return;
+    }
+    /* 上次选择高亮（PRIMARY），其余次要描边；点按即关弹窗 + 开录。who 经
+     * btn user_data 传递（组件回调签名 void(*)(void*)，同 modal 快捷词钮） */
+    for (int k = 0; k < 3; k++) {
+        lv_obj_t *b = ui_ds_btn_at(content, x, 8, 88, NOTE_WHO_NAME[k],
+                                   (k == (int)last) ? UI_DS_BTN_PRIMARY
+                                                    : UI_DS_BTN_SECONDARY,
+                                   who_btn_cb);
+
+        lv_obj_set_user_data(b, (void *)(intptr_t)k);
+        x += 92;
+    }
+}
+
 /* ---------- 列表（VIEW_LIST，组件化） ---------- */
 
 /** 播放高亮清除：清名字跟踪 + 组件激活态 */
@@ -441,13 +554,8 @@ static void rec_btn_cb(lv_event_t *e)
         return;
     }
 
-    {
-        int rt = family_note_rec_start();
-
-        if (0 != rt) {
-            ui_ds_status_line_set(s_rec_hint, "录音失败（回放中或音频未就绪）", UI_DS_ST_ERR);
-        }
-    }
+    /* 空闲：弹留言人三选（v0.12.1 惊艳包 B）；点按即按所选人开录 */
+    rec_btn_open_who_dialog();
 }
 
 /**
@@ -908,6 +1016,10 @@ void ui_note_on_hide(void)
         }
     }
     family_note_play_stop();
+
+    /* 留言人选择弹窗若开着（延迟删除窗口）：摘引用防悬垂（弹窗本身由组件
+     * 关闭链自删） */
+    s_who_modal = NULL;
 
     /* shell 生命周期：收键盘（本页无输入框，no-op 防御）+ 关本页弹窗（挽留/
      * 删除确认）+ 清状态行——切走后弹窗/状态不应残留到下次回页 */

@@ -4,7 +4,10 @@
  *
  * 布局（shell body 320x332）：白噪音（类型+音量+开关）/ 睡前模式（时长+开始；
  * 运行中换剩余时间+继续睡+结束）/ 闹钟（开关+HH:MM 步进+状态行）。
- * 响铃时由 250ms timer 检测状态自动建"起床啦"全页弹层，点按任意处停止。
+ * 响铃时由 250ms timer 检测状态自动建"起床啦"全页弹层：上半屏点按=停止，
+ * 下部两钮"起床"（停止）/ "再睡 5 分钟"（贪睡，5 分钟后重新渐亮+响铃）；
+ * 弹层另有"白噪音开了 X 小时 Y 分"一行（睡前会话时长，诚实口径，未对时/
+ * 无会话不显示）。
  *
  * M3.2 设计系统迁移（docs/design_system_v2.md §4.1 仪表型模板）：
  * - 骨架：ui_ds_page_shell(BACK_LAUNCHER)——标题/返回键/底部状态行组件拥有；
@@ -23,7 +26,16 @@
  * - ui_notify 闹钟全局事件在 sleepbox.c 数据层（波 1），本页不碰；
  * - 页面隐藏不停声音（声音属于数据层，亮度交还 ui_power 状态机）；
  * - 睡前模式 60s 无操作自动"继续睡"只在页面可见时生效；
- * - 闹钟编辑副本+每次步进落 KV、"起床啦"点按任意处停止、呼吸闪烁。
+ * - 闹钟编辑副本+每次步进落 KV、呼吸闪烁。
+ *
+ * 床头场景闭环（v0.12.1）：
+ * - 弹层两区（贪睡）：上半屏点按仍=停止（弹层底即热区），"起床/再睡 5 分钟"
+ *   两钮显式分流；贪睡请求 sleepbox_alarm_snooze()（数据层重进 RAMP，亮度
+ *   从 0 重新爬，白噪音不恢复）。
+ * - 渐亮期（含贪睡）复用"剩余"运行容器：seg 显示距响铃秒（alarm_in_s，
+ *   600 内），标签切"渐亮"，配"结束"钮可中途取消（sleep_end 线程侧本就
+ *   支持 RAMP）——贪睡误点有退路。
+ * - 贪睡不弹 ui_notify 事件：用户在睡眠页看得见（状态行"贪睡渐亮中"）。
  *
  * 线程约定：本文件全在 LVGL 线程；白噪音/闹钟在 sleepbox.c 工作线程，UI 定时
  * 器只读快照 + 置请求标志。
@@ -189,7 +201,8 @@ static lv_obj_t *s_btn_m30 = NULL;
 static lv_obj_t *s_btn_m60 = NULL;
 static lv_obj_t *s_btn_m90 = NULL;
 static lv_obj_t *s_btn_sleep_start = NULL;
-static lv_obj_t *s_box_sleep_run = NULL; /* 运行中容器：剩余 seg + 继续睡/结束 */
+static lv_obj_t *s_box_sleep_run = NULL; /* 运行容器：剩余 seg + 继续睡/结束 */
+static lv_obj_t *s_lbl_run_tag = NULL;   /* 容器标签（"剩余"/"渐亮"随态切换） */
 static SEG_CLOCK_T s_clk_run;
 static lv_obj_t *s_btn_cont = NULL;
 static lv_obj_t *s_btn_end = NULL;
@@ -237,13 +250,27 @@ static void btn_pick_state(lv_obj_t *btn, bool on, ui_ds_btn_style_t on_style)
 static void overlay_click_cb(lv_event_t *e)
 {
     (void)e;
-    sleepbox_alarm_stop(); /* 任意触摸停止：线程停铃、释放亮度 */
+    sleepbox_alarm_stop(); /* 上半屏任意触摸停止：线程停铃、释放亮度 */
+}
+
+/* 弹层按钮回调（ui_ds 组件签名 void(*)(void*)）：LVGL v9 事件默认不冒泡，
+ * 按钮点击不会触发弹层底的 overlay_click_cb——两区语义由此成立 */
+static void overlay_stop_btn_cb(void *user_data)
+{
+    (void)user_data;
+    sleepbox_alarm_stop();
+}
+
+static void overlay_snooze_btn_cb(void *user_data)
+{
+    (void)user_data;
+    sleepbox_alarm_snooze(); /* 再睡 5 分钟：停铃重进渐亮（数据层） */
 }
 
 static void overlay_build(const SLP_STATUS_T *st)
 {
     lv_obj_t *lbl;
-    char buf[40];
+    char buf[64];
     lv_obj_t *root = ui_ds_page_root(s_pg);
 
     s_overlay = lv_obj_create(root);
@@ -271,8 +298,23 @@ static void overlay_build(const SLP_STATUS_T *st)
     lbl = label_new(s_overlay, buf, UI_COL_BTN_TEXT);
     lv_obj_align(lbl, LV_ALIGN_CENTER, 0, -10);
 
-    lbl = label_new(s_overlay, "点按任意处停止", UI_COL_TEXT_MID);
-    lv_obj_align(lbl, LV_ALIGN_CENTER, 0, 60);
+    /* 睡前会话时长（床头闭环）：诚实口径"白噪音开了多久"（非生理睡眠）；
+     * 未对时/无会话/时钟异常不出数（sess_valid=false 整行隐藏） */
+    if (st->sess_valid) {
+        snprintf(buf, sizeof(buf), "白噪音开了 %u 小时 %u 分",
+                 (unsigned)(st->sess_min / 60u), (unsigned)(st->sess_min % 60u));
+        lbl = label_new(s_overlay, buf, UI_COL_TEXT_MID);
+        lv_obj_align(lbl, LV_ALIGN_CENTER, 0, 40);
+    }
+
+    /* 两区提示：上半屏（按钮以上）点按=停止，按钮显式分流贪睡 */
+    lbl = label_new(s_overlay, "点上半屏停止", UI_COL_TEXT_MID);
+    lv_obj_align(lbl, LV_ALIGN_CENTER, 0, 92);
+
+    /* 下部两钮：起床（主操作，绿） / 再睡 5 分钟（贪睡，深青次操作） */
+    ui_ds_btn_at(s_overlay, 16, 330, 136, "起床", UI_DS_BTN_SUCCESS, overlay_stop_btn_cb);
+    ui_ds_btn_at(s_overlay, 168, 330, 136, "再睡 5 分钟", UI_DS_BTN_TEAL,
+                 overlay_snooze_btn_cb);
 }
 
 /* ---------- 刷新 ---------- */
@@ -305,16 +347,22 @@ static void refresh(const SLP_STATUS_T *st)
         ui_ds_status_line_set(s_lbl_noise_st, "已停", UI_DS_ST_INFO);
     }
 
-    /* 睡前模式：设置态 / 运行态两套控件切换 */
-    if (SLP_ST_SLEEP == st->st) {
+    /* 睡前模式：设置态 / 运行态两套控件切换。
+     * 床头闭环：渐亮期（原闹钟渐亮或贪睡，SLP_ST_ALARM_RAMP）复用运行容器
+     * ——seg 显示距响铃秒（alarm_in_s <=600），标签切"渐亮"，"结束"钮可中途
+     * 取消（sleep_end 线程侧本就支持 RAMP，亮度交还状态机） */
+    if (SLP_ST_SLEEP == st->st || SLP_ST_ALARM_RAMP == st->st) {
+        bool is_sleep = (SLP_ST_SLEEP == st->st);
+        uint32_t rem_s = is_sleep ? st->sleep_remain_s : st->alarm_in_s;
+
         lv_obj_add_flag(s_btn_m30, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_btn_m60, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_btn_m90, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_btn_sleep_start, LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(s_box_sleep_run, LV_OBJ_FLAG_HIDDEN);
 
-        seg_clock_show(&s_clk_run, (int)(st->sleep_remain_s / 60u),
-                       (int)(st->sleep_remain_s % 60u), blink);
+        lv_label_set_text(s_lbl_run_tag, is_sleep ? "剩余" : "渐亮");
+        seg_clock_show(&s_clk_run, (int)(rem_s / 60u), (int)(rem_s % 60u), blink);
     } else {
         lv_obj_remove_flag(s_btn_m30, LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(s_btn_m60, LV_OBJ_FLAG_HIDDEN);
@@ -336,7 +384,9 @@ static void refresh(const SLP_STATUS_T *st)
     if (SLP_ST_ALARM_RING == st->st) {
         ui_ds_status_line_set(s_lbl_alarm_st, "响铃中", UI_DS_ST_ERR);
     } else if (SLP_ST_ALARM_RAMP == st->st) {
-        ui_ds_status_line_set(s_lbl_alarm_st, "渐亮中", UI_DS_ST_WARN);
+        /* 床头闭环：贪睡重进的渐亮单独点名（不弹全局事件，本页可见即可） */
+        ui_ds_status_line_set(s_lbl_alarm_st, st->snooze ? "贪睡渐亮中" : "渐亮中",
+                              UI_DS_ST_WARN);
     } else if (!st->time_ok) {
         ui_ds_status_line_set(s_lbl_alarm_st, "时间未同步", UI_DS_ST_WARN);
     } else if (st->alarm_en) {
@@ -543,9 +593,9 @@ void ui_sleep_create(lv_obj_t *parent)
     lv_obj_clear_flag(s_box_sleep_run, LV_OBJ_FLAG_CLICKABLE);
     seg_clock_new(s_box_sleep_run, &s_clk_run, 52, 0, 22, 44, 4, 8, UI_COL_ACCENT);
     {
-        lv_obj_t *lbl = label_new(s_box_sleep_run, "剩余", UI_COL_TEXT_MID);
+        s_lbl_run_tag = label_new(s_box_sleep_run, "剩余", UI_COL_TEXT_MID);
 
-        lv_obj_set_pos(lbl, 8, 14);
+        lv_obj_set_pos(s_lbl_run_tag, 8, 14);
     }
     s_btn_cont = ui_ds_btn_at(s_box_sleep_run, 168, 2, 70, "继续睡", UI_DS_BTN_SECONDARY,
                               sleep_cont_cb);
@@ -631,6 +681,7 @@ void ui_sleep_destroy(void)
     s_btn_m60 = NULL;
     s_btn_m90 = NULL;
     s_btn_sleep_start = NULL;
+    s_lbl_run_tag = NULL;
     s_btn_cont = NULL;
     s_btn_end = NULL;
     s_btn_alarm_en = NULL;

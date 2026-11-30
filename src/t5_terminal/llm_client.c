@@ -8,6 +8,8 @@
 #include "tal_api.h"
 #include "tal_kv.h"
 
+#include "tls_lock.h" /* 跨模块 TLS 握手串行化锁（与 weather_client 共用） */
+
 #include "cJSON.h"
 #include "mbedtls/ctr_drbg.h"
 #include "mbedtls/entropy.h"
@@ -423,16 +425,31 @@ static bool __tls_handshake(LLM_CONN_T *c, const char *host, uint32_t deadline)
     mbedtls_ssl_set_hostname(&c->ssl, host);
     mbedtls_ssl_set_bio(&c->ssl, c, __bio_send, __bio_recv, NULL);
 
+    /* 跨模块握手串行化：与 weather_client 共用 tls_lock，杜绝并发握手踩踏
+     * mbedtls 全局 RNG/entropy 与 SSL context。只锁本段（conf 设置完、即将
+     * mbedtls_ssl_handshake），握手结束即释放，后续读写各用独立 connection
+     * context 不共享。锁失败降级为不加锁直接握手，不阻断对话 */
+    bool locked = (OPRT_OK == tls_handshake_lock());
+
     for (;;) {
         if (s_abort) {
+            if (locked) {
+                tls_handshake_unlock();
+            }
             return false;
         }
         if ((int32_t)(deadline - __now_ms()) <= 0) {
             PR_ERR("llm tls: handshake timeout");
+            if (locked) {
+                tls_handshake_unlock();
+            }
             return false;
         }
         rt = mbedtls_ssl_handshake(&c->ssl);
         if (0 == rt) {
+            if (locked) {
+                tls_handshake_unlock();
+            }
             return true;
         }
         if (MBEDTLS_ERR_SSL_WANT_READ == rt || MBEDTLS_ERR_SSL_WANT_WRITE == rt) {
@@ -440,6 +457,9 @@ static bool __tls_handshake(LLM_CONN_T *c, const char *host, uint32_t deadline)
             continue;
         }
         PR_ERR("llm tls: handshake failed: -0x%04x", (unsigned)(-rt));
+        if (locked) {
+            tls_handshake_unlock();
+        }
         return false;
     }
 }

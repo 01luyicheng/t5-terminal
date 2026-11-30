@@ -36,6 +36,17 @@
 #define SSH_CFG_KV_KEY "ssh_cfg"
 #define SSH_CFG_KV_LEN 256
 
+/* ---------- 全局铃声音量三档（v0.12.1 惊艳包 B）----------
+ * KV `bell_vol` 0/1/2（安静/标准/最大，默认标准）；系数表为唯一权威取值。
+ * 消费点见 ui_settings.h 的 getter 注释；按键音 v0.13 再接（本批不做） */
+#define BELL_VOL_KV_KEY "bell_vol"
+static uint8_t s_bell_vol = 0xFF; /* 0xFF=未初始化（getter 首次调用 lazy 读 KV） */
+static lv_obj_t *s_bellvol_btn = NULL;
+static lv_obj_t *s_bellvol_lbl = NULL;
+
+static const char *const BELL_VOL_NAME[3] = {"安静", "标准", "最大"};
+static const uint32_t BELL_VOL_GAIN[3] = {30, 70, 100};
+
 static lv_obj_t *s_ssid_ta = NULL;
 static lv_obj_t *s_wpass_ta = NULL;
 static lv_obj_t *s_host_ta = NULL;
@@ -379,6 +390,27 @@ static void load_wifi_cfg(void)
 
 /* ---------- 状态行 ---------- */
 
+/* 性能优化：status_refresh 由 500ms 定时器无条件调用，但设置页静止时三项文本
+ * （Wi-Fi / 密钥 / 内存）几乎不变，无条件 lv_label_set_text 会每 500ms 触发一次
+ * 整页重绘。为每项缓存上次渲染文本，相同则跳过 set_text/invalidate——静止时
+ * 设置页零重绘。文本变了才刷新。三个缓冲各自独立（长度差异大，复用同一缓冲
+ * 需处理前缀，直接各留一份更直白）。内存项含动态数字，变化时才写。 */
+static char s_wifi_txt[120] = {0};
+static char s_key_txt[120] = {0};
+static char s_mem_txt[48] = {0};
+
+static void status_set_text(lv_obj_t *lbl, const char *txt, char *cache, size_t cache_sz)
+{
+    if (NULL == lbl) {
+        return;
+    }
+    if (0 == strcmp(cache, txt)) {
+        return; /* 文本未变：跳过 set_text（含 invalidate），静止页零重绘 */
+    }
+    snprintf(cache, cache_sz, "%s", txt);
+    lv_label_set_text(lbl, txt);
+}
+
 static void status_refresh(void)
 {
     NET_APP_STATE_E st = net_app_state();
@@ -411,7 +443,7 @@ static void status_refresh(void)
         snprintf(buf, sizeof(buf), "Wi-Fi：%s %s", ui_text_net_state(net_app_state_text()), ip);
     }
     ui_text_fit(fit, sizeof(fit), buf, &lv_font_cjk_16, 300);
-    lv_label_set_text(s_wifi_lbl, fit);
+    status_set_text(s_wifi_lbl, fit, s_wifi_txt, sizeof(s_wifi_txt));
     lv_obj_set_style_text_color(s_wifi_lbl, lv_color_hex(color), 0);
 
     if (NULL == pub || '\0' == pub[0]) {
@@ -421,7 +453,7 @@ static void status_refresh(void)
         snprintf(buf, sizeof(buf), "密钥：%.28s", pub);
         color = UI_COL_ACCENT;
     }
-    lv_label_set_text(s_key_lbl, buf);
+    status_set_text(s_key_lbl, buf, s_key_txt, sizeof(s_key_txt));
     lv_obj_set_style_text_color(s_key_lbl, lv_color_hex(color), 0);
 
     /* 波 1：内存只读行（原状态栏右侧迁入）。格式沿用状态栏旧文案（字表已
@@ -430,7 +462,7 @@ static void status_refresh(void)
         snprintf(buf, sizeof(buf), "内存 %dk/%dk",
                  (int)(tal_system_get_free_heap_size() / 1024),
                  (int)(tal_psram_get_free_heap_size() / 1024));
-        lv_label_set_text(s_mem_lbl, buf);
+        status_set_text(s_mem_lbl, buf, s_mem_txt, sizeof(s_mem_txt));
     }
 }
 
@@ -698,6 +730,69 @@ static void exempt_cb(lv_event_t *e)
     msg_set(on ? "录音/VNC 时保持亮屏" : "已关闭免息屏，录音/VNC 也会息屏", UI_COL_TEXT_MID);
 }
 
+/* ---------- 铃声音量（惊艳包 B）---------- */
+
+static void bellvol_lbl_refresh(void)
+{
+    if (0xFF == s_bell_vol) {
+        return;
+    }
+    if (NULL != s_bellvol_lbl) {
+        char buf[24];
+
+        snprintf(buf, sizeof(buf), "铃声音量：%s", BELL_VOL_NAME[s_bell_vol]);
+        lv_label_set_text(s_bellvol_lbl, buf);
+    }
+}
+
+/* 点按循环切换：安静 → 标准 → 最大 → 安静…；KV 立即写，下一声铃即生效 */
+static void bellvol_cb(lv_event_t *e)
+{
+    uint8_t next;
+
+    (void)e;
+
+    next = (s_bell_vol >= 2) ? 0 : (uint8_t)(s_bell_vol + 1);
+    s_bell_vol = next;
+    {
+        char buf[4];
+
+        snprintf(buf, sizeof(buf), "%u", (unsigned)next);
+        if (0 != tal_kv_set(BELL_VOL_KV_KEY, (const uint8_t *)buf, strlen(buf))) {
+            PR_ERR("SET bell vol save failed");
+        }
+    }
+    bellvol_lbl_refresh();
+    msg_set("铃声音量已更新，下一声响铃生效", UI_COL_TEXT_MID);
+}
+
+uint32_t ui_settings_bell_gain_pct(void)
+{
+    if (0xFF == s_bell_vol) {
+        /* lazy 读 KV（任意线程首调；见头文件并发注释）：限长解析同 sleepbox 惯例 */
+        uint8_t *val = NULL;
+        size_t len = 0;
+
+        s_bell_vol = 1; /* 默认标准（无 KV / 脏值） */
+        if (0 == tal_kv_get(BELL_VOL_KV_KEY, &val, &len) && NULL != val && len > 0) {
+            char num[8];
+            int v;
+
+            size_t n = (len < sizeof(num) - 1) ? len : (sizeof(num) - 1);
+
+            memcpy(num, val, n);
+            num[n] = '\0';
+            tal_kv_free(val);
+            v = atoi(num);
+            if (v >= 0 && v <= 2) {
+                s_bell_vol = (uint8_t)v;
+            }
+        }
+        PR_DEBUG("SET bell vol loaded: %u", s_bell_vol);
+    }
+    return BELL_VOL_GAIN[s_bell_vol];
+}
+
 /* ---------- 对外接口 ---------- */
 
 lv_obj_t *ui_settings_create(lv_obj_t *page)
@@ -759,6 +854,21 @@ lv_obj_t *ui_settings_create(lv_obj_t *page)
     s_exempt_btn = btn_new(page, 224, SET_BRIGHT_Y, 90, UI_TOUCH_MIN, "免息屏：开", UI_COL_BORDER,
                            exempt_cb);
     s_exempt_lbl = lv_obj_get_child(s_exempt_btn, 0);
+
+    /* 铃声音量行（v0.12.1 惊艳包 B，放 y302：重置密钥行与跳转行之间的空隙）：
+     * 左标签动态显示当前档 + 点按循环切换钮（与息屏钮同交互）。消费点为
+     * kitchen/pomo 到点铃与留言提示音（audio_app_play_extern_vol 统一缩放）；
+     * 白噪音（sleepbox 自有三档）与备忘录回放不受影响 */
+    {
+        s_bellvol_btn = btn_new(page, 88, 302, 132, UI_TOUCH_MIN, "点按切换", UI_COL_TEAL,
+                                bellvol_cb);
+        s_bellvol_lbl = label_new(page, "铃声音量：标准", &lv_font_cjk_16, UI_COL_TEXT_MID);
+        lv_obj_set_pos(s_bellvol_lbl, 6, 302 + 12);
+        lv_obj_set_width(s_bellvol_lbl, 78);
+        lv_label_set_long_mode(s_bellvol_lbl, LV_LABEL_LONG_DOT);
+        ui_settings_bell_gain_pct(); /* lazy 读 KV 初始化档位缓存 */
+        bellvol_lbl_refresh();
+    }
 
     /* 动作行：保存 / Wi-Fi / SSH / 忘记（忘记与 Wi-Fi 间隔 64px+ 且隔 SSH，
      * 另加二次确认，见 forget_cb） */

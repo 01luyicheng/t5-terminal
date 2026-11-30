@@ -21,6 +21,7 @@
 #include "key_app.h"
 #include "ssh_client.h"
 #include "bt_app.h"
+#include "tls_lock.h"
 
 /* 开机自测开关：交付固件默认关闭（CMakeLists.txt 里 T5_BOOT_SELFTEST_ENABLE=0）。
  * 关闭后开机不再有 SELFTEST 日志、不再自动切页，也不再有 30 秒一次的 MEM 打点。
@@ -66,6 +67,10 @@ void user_main(void)
 
     /* 板级外设：音频/按键/LED + LCD(ILI9488) + 触摸(GT1151) + 相机(GC2145) */
     board_register_hardware();
+
+    /* 跨模块 TLS 握手串行化锁：weather/llm 两条 TLS 握手段共用，必须在任何
+     * 网络线程拉起前（单线程启动阶段）建好，避免懒初始化竞态 */
+    tls_handshake_lock_init();
 
     /* P3：先挂存储（TF 优先，内部 LittleFS 兜底），再打开音频链路 */
     fs_app_init();

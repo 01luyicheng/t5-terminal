@@ -401,10 +401,18 @@ int audio_app_start_play(void)
 
 int audio_app_play_extern(const uint8_t *pcm, uint32_t bytes)
 {
+    return audio_app_play_extern_vol(pcm, bytes, 100); /* 原语义 = 满档直通 */
+}
+
+int audio_app_play_extern_vol(const uint8_t *pcm, uint32_t bytes, uint32_t gain_pct)
+{
     int rt = OPRT_OK;
 
     if (!audio_app_ready() || NULL == pcm || 0 == bytes || bytes > AUDIO_APP_MAX_BYTES) {
         return OPRT_INVALID_PARM;
+    }
+    if (gain_pct > 100) {
+        gain_pct = 100; /* 三档最大即原声：不提供软件放大（防削波失真） */
     }
 
     tal_mutex_lock(s_audio_lock);
@@ -417,6 +425,24 @@ int audio_app_play_extern(const uint8_t *pcm, uint32_t bytes)
         rt = __audio_ensure_open();
         if (OPRT_OK == rt) {
             memcpy(s_pcm_buf, pcm, bytes);   /* 复用 10s PSRAM 缓冲 */
+            if (gain_pct < 100) {
+                /* 铃声音量缩放（惊艳包 B，B10）：锁内、semaphore post 之前做——
+                 * 播放线程还没拿到信号量，与工作线程调用方（pomo/sleepbox 等）
+                 * 无竞态。int16 逐样本乘系数 + 钳制防溢出 */
+                int16_t *sp = (int16_t *)s_pcm_buf;
+                uint32_t n = bytes / 2;
+
+                for (uint32_t i = 0; i < n; i++) {
+                    int32_t v = ((int32_t)sp[i] * (int32_t)gain_pct) / 100;
+
+                    if (v > 32767) {
+                        v = 32767;
+                    } else if (v < -32768) {
+                        v = -32768;
+                    }
+                    sp[i] = (int16_t)v;
+                }
+            }
             s_rec_bytes = bytes;             /* 播放长度：播放线程按它分帧发送 */
             s_play_abort = false;
             s_state = AUDIO_APP_PLAYING;

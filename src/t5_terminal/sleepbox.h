@@ -60,6 +60,10 @@ typedef struct {
     uint8_t alarm_m;          /* 闹钟分 0..59 */
     bool time_ok;             /* 系统时间已同步（未同步闹钟不生效） */
     uint32_t alarm_in_s;      /* 距响铃秒数（RAMP 中 <=600；未使能/未同步为 0） */
+    bool snooze;              /* 贪睡渐亮中（响铃按"再睡"后重进的 RAMP，alarm_in_s=贪睡余秒） */
+    bool sess_valid;          /* 最近一次睡前会话时长有效（停点结算过才 true） */
+    uint32_t sess_min;        /* 睡前会话时长（分钟：白噪音起点到停点；诚实口径，
+                               * 是"白噪音开了多久"不是生理睡眠——显示文案须照实） */
 } SLP_STATUS_T;
 
 /**
@@ -140,6 +144,16 @@ void sleepbox_set_alarm(uint8_t h, uint8_t m, bool en);
 
 /** 任意触摸停止响铃：停铃、回 IDLE（渐亮结束，亮度交还状态机） */
 void sleepbox_alarm_stop(void);
+
+/**
+ * @brief 贪睡（床头闭环）：停当前铃声，5 分钟后重新渐亮+响铃
+ *
+ * 仅 RING 态受理（其余时刻置标志无效）；次数不限，贪睡中到点照常响铃，
+ * 届时可再贪睡或停止。实现 = 从 RING 退出重进 RAMP：响铃目标临时改写为
+ * now+300s（diff 回 300 内走既有渐亮入口），亮度从 0 重新爬；白噪音不再
+ * 自动恢复（保持安静到下次渐亮）。LVGL 线程调用，只置请求标志。
+ */
+void sleepbox_alarm_snooze(void);
 
 /* ---------- 查询 ---------- */
 

@@ -423,7 +423,25 @@ static void dec_inc_cb(void *user_data)
     if (i < 0 || i >= KTC_TIMER_MAX) {
         return;
     }
-    if (!kitchen_status(lanes) || KTC_ST_IDLE != lanes[i].st) {
+    if (!kitchen_status(lanes)) {
+        return;
+    }
+    /* RING 态复用 ±5 按钮位（惊艳包 B 场景闭环，手湿免"回列表重设"）：
+     * "+5分" = 从现在再计时 5 分钟；"再煮" = 按原 lane 参数重启。lane 的
+     * name/set_ms 在 ack 前已拷进快照，kitchen_start 要求 IDLE，先 ack 止铃
+     * 出队（队列摘除 + st 归 IDLE）再按快照重启 */
+    if (KTC_ST_RING == lanes[i].st) {
+        const char *name = (lanes[i].name[0] ? lanes[i].name : NULL);
+
+        kitchen_ack(i);
+        if (inc) {
+            kitchen_start(i, 5, name);
+        } else {
+            kitchen_start(i, (lanes[i].set_s / 60u) ? (lanes[i].set_s / 60u) : 1u, name);
+        }
+        return;
+    }
+    if (KTC_ST_IDLE != lanes[i].st) {
         return; /* 仅未计时态可编辑设定值 */
     }
     /* 波 2b：±1 分 → ±5 分步进（做饭场景减少连点；细调交给快捷时长直达） */
@@ -472,12 +490,24 @@ static void refresh(void)
         KUI_COL_T *c = &s_col[i];
         const KTC_TIMER_T *ln = &lanes[i];
 
-        /* 7 段管：IDLE 显设定值（灰）/ RUN 显剩余（蓝）/ RING 00:00 闪红
-         * （到点警示闪烁对色 UI_COL_RING_FLASH/DIM，非错误文本色） */
+        /* 7 段管：IDLE 显设定值（灰）/ RUN 显剩余三档紧迫色（惊艳包 B：>60s
+         * ACCENT / ≤60s WARN / ≤10s RING_FLASH 亮红 + 冒号快闪——快闪即 250ms
+         * 拍全速翻转，仅 ≤10s 启用；>10s 冒号 500ms 慢闪保秒针感）/ RING
+         * 00:00 闪红（到点警示闪烁对色 UI_COL_RING_FLASH/DIM，非错误文本色）。
+         * 段码色走 seg_clock_color 的同值短路，紧迫档切换只在翻转沿产生刷新 */
         if (KTC_ST_RUN == ln->st) {
+            uint32_t col;
+
+            if (ln->remain_s <= 10u) {
+                col = UI_COL_RING_FLASH;
+            } else if (ln->remain_s <= 60u) {
+                col = UI_COL_WARN;
+            } else {
+                col = UI_COL_ACCENT;
+            }
             seg_clock_show(&c->clk, (int)(ln->remain_s / 60u), (int)(ln->remain_s % 60u),
-                           blink);
-            seg_clock_color(&c->clk, UI_COL_ACCENT);
+                           (ln->remain_s <= 10u) ? blink : (0 != (s_tick & 0x3)));
+            seg_clock_color(&c->clk, col);
         } else if (KTC_ST_RING == ln->st) {
             seg_clock_show(&c->clk, 0, 0, blink);
             seg_clock_color(&c->clk, blink ? UI_COL_RING_FLASH : UI_COL_RING_DIM);
@@ -507,6 +537,10 @@ static void refresh(void)
             ui_ds_btn_set_text(c->btn_main, "知道了");
             ui_ds_btn_set_style(c->btn_main, UI_DS_BTN_SUCCESS);
         }
+
+        /* ±5 按钮位随状态换语义（惊艳包 B 场景闭环）：RING 态 dec 位变"再煮"
+         * （按原参数重启）、inc 位仍是"+5分"（从现在再计 5 分钟）；其余态恢复 */
+        ui_ds_btn_set_text(c->btn_dec, (KTC_ST_RING == ln->st) ? "再煮" : "-5分");
 
         refresh_name_btn(i, lanes);
     }

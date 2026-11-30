@@ -81,6 +81,15 @@ bool weather_client_snapshot(WEATHER_DATA_T *out);
 const char *weather_code_desc(int code);
 
 /**
+ * @brief 天气代码 + 当前温度 -> 一句人话建议（床头闭环：时钟页建议行直显）
+ *
+ * 优先级：雨雪（出门动作明确）> 温度分档；温和天气返回空串（UI 隐藏该行）。
+ * 返回完整短句（如"今天有雨，记得带伞"），只读静态串，无需释放；
+ * 字表与 weather_code_desc 同源核对（GB2312 一级常用字 + 全角逗号）。
+ */
+const char *weather_daily_advice(int code, int temp);
+
+/**
  * @brief 数据代数号：每次成功刷新 +1；UI 对比发现变化才重绘
  */
 uint32_t weather_client_seq(void);

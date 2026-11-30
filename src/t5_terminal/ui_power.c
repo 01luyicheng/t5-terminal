@@ -107,6 +107,70 @@ static void __apply_brightness(uint8_t v)
     s_bright = v;
 }
 
+/* ---------- 背光渐变（v0.12.1 惊艳包 B）----------
+ * 三件套：AWAKE->DIM 沿渐暗 1200ms / DIM->OFF 沿渐暗 1200ms / 唤醒渐亮 250ms
+ * （lv_anim ease_inout，纯 PWM 写，零渲染成本）。动画只在 LVGL 线程启动与
+ * 推进；与睡眠盒渐亮闹钟（sleepbox 工作线程 1Hz 直调 set_bright_ext）的交互
+ * 约定：ext 直调路径置 s_bl_anim_kill 标志并立即写 PWM——动画 exec_cb 在下一
+ * 帧（30fps ≤33ms）见到标志自删让位，不会把 RAMP 刚写下的步进值又改回去；
+ * 若 ext 直调时无动画在跑，残留标志由 __apply_brightness_anim 入口处消费
+ * （下一条渐变正常启动，不被误杀）。RAMP 期本身被 hold 豁免冻结状态机，
+ * tick 不启动新渐变；触摸唤醒的 250ms 渐亮会被下一次 RAMP 直调（棘轮取 max，
+ * sleepbox 侧读 ui_power_brightness 即动画每帧更新的 s_bright）平滑接管，
+ * 两路亮度只会向上收敛、无回落闪烁。 */
+static volatile bool s_bl_anim_kill = false; /* ext 直调请求动画让位（跨线程置位，LVGL 线程消费） */
+static uint8_t s_bl_anim_to = 0xFF;          /* 进行中渐变的目标亮度（0xFF=无）：同目标重入不重启 */
+
+static void __bl_anim_ready_cb(lv_anim_t *a)
+{
+    (void)a;
+    s_bl_anim_to = 0xFF; /* 自然完成：清目标（被 lv_anim_del 删除时不触发，由重启方自行覆盖） */
+}
+
+static void __bl_anim_exec(void *var, int32_t v)
+{
+    if (s_bl_anim_kill) {
+        s_bl_anim_kill = false; /* ext 直调已接管亮度：动画自删 */
+        s_bl_anim_to = 0xFF;
+        lv_anim_del(var, __bl_anim_exec);
+        return;
+    }
+    if (v == s_bright) {
+        return;
+    }
+    disp_set_backlight((lv_display_t *)var, (uint8_t)v);
+    s_bright = (uint8_t)v;
+}
+
+/** 渐变到 v（仅 LVGL 线程）：从当前亮度出发 ease_inout；同目标渐变进行中就
+ * 不重启（__wake 在按压持续期每 30ms 一调——不挡会每拍重启、亮度永远差最后
+ * 一帧到不了 100%），换目标则旧渐变先删 */
+static void __apply_brightness_anim(uint8_t v, uint32_t ms)
+{
+    lv_anim_t a;
+
+    if (s_bl_anim_kill) {
+        s_bl_anim_kill = false; /* ext 直调后无动画在跑的残留标志：消费掉 */
+        s_bl_anim_to = 0xFF;
+    }
+    if (NULL == s_disp || v == s_bright) {
+        return; /* 目标即当前：不动画（按压持续期的常态短路） */
+    }
+    if (v == s_bl_anim_to) {
+        return; /* 同目标渐变进行中：不重启（按压 30ms 重入） */
+    }
+    s_bl_anim_to = v;
+    lv_anim_del(s_disp, __bl_anim_exec); /* 换目标：旧渐变让位新渐变 */
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, s_disp);
+    lv_anim_set_exec_cb(&a, __bl_anim_exec);
+    lv_anim_set_values(&a, (int32_t)s_bright, (int32_t)v);
+    lv_anim_set_time(&a, ms);
+    lv_anim_set_path_cb(&a, lv_anim_path_ease_in_out);
+    lv_anim_set_ready_cb(&a, __bl_anim_ready_cb);
+    lv_anim_start(&a);
+}
+
 static void __wake_poll_cb(lv_timer_t *t); /* 30ms 唤醒轮询，init 里注册（实现见 tick 段前） */
 
 static void __wake(const char *src, bool src_is_key)
@@ -133,7 +197,9 @@ static void __wake(const char *src, bool src_is_key)
     }
     s_state = UI_POWER_AWAKE;
     s_idle_s = 0;
-    __apply_brightness(UI_POWER_BRIGHT_FULL);
+    /* 唤醒渐亮 250ms（惊艳包 B，0->100 也走同一渐变）：OFF 沿误触吞除等
+     * 唤醒语义不受影响（只动亮度，不碰 indev） */
+    __apply_brightness_anim(UI_POWER_BRIGHT_FULL, 250);
 }
 
 /* ---------- 外部控制（v0.12 wave3b INTEGRATION §3：睡眠盒集成） ----------
@@ -149,6 +215,7 @@ void ui_power_request_off(void)
     }
     s_state = UI_POWER_OFF;
     s_idle_s = 0;
+    s_bl_anim_kill = true; /* 睡前息屏直调：可能在跑的渐暗/渐亮动画让位 */
     __apply_brightness(0);
     PR_NOTICE("PWR request off (extern)");
 }
@@ -158,6 +225,9 @@ void ui_power_set_bright_ext(uint8_t v)
     if (!s_inited) {
         return;
     }
+    /* 睡眠盒 RAMP 1Hz 步进 / 设置页亮度滑条直调：置让位标志后立即生效，
+     * 在跑的渐变动画下一帧自删（交互约定见 s_bl_anim_kill 注释） */
+    s_bl_anim_kill = true;
     __apply_brightness(v);
 }
 
@@ -423,11 +493,11 @@ void ui_power_tick(void)
 
     if (UI_POWER_AWAKE == s_state && s_idle_s >= limit_s) {
         s_state = UI_POWER_DIM;
-        __apply_brightness(UI_POWER_BRIGHT_DIM);
+        __apply_brightness_anim(UI_POWER_BRIGHT_DIM, 1200); /* DIM 缓降（惊艳包 B） */
         PR_NOTICE("PWR dim idle=%us bright=%u", (unsigned)s_idle_s, (unsigned)s_bright);
     } else if (UI_POWER_DIM == s_state && s_idle_s >= 2u * limit_s) {
         s_state = UI_POWER_OFF;
-        __apply_brightness(0);
+        __apply_brightness_anim(0, 1200); /* 息屏渐暗（惊艳包 B） */
         PR_NOTICE("PWR off idle=%us", (unsigned)s_idle_s);
     }
 

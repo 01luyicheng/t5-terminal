@@ -25,6 +25,18 @@
  *                      底层 PWM 连续可调，100 档即每 6s 一档的阶梯渐变）
  *   diff in [-600,0] → 响铃（先停白噪音；渐进音量：每 3 声升一档，35/65/100%）
  * 只用高位段随机数与单写者标量，无浮点；时间未同步（年 < 2024）不触发。
+ *
+ * 床头场景闭环（v0.12.1 增量，三点都在本文件数据层，UI 见 ui_sleep.c）：
+ * - 闹钟贪睡：响铃中 sleepbox_alarm_snooze() -> 停铃重进 RAMP，响铃目标临时
+ *   改写为 now+300s（diff 回 300 内走既有渐亮入口/到点回 RING），亮度从 0
+ *   重新爬；白噪音不恢复（__goto_ring 已 halt，贪睡不再 start）。次数不限，
+ *   到点再响可再贪睡；点"起床"停止即回 IDLE（布防等明天）。
+ * - 白噪音渐弱收尾：睡前模式剩 3 分钟起音量按剩余时间线性落 0（提交块内
+ *   逐样本插值，听感平滑），到点时已无声再 halt；手动停/闹钟打断不渐弱。
+ * - 睡前会话时长：睡前模式启动记 KV 起点（slp_sess_start，UTC posix），响铃
+ *   停止/手动结束/自然到点三个停点结算"白噪音开了多久"（posix 差，跨午夜
+ *   天然正确）；时间未同步/无起点不出数。KV 仅留痕，跨重启会话不恢复
+ *   （断电段不该算进白噪音时长，诚实原则）。
  */
 
 #include "sleepbox.h"
@@ -72,6 +84,8 @@ static const uint32_t RING_GAIN[SLP_RING_GAIN_N] = {35, 65, 100};
 #define SLP_RING_PERIOD_MS 2200  /* 响铃间隔 */
 #define SLP_RAMP_S         600   /* 渐亮窗口 10 分钟 */
 #define SLP_ALARM_TICK_MS  100   /* 闹钟秒差检查周期（抓 diff==0 的实时秒沿） */
+#define SLP_SNOOZE_S       300   /* 贪睡间隔：再睡 5 分钟后重进渐亮 */
+#define SLP_FADEOUT_S      180   /* 白噪音渐弱收尾窗口：睡前模式剩 3 分钟起落音量 */
 
 /* KV 键 */
 #define KV_SLP_ALARM_EN  "slp_alarm_en"
@@ -80,6 +94,7 @@ static const uint32_t RING_GAIN[SLP_RING_GAIN_N] = {35, 65, 100};
 #define KV_SLP_TZ        "slp_tz"
 #define KV_SLP_VOL       "slp_vol"
 #define KV_SLP_NOISE     "slp_noise"
+#define KV_SLP_SESS      "slp_sess_start" /* 睡前会话起点（UTC posix，仅留痕） */
 
 /* 默认时区：北京东八区（INTEGRATION.md 说明可换 weather_client 的 utc_off_sec） */
 #define SLP_DEFAULT_TZ   28800
@@ -174,6 +189,19 @@ static int32_t s_tz_off = SLP_DEFAULT_TZ;
  * 防"响铃停止后 diff 仍在 [-600,600] 窗口内再次触发" */
 static bool s_armed = true;
 
+/* 贪睡（床头闭环）：s_snooze_on 快照读（volatile 字节读原子），target 仅工作
+ * 线程访问（__tick 与请求消化同线程，无竞争） */
+static volatile bool s_snooze_on = false;
+static int32_t s_snooze_target_s = -1;   /* 贪睡目标本地当日秒（now+300 折回当日） */
+
+/* 睡前会话时长（床头闭环）：起点 = 睡前模式真正启动的消化时刻（posix，KV
+ * 留痕）；active=true 表示"会话在跑且未到停点"，三个停点（响铃停止/手动
+ * 结束/自然到点）结算一次。结果给"起床啦"弹层显示（诚实口径：白噪音时长） */
+static volatile bool s_sess_active = false;
+static volatile bool s_sess_valid = false;
+static volatile uint32_t s_sess_min = 0;
+static int64_t s_sess_start = 0;         /* 起点 UTC posix（0=无；仅工作线程写） */
+
 /* ---------- 请求标志（UI 单写，线程单读消化，volatile 字节写原子） ---------- */
 
 static volatile bool s_req_noise_start = false;
@@ -189,6 +217,7 @@ static volatile uint32_t s_req_sleep_min = 30;
 static volatile bool s_req_sleep_cont = false;
 static volatile bool s_req_sleep_end = false;
 static volatile bool s_req_alarm_stop = false;
+static volatile bool s_req_alarm_snooze = false; /* 贪睡（RING 态受理：停铃重进 RAMP） */
 
 static THREAD_HANDLE s_thrd = NULL;
 static volatile bool s_inited = false;
@@ -367,20 +396,49 @@ static void __noise_fill(SLP_NOISE_TYPE_E type)
 /**
  * @brief 提交前处理：音量档缩放 + 头尾 24ms 淡入淡出（防爆音/掩送播间隙），
  *        int32 中间量 + 16bit 钳制
+ *
+ * gain0 -> gain1 块内线性插值（床头闭环渐弱收尾）：固定音量传同值走原路径
+ * （无逐样本除法），渐弱时逐样本从 gain0 滑到 gain1，与下一块头增益连续，
+ * 听感为 100ms 级平滑落音量。溢出安全：gain 定点 16.16 递推（步进预计算，
+ * 循环内无除法），gain<=100，pcm*gain*fade <= 32767*100*256 < 2^31。
  */
-static void __chunk_finish(uint32_t gain_pct)
+static void __chunk_finish(uint32_t gain0_pct, uint32_t gain1_pct)
 {
     int16_t *pcm = (int16_t *)s_chunk;
 
-    for (uint32_t i = 0; i < SLP_CHUNK_SAMPLES; i++) {
-        uint32_t fade = 256;
+    if (gain0_pct == gain1_pct) {
+        for (uint32_t i = 0; i < SLP_CHUNK_SAMPLES; i++) {
+            uint32_t fade = 256;
 
-        if (i < SLP_FADE_N) {
-            fade = i * 256 / SLP_FADE_N;
-        } else if (i + SLP_FADE_N > SLP_CHUNK_SAMPLES) {
-            fade = (SLP_CHUNK_SAMPLES - i) * 256 / SLP_FADE_N;
+            if (i < SLP_FADE_N) {
+                fade = i * 256 / SLP_FADE_N;
+            } else if (i + SLP_FADE_N > SLP_CHUNK_SAMPLES) {
+                fade = (SLP_CHUNK_SAMPLES - i) * 256 / SLP_FADE_N;
+            }
+            pcm[i] = (int16_t)__clamp16((int32_t)pcm[i] * (int32_t)gain0_pct * (int32_t)fade / (100 * 256));
         }
-        pcm[i] = (int16_t)__clamp16((int32_t)pcm[i] * (int32_t)gain_pct * (int32_t)fade / (100 * 256));
+        return;
+    }
+
+    /* 插值路径：g_fx 单位 1/65536 gain，步进 = (g1-g0)<<16/(N-1) 预计算；
+     * 末样本累计舍入 <1%（无感），gain 上限 100 与单参路径同钳制域 */
+    {
+        int32_t step = ((int32_t)gain1_pct - (int32_t)gain0_pct) * 65536 /
+                       (int32_t)(SLP_CHUNK_SAMPLES - 1);
+        int32_t g_fx = (int32_t)gain0_pct * 65536;
+
+        for (uint32_t i = 0; i < SLP_CHUNK_SAMPLES; i++) {
+            uint32_t fade = 256;
+            uint32_t gain = (uint32_t)(g_fx >> 16);
+
+            if (i < SLP_FADE_N) {
+                fade = i * 256 / SLP_FADE_N;
+            } else if (i + SLP_FADE_N > SLP_CHUNK_SAMPLES) {
+                fade = (SLP_CHUNK_SAMPLES - i) * 256 / SLP_FADE_N;
+            }
+            pcm[i] = (int16_t)__clamp16((int32_t)pcm[i] * (int32_t)gain * (int32_t)fade / (100 * 256));
+            g_fx += step;
+        }
     }
 }
 
@@ -512,10 +570,23 @@ static int32_t __local_day_s(void)
     return (int32_t)(t % 86400); /* 对过时后 posix > 2024 年，t 恒正，取模安全 */
 }
 
+/* UTC posix 有效性（同上判据，睡前会话起点/结算用）：未对时返回 false */
+static bool __posix_ok(TIME_T t)
+{
+    POSIX_TM_S tm;
+
+    return (NULL != tal_time_gmtime_r(&t, &tm) && tm.tm_year + 1900 >= 2024);
+}
+
 static void __goto_ring(void)
 {
     /* 闹钟优先：白噪音从响铃起永久停止（醒来不再需要助眠声） */
     __noise_halt();
+
+    /* 贪睡链到此为止：本次响铃（首响或贪睡到点）恢复原闹钟语义，下次贪睡
+     * 由 RING 态的请求重新布目标 */
+    s_snooze_on = false;
+    s_snooze_target_s = -1;
 
     s_ring_done = 0;
     s_next_ring_ms = 0; /* 立即响第一声 */
@@ -530,6 +601,44 @@ static void __goto_ring(void)
     PR_NOTICE("SLP alarm ring (progressive volume)");
 }
 
+/* ---------- 睡前会话结算（线程内，床头闭环） ---------- */
+
+/**
+ * @brief 结算"白噪音开了多久"：起点（睡前模式启动）到本刻，posix 差跨午夜
+ *        天然正确。三个停点调用：响铃被停 / 手动结束 / 自然到点。
+ *
+ * 诚实口径：这是"白噪音开了多久"不是生理睡眠（弹层文案照此写）；会话早已
+ * 自然结束（active=false）时保留上次结果——响铃停止不重算拉长；时间未同步
+ * /无起点/时钟回拨不出数（valid=false，弹层不显示该行）。
+ * KV slp_sess_start 仅留痕（断电可查），跨重启会话不恢复：重启后内存
+ * active=false，断电段不会被算进任何一次时长。
+ */
+static void __sess_close(void)
+{
+    TIME_T now;
+
+    if (!s_sess_active) {
+        return;
+    }
+    s_sess_active = false;
+
+    now = tal_time_get_posix();
+    if (!__posix_ok(now) || s_sess_start <= 0 || (int64_t)now < s_sess_start) {
+        return; /* 时钟异常：本次不出数（起点留到下会话覆盖） */
+    }
+    s_sess_min = (uint32_t)(((int64_t)now - s_sess_start) / 60);
+    if (s_sess_min == 0 || s_sess_min > 24u * 60u) {
+        /* 合理性钳制（P2-1）：未对时/时钟回拨/跨午夜错值会得到 0 或超大分钟，
+         * 视为无效——诚实口径"未对时/无会话不显示"，不显示异常数字（弹层按
+         * sess_valid=false 隐藏时长行）。valid 保持 false 不置位 */
+        s_sess_valid = false;
+        PR_NOTICE("SLP session duration out of range (%u min), hidden", (unsigned)s_sess_min);
+        return;
+    }
+    s_sess_valid = true;
+    PR_NOTICE("SLP session closed: %u min", (unsigned)s_sess_min);
+}
+
 /* ---------- 状态机 tick（仅工作线程） ---------- */
 
 static void __tick_1s(void)
@@ -540,10 +649,12 @@ static void __tick_1s(void)
             s_sleep_remain_s--;
         }
         if (0 == s_sleep_remain_s) {
-            /* 自然到点：停音、保持息屏（request_off），不亮屏 */
+            /* 自然到点：停音、保持息屏（request_off），不亮屏。
+             * 渐弱已在前 3 分钟把音量落到 0（见 __noise_feed），此处无声收尾 */
             __noise_halt();
             ui_power_request_off();
             s_st = SLP_ST_IDLE;
+            __sess_close(); /* 床头闭环：自然睡满也算一次会话时长 */
             PR_NOTICE("SLP sleep session done, screen kept off");
         }
     }
@@ -585,7 +696,12 @@ static void __tick(uint32_t now)
         if (local_s < 0 || !s_alarm_en) {
             diff = -1;
         } else {
-            diff = alarm_s - local_s;
+            /* 贪睡中（床头闭环）：响铃目标临时改写为贪睡点——diff 回 300 内
+             * 自动走既有渐亮入口/到点 __goto_ring/负窗撤防全套调度，原闹钟
+             * 时间被顶替到 __goto_ring 清贪睡为止 */
+            int32_t eff_s = s_snooze_on ? s_snooze_target_s : alarm_s;
+
+            diff = eff_s - local_s;
             if (diff < 0) {
                 diff += 86400;
             }
@@ -674,7 +790,24 @@ static void __noise_feed(void)
 
     /* 现场生成原始幅度 -> 音量缩放+淡入淡出 -> 提交（同步 memcpy，返回即可再填） */
     __noise_fill(s_noise_type);
-    __chunk_finish(VOL_GAIN[s_vol]);
+    {
+        /* 渐弱收尾（床头闭环）：睡前模式剩 3 分钟起按剩余时间线性落 0——
+         * g0=本块起点增益、g1=块尾（4s 后的剩余），块内逐样本插值 + 块间
+         * 无缝衔接，100ms 拍级听感平滑；到点（remain==0）时已无声再 halt。
+         * 手动停（noise_stop/sleep_end）与闹钟打断（__goto_ring）走
+         * __noise_halt 立即停，不渐弱 */
+        uint32_t base = VOL_GAIN[s_vol];
+        uint32_t g0 = base;
+        uint32_t g1 = base;
+
+        if (SLP_ST_SLEEP == s_st && s_sleep_remain_s < SLP_FADEOUT_S) {
+            uint32_t r = s_sleep_remain_s;
+
+            g0 = base * r / SLP_FADEOUT_S;
+            g1 = (r > SLP_CHUNK_SEC) ? base * (r - SLP_CHUNK_SEC) / SLP_FADEOUT_S : 0;
+        }
+        __chunk_finish(g0, g1);
+    }
 
     if (OPRT_OK != audio_app_play_extern(s_chunk, SLP_CHUNK_BYTES)) {
         /* PLAYING 竞态窗口（播放线程退出当前帧）或参数错：下一拍重试 */
@@ -735,6 +868,19 @@ static void __slp_thread(void *arg)
                 s_noise_blocked = false;
                 ui_power_request_off(); /* 立即息屏（ui_power 补丁） */
                 s_st = SLP_ST_SLEEP;
+                /* 睡前会话起点（床头闭环）：时间可信才记（KV 留痕 + 内存结算
+                 * 用）。KV 写放线程侧消化点——UI 置标志早至多 100ms，且 RING
+                 * 拒收时不会误记；tal_kv 内部有锁，与其他线程写 KV 并发安全 */
+                {
+                    TIME_T now = tal_time_get_posix();
+
+                    if (__posix_ok(now)) {
+                        s_sess_start = (int64_t)now;
+                        s_sess_active = true;
+                        s_sess_valid = false; /* 新会话：旧结果作废，停点重算 */
+                        __kv_save_u32(KV_SLP_SESS, (int32_t)now);
+                    }
+                }
                 PR_NOTICE("SLP sleep start %u min", (unsigned)s_req_sleep_min);
             }
         }
@@ -752,6 +898,7 @@ static void __slp_thread(void *arg)
                 __noise_halt();
                 s_sleep_remain_s = 0;
                 s_st = SLP_ST_IDLE;
+                __sess_close(); /* 床头闭环：手动结束结算时长 */
                 if (was_ramp) {
                     /* 用户在渐亮中手动结束：亮度交还状态机（同 abort 路径，
                      * 此路径没有触摸事件，tick 还被 hold 按着，必须显式还） */
@@ -768,7 +915,48 @@ static void __slp_thread(void *arg)
                 }
                 s_st = SLP_ST_IDLE;
                 s_ring_done = 0;
+                __sess_close(); /* 床头闭环："起床"停止结算时长（会话早自然结束
+                                 * 则保留原结果，见 __sess_close 注释） */
                 PR_NOTICE("SLP alarm stopped");
+            }
+        }
+        if (s_req_alarm_snooze) {
+            s_req_alarm_snooze = false;
+            if (SLP_ST_ALARM_RING == s_st) {
+                int32_t local_s = __local_day_s();
+
+                if (AUDIO_APP_PLAYING == audio_app_state()) {
+                    (void)audio_app_stop_play(); /* 掐掉正在响的一声 */
+                }
+                if (local_s < 0) {
+                    /* 时间丢失（极端）：退化为普通停止，不贪睡 */
+                    s_st = SLP_ST_IDLE;
+                    s_ring_done = 0;
+                    PR_WARN("SLP snooze fallback to stop (time unsynced)");
+                } else {
+                    /* 贪睡 = 停铃后重进渐亮：响铃目标改写 now+5min（diff 回 300
+                     * 内走既有入口，到点 diff<=0 走 __goto_ring 需要布防）。
+                     * 亮度从 0 重新爬——响铃期 active 豁免拉满的 100 先压回 0，
+                     * 否则棘轮锁顶、5 分钟渐亮失效；白噪音不恢复（__goto_ring
+                     * 已 halt，保持安静到下次渐亮）。
+                     * P1：必须先压 0（ui_power_set_bright_ext 立即写 PWM + 置
+                     * kill 让在跑动画让位）再置 RAMP，下一拍 __tick_1s 才从
+                     * s_ramp0=0 重新起渐亮，与 ui_sleep 点按"再睡 5 分钟"路径
+                     * 行为对齐 */
+                    s_st = SLP_ST_ALARM_RAMP;
+                    s_armed = true;
+                    s_snooze_on = true;
+                    s_snooze_target_s = local_s + SLP_SNOOZE_S;
+                    if (s_snooze_target_s >= 86400) {
+                        s_snooze_target_s -= 86400; /* 跨午夜折回当日秒 */
+                    }
+                    s_ramp0 = 0;
+                    s_ramp_elapsed = 0;
+                    s_ring_done = 0;
+                    s_sleep_remain_s = 0;
+                    ui_power_set_bright_ext(0);
+                    PR_NOTICE("SLP snooze: re-ramp from 0%%, + %d s", SLP_SNOOZE_S);
+                }
             }
         }
 
@@ -983,6 +1171,11 @@ void sleepbox_alarm_stop(void)
     s_req_alarm_stop = true;
 }
 
+void sleepbox_alarm_snooze(void)
+{
+    s_req_alarm_snooze = true; /* 仅 RING 态受理（线程侧门控），次数不限 */
+}
+
 bool sleepbox_status(SLP_STATUS_T *out)
 {
     if (NULL == out || NULL == s_lock) {
@@ -1003,6 +1196,9 @@ bool sleepbox_status(SLP_STATUS_T *out)
     out->alarm_m = s_alarm_m;
     out->time_ok = s_time_ok;
     out->alarm_in_s = (s_alarm_diff > 0) ? (uint32_t)s_alarm_diff : 0;
+    out->snooze = s_snooze_on;
+    out->sess_valid = s_sess_valid;
+    out->sess_min = s_sess_min;
     tal_mutex_unlock(s_lock);
 
     return true;

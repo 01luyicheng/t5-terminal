@@ -51,6 +51,10 @@
 #define UI_COL_ALARM_BG   0x450a0a /* 闹钟响铃弹层满幅底：暗红（睡眠盒"起床啦"层） */
 #define UI_COL_ALARM_TEXT 0xfca5a5 /* 闹钟响铃弹层大字：亮红（与底成对取值） */
 
+/* 夜间暗色（床头场景：时钟页 DIM 态的压暗显示——半夜看时间不刺眼） */
+#define UI_COL_NIGHT 0x9a3412 /* 暗琥珀（orange-800 暗阶）：DIM 态大字/日期/温度；
+                                * 恢复色用既有 TEXT_HI/TEXT_LO，不成对单用 */
+
 /* 交互态 */
 #define UI_COL_PRESSED   0x4b5f7d /* 按下态：所有可点对象 LV_STATE_PRESSED 统一底
                                    * （settings btn_new / ta 聚焦边沿用现值） */

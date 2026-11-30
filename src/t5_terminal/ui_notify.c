@@ -55,6 +55,18 @@ static lv_obj_t *s_ev_text = NULL; /* 短文本（lv_font_cjk_16） */
 
 static bool s_showing = false;  /* 事件区正在显示 */
 static uint32_t s_shown_ms = 0; /* 本次显示起始时刻 */
+
+/* ALARM/RING 前台抢占门控：RING/ALARM 触发时若用户正在实时采集页（相机/录像，
+ * UI_APP_ID_MEDIA），强转会打断采集并可能丢已录数据——此时只亮屏 + 事件区提示，
+ * 不强切前台，把目标 app_id 记在这里；采集页退出后（本函数后续每拍检测到前台已非
+ * 采集类）再补一次 launch。非采集类页面维持原强抢行为。恒 -1 = 无待补发 */
+static int s_deferred_app = -1;
+
+/* 实时采集类前台判定：媒体页同时承载相机录像与录音采集，强转即中断采集。 */
+static bool __is_capture_foreground(void)
+{
+    return UI_APP_ID_MEDIA == ui_app_current_app();
+}
 /* 防重入说明：每条事件只在代数号变化的那一拍消费一次（s_seq_seen 记账），
  * 亮屏+弹回不会逐拍重复；post 侧规矩是只在状态翻转沿 post（见头文件） */
 
@@ -234,23 +246,39 @@ void ui_notify_tick(void)
             lv_obj_set_style_text_color(s_ev_icon, lv_color_hex(__ev_color(snap.type)), 0);
             lv_label_set_text(s_ev_text, fit);
             lv_obj_set_style_text_color(s_ev_text, lv_color_hex(__ev_color(snap.type)), 0);
-            /* 复显：先删上轮淡出动画（300ms 淡出窗口内新事件到达时，动画会把
-             * opa 压回 TRANSP 导致复显失败——边界见 wave 1 自查），再恢复不透明 */
+            /* 复显（惊艳包 B 微动效）：先删上轮淡出动画（300ms 淡出窗口内新
+             * 事件到达时，动画会把 opa 压回 TRANSP 导致复显失败——边界见
+             * wave 1 自查），再 200ms 淡入（fade_in 结束停在不透明；删除时机
+             * 总在重挂之前，不会残留半透明） */
             lv_anim_del(s_ev_box, NULL);
-            lv_obj_set_style_opa(s_ev_box, LV_OPA_COVER, 0);
             lv_obj_clear_flag(s_ev_box, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_fade_in(s_ev_box, 200, 0);
             s_showing = true;
             s_shown_ms = now;
 
-            /* 响铃/闹钟类：亮屏 + 弹回对应页（只在本拍执行一次）。
+            /* 响铃/闹钟类：亮屏 + （非采集页时）弹回对应页。只在本拍执行一次。
              * ui_power_activity 文档要求 LVGL 线程——心跳是 lv_timer 回调，
              * 合法；ui_app_launch 未建页时 ensure_built 也在本线程（与启动器
-             * 格子点按同路径）。app_id 越界跳过（防御，post 侧已约束来源） */
+             * 格子点按同路径）。app_id 越界跳过（防御，post 侧已约束来源）。
+             *
+             * 抢占门控（v0.12.1 性能批 P2）：若前台正处实时采集类页面（相机/录像，
+             * UI_APP_ID_MEDIA），强转会打断采集丢数据——此时只亮屏 + 事件区提示，
+             * 把目标 app_id 记入 s_deferred_app，待采集页退出后（下方每拍检测）
+             * 再补发一次 launch。非采集类前台维持原强抢行为。
+             * ui_power_activity 始终生效（亮屏不门控）。 */
             if ((UI_NOTIFY_RING == (ui_notify_type_t)snap.type ||
                  UI_NOTIFY_ALARM == (ui_notify_type_t)snap.type) &&
                 snap.app_id >= 0 && snap.app_id < UI_APP_ID_COUNT) {
                 ui_power_activity();
-                (void)ui_app_launch(snap.app_id);
+                if (__is_capture_foreground()) {
+                    /* 采集页在前：记待补发，本次不强切（事件区提示照常显示） */
+                    s_deferred_app = snap.app_id;
+                    PR_DEBUG("ui_notify: RING/ALARM deferred (capture fg), app=%d",
+                             snap.app_id);
+                } else {
+                    (void)ui_app_launch(snap.app_id);
+                    s_deferred_app = -1; /* 已直接弹回，清掉可能残留的待补发 */
+                }
             }
         }
     }
@@ -260,5 +288,17 @@ void ui_notify_tick(void)
     if (s_showing && now - s_shown_ms >= UI_NOTIFY_SHOW_MS) {
         s_showing = false;
         lv_obj_fade_out(s_ev_box, 300, 0);
+    }
+
+    /* 采集页退出后的补发门控（v0.12.1 性能批 P2）：RING/ALARM 到点时用户正在
+     * 采集页，本次只提示不强切（见上）。此后每拍检测：前台已非采集类且仍有待
+     * 补发目标，则补一次 launch 并清账。仅在待补发时动作，无 pending 时零开销。
+     * 心跳是 LVGL 线程，ui_app_launch 合法 */
+    if (s_deferred_app >= 0 && !__is_capture_foreground()) {
+        int app = s_deferred_app;
+
+        s_deferred_app = -1;
+        (void)ui_app_launch(app);
+        PR_DEBUG("ui_notify: deferred RING/ALARM launch fired, app=%d", app);
     }
 }

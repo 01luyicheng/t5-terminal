@@ -41,6 +41,18 @@ void ui_settings_set_target(const SSH_CFG_T *cfg);
  */
 lv_obj_t *ui_settings_selftest_ta(void);
 
+/**
+ * @brief 全局铃声音量三档系数（v0.12.1 惊艳包 B）：安静 30% / 标准 70% / 最大 100%
+ *
+ * KV `bell_vol`（0/1/2，默认标准）。消费点：kitchen/pomo 到点铃与
+ * family_note 录完提示音经 audio_app_play_extern_vol 提交时取本系数；
+ * 白噪音（sleepbox 自有三档）与备忘录回放不消费。任意线程可调
+ * （pomo 工作线程在响铃拍调用）：首次调用 lazy 读 KV 并缓存，此后读内存；
+ * 与配置页改档的并发最坏慢一拍生效（单字节读写，无锁，无撕裂风险）。
+ * @return 30 / 70 / 100（百分比）
+ */
+uint32_t ui_settings_bell_gain_pct(void);
+
 #ifdef __cplusplus
 }
 #endif

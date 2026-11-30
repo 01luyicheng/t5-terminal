@@ -317,7 +317,8 @@ void fs_app_start_watch(void)
     s_watch_started = true;
 
     memset(&cfg, 0, sizeof(cfg));
-    cfg.stackDepth = 2048;
+    cfg.stackDepth = 4096; /* 2KB→4KB：日志有 fs_watch 栈 overflow 风险；本线程
+                              * 已 psram_mode=1 跑在 PSRAM 栈上，翻倍不挤内部 SRAM */
     cfg.priority = THREAD_PRIO_3;
     cfg.thrdname = "fs_tf_retry";
     cfg.psram_mode = 1;

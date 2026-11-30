@@ -15,6 +15,10 @@
 #define KBD_H 196 /* 波 2b：188→196（键帽 34→36：5*36 + 4*2 行距 + 上下 pad 8） */
 #define KEY_H 36  /* 波 2b：34→36（触控豁免密度带内取上限，见 ui_theme.h 注释） */
 
+/* 惊艳包 B：滑入/滑出动画的绝对 y 口径（480 屏，键盘顶 284=480-196）。
+ * create 起 s_kbd 改绝对定位（弃 BOTTOM_MID align），set_y 全程绝对值 */
+#define KBD_TOP_Y (480 - KBD_H)
+
 static lv_obj_t *s_kbd = NULL;
 static lv_obj_t *s_ta = NULL;
 static UI_KBD_RAW_CB s_raw_cb = NULL; /* 非 NULL 表示原始回调模式（TERM 页用） */
@@ -273,7 +277,9 @@ void ui_kbd_create(void)
 
     lv_obj_remove_style_all(s_kbd);
     lv_obj_set_size(s_kbd, 320, KBD_H);
-    lv_obj_align(s_kbd, LV_ALIGN_BOTTOM_MID, 0, 0);
+    /* 绝对定位待命在屏底外（滑入起点；弃 BOTTOM_MID align——align 与
+     * 动画 set_y 混用会把 y_ofs 叠加到 align 基准上，统一绝对 y 口径） */
+    lv_obj_set_pos(s_kbd, 0, 480);
     lv_obj_set_style_bg_color(s_kbd, lv_color_hex(UI_COL_KBD_BG), 0);
     lv_obj_set_style_bg_opa(s_kbd, LV_OPA_COVER, 0);
     lv_obj_set_style_pad_all(s_kbd, 4, 0);
@@ -285,21 +291,73 @@ void ui_kbd_create(void)
     rebuild_async(NULL);
 }
 
+/* 键盘 y 动画（惊艳包 B）：320x196 全键盘重绘，180ms@30fps≈5 帧可扛；
+ * 实测掉帧把两处 180/150 降 120/100 */
+static void kbd_y_anim_cb(void *var, int32_t v)
+{
+    lv_obj_set_y((lv_obj_t *)var, v);
+}
+
+static void kbd_hide_ready_cb(lv_anim_t *a)
+{
+    (void)a;
+    if (NULL != s_kbd) {
+        lv_obj_add_flag(s_kbd, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
 void ui_kbd_show(void)
 {
+    lv_anim_t a;
+    int32_t y0;
+
     if (s_kbd == NULL) {
         return;
     }
     lv_obj_remove_flag(s_kbd, LV_OBJ_FLAG_HIDDEN);
     lv_obj_move_foreground(s_kbd);
+    y0 = lv_obj_get_y(s_kbd);
+    if (y0 <= KBD_TOP_Y) {
+        return; /* 已在屏内终点：不重播（同页 bind 第二个输入框不闪） */
+    }
+    /* 滑入 180ms ease_out；滑出中途再唤起（y>284）从当前 y 起步接续 */
+    lv_anim_del(s_kbd, kbd_y_anim_cb);
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, s_kbd);
+    lv_anim_set_exec_cb(&a, kbd_y_anim_cb);
+    lv_anim_set_values(&a, y0, KBD_TOP_Y);
+    lv_anim_set_time(&a, 180);
+    lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
+    lv_anim_start(&a);
 }
 
 void ui_kbd_hide(void)
 {
+    lv_anim_t a;
+    int32_t y0;
+
     if (s_kbd == NULL) {
         return;
     }
-    lv_obj_add_flag(s_kbd, LV_OBJ_FLAG_HIDDEN);
+    if (lv_obj_has_flag(s_kbd, LV_OBJ_FLAG_HIDDEN)) {
+        return;
+    }
+    /* 滑出 150ms ease_in，到底再挂 HIDDEN（ready_cb 只在自然完成时跑；
+     * 中途 show 会 lv_anim_del 掉滑出动画，HIDDEN 不会被误加） */
+    lv_anim_del(s_kbd, kbd_y_anim_cb);
+    y0 = lv_obj_get_y(s_kbd);
+    if (y0 >= 480) {
+        lv_obj_add_flag(s_kbd, LV_OBJ_FLAG_HIDDEN);
+        return; /* 已在屏外（边界防御）：直接藏 */
+    }
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, s_kbd);
+    lv_anim_set_exec_cb(&a, kbd_y_anim_cb);
+    lv_anim_set_values(&a, y0, 480);
+    lv_anim_set_time(&a, 150);
+    lv_anim_set_path_cb(&a, lv_anim_path_ease_in);
+    lv_anim_set_ready_cb(&a, kbd_hide_ready_cb);
+    lv_anim_start(&a);
 }
 
 bool ui_kbd_is_visible(void)

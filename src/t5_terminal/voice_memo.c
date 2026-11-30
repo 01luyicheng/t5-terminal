@@ -37,6 +37,11 @@
  * 全部走 s_dir */
 static char s_dir[40] = VOICE_MEMO_DIR;
 
+/* v0.12.1（惊艳包 B，留言人标识）：文件名前缀（b_=爸爸 / m_=妈妈 / w_=我）。
+ * 留言机录音前由 ui_note 设 KV 记忆的最后选择；默认空串=旧行为（备忘录/
+ * 导入不带前缀）。仅 LVGL 线程设置（录音前），rec_stop_save 单线程使用 */
+static char s_pfx[4] = "";
+
 #define MEMO_WAV_HEAD_LEN     44
 #define MEMO_NAME_MAX         32
 #define MEMO_MS_PER_BYTE      32 /* 16000 Hz * 16bit * mono = 32 字节/毫秒 */
@@ -396,10 +401,13 @@ int voice_memo_dir_set(const char *dir)
 
     /* 换目录三件事：停回放 + 装载缓存失效（防"family/ 的 boot001"命中
      * "memo/ 的 boot001"旧 PCM）+ s_inited 复位（下一次 voice_memo_init
-     * 为新目录重建）。s_pcm 缓冲不释放：换目录复用同一块装载内存 */
+     * 为新目录重建）+ 留言人前缀复位（防留言机设的 b_/m_/w_ 残留到备忘录
+     * 录音；ui_memo on_show 的 dir_set(memo/) 切换即达此处）。s_pcm 缓冲不
+     * 释放：换目录复用同一块装载内存 */
     voice_memo_play_stop();
     s_play_name[0] = '\0';
     s_play_loaded = 0;
+    s_pfx[0] = '\0';
     snprintf(s_dir, sizeof(s_dir), "%s", dir);
     s_inited = false;
     PR_NOTICE("memo dir switched: %s", s_dir);
@@ -576,29 +584,51 @@ void voice_memo_next_name(char *out, size_t n)
 {
     POSIX_TM_S tm;
     TIME_T posix = tal_time_get_posix();
-    char base[24];
+    char base[32];
 
     memset(&tm, 0, sizeof(tm));
     if (NULL != tal_time_gmtime_r(&posix, &tm) && tm.tm_year + 1900 >= 2024) {
-        snprintf(base, sizeof(base), "%04d%02d%02d_%02d%02d%02d", tm.tm_year + 1900,
+        snprintf(base, sizeof(base), "%s%04d%02d%02d_%02d%02d%02d", s_pfx, tm.tm_year + 1900,
                  tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
     } else {
         /* 设备无 RTC 电池且未联网对时：系统时间不可信（见 FINAL_FORM.md §7.1）。
-         * 用开机内递增序号 + 存在性探测，重启后也不会覆盖旧文件 */
+         * 用开机内递增序号 + 存在性探测，重启后也不会覆盖旧文件。
+         * 前缀同样生效（b_boot001.wav） */
         uint32_t seq = 1;
-        char probe[24];
+        char probe[32];
 
         while (seq < 1000) {
-            snprintf(probe, sizeof(probe), "boot%03u.wav", (unsigned)seq);
+            snprintf(probe, sizeof(probe), "%sboot%03u.wav", s_pfx, (unsigned)seq);
             if (!__memo_name_exist(probe)) {
                 break;
             }
             seq++;
         }
-        snprintf(base, sizeof(base), "boot%03u", (unsigned)seq);
+        snprintf(base, sizeof(base), "%sboot%03u", s_pfx, (unsigned)seq);
     }
 
     __memo_unique_name(base, out, n);
+}
+
+int voice_memo_pfx_set(const char *pfx)
+{
+    if (NULL == pfx || '\0' == pfx[0]) {
+        s_pfx[0] = '\0'; /* 清空（备忘录/导入路径） */
+        return OPRT_OK;
+    }
+    if (pfx[0] != 'b' && pfx[0] != 'm' && pfx[0] != 'w') {
+        return OPRT_INVALID_PARM; /* 只接受三种留言人前缀 */
+    }
+    if (pfx[1] != '_' || pfx[2] != '\0') {
+        return OPRT_INVALID_PARM;
+    }
+    snprintf(s_pfx, sizeof(s_pfx), "%s", pfx);
+    return OPRT_OK;
+}
+
+const char *voice_memo_pfx(void)
+{
+    return s_pfx;
 }
 
 int voice_memo_import_from_root(const char *root_name)

@@ -92,6 +92,43 @@ static bool s_blink = false;
 static uint32_t s_tick = 0;
 static lv_timer_t *s_timer = NULL;   /* G8：刷新定时器句柄，destroy 时删除 */
 static POMO_PHASE_E s_seg_color_phase = (POMO_PHASE_E)-1;
+static POMO_ST_E s_prev_st = POMO_ST_IDLE; /* RING 进入沿检测（overlay 双闪用） */
+static bool s_ring_flash = false; /* RING 双闪动画进行中：blink 分支不写 opa */
+
+/* ---------- overlay 完成双闪（惊艳包 B：原 RING 只 opa 10% 一闪太弱） ---------- */
+
+static void overlay_flash_opa_cb(void *var, int32_t v)
+{
+    lv_obj_set_style_bg_opa((lv_obj_t *)var, (lv_opa_t)v, 0);
+}
+
+static void overlay_flash_ready_cb(lv_anim_t *a)
+{
+    (void)a;
+    s_ring_flash = false;
+}
+
+/** RING 进入沿调用：overlay（PRIMARY 底）opa 0→60%→0 往返 2 次，共 600ms。
+ * 结束后交还 RING 态既有的 250ms 10% 慢闪（refresh 的 blink 分支） */
+static void overlay_ring_flash(void)
+{
+    lv_anim_t a;
+
+    if (NULL == s_overlay) {
+        return;
+    }
+    s_ring_flash = true;
+    lv_anim_del(s_overlay, overlay_flash_opa_cb);
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, s_overlay);
+    lv_anim_set_exec_cb(&a, overlay_flash_opa_cb);
+    lv_anim_set_values(&a, LV_OPA_TRANSP, LV_OPA_60);
+    lv_anim_set_time(&a, 150);
+    lv_anim_set_playback_time(&a, 150);
+    lv_anim_set_repeat_count(&a, 2); /* 去回 2 轮 = 闪 2 次 */
+    lv_anim_set_ready_cb(&a, overlay_flash_ready_cb);
+    lv_anim_start(&a);
+}
 
 /* 语义行动态文案缓冲（ui_ds_status_line_set 是引用语义，弹刷新窗口期须持久） */
 static char s_st_buf[64];    /* 顶行状态 */
@@ -295,11 +332,21 @@ static void refresh(const POMO_STATUS_T *st)
     }
 
     /* 整页 overlay：空闲与 RING 常驻（空闲=点哪都能开始，RING=点哪都算确认）；
-     * RING 时 250ms 一闪提示"有铃在响" */
+     * RING 进入沿先双闪 2 次完成提示（惊艳包 B），期间 blink 分支不写 opa；
+     * 双闪结束后 RING 持续期恢复 250ms 10% 慢闪提示"有铃在响" */
     if (POMO_ST_IDLE == st->st || POMO_ST_RING == st->st) {
         lv_obj_remove_flag(s_overlay, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_set_style_bg_opa(s_overlay, (POMO_ST_RING == st->st && s_blink) ? LV_OPA_10 : LV_OPA_TRANSP, 0);
+        if (!s_ring_flash) {
+            lv_obj_set_style_bg_opa(s_overlay,
+                                    (POMO_ST_RING == st->st && s_blink) ? LV_OPA_10 : LV_OPA_TRANSP,
+                                    0);
+        }
     } else {
+        /* 离开 RING（进入 RUN）：双闪未完（极快确认）则终止并复位 opa */
+        if (s_ring_flash) {
+            s_ring_flash = false;
+            lv_anim_del(s_overlay, overlay_flash_opa_cb);
+        }
         lv_obj_add_flag(s_overlay, LV_OBJ_FLAG_HIDDEN);
     }
 
@@ -335,6 +382,11 @@ static void timer_cb(lv_timer_t *t)
     s_blink = (0 != (s_tick & 0x01));
 
     if (pomo_status(&st)) {
+        /* RING 进入沿（IDLE/RUN→RING 翻转）触发 overlay 双闪（惊艳包 B） */
+        if (POMO_ST_RING == st.st && POMO_ST_RING != s_prev_st) {
+            overlay_ring_flash();
+        }
+        s_prev_st = st.st;
         refresh(&st);
     }
 }
@@ -576,6 +628,8 @@ void ui_pomo_destroy(void)
     s_blink = false;
     s_tick = 0;
     s_seg_color_phase = (POMO_PHASE_E)-1;
+    s_prev_st = POMO_ST_IDLE;
+    s_ring_flash = false;
     PR_NOTICE("POMO page destroyed");
 }
 

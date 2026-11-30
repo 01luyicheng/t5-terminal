@@ -16,6 +16,7 @@
 #include "tal_kv.h"
 #include "tal_time_service.h"
 #include "net_app.h"
+#include "tls_lock.h" /* 跨模块 TLS 握手串行化锁（与 llm_client 共用） */
 
 #include "cJSON.h"
 #include "mbedtls/ctr_drbg.h"
@@ -243,6 +244,36 @@ static const char *__code_desc(int code)
 const char *weather_code_desc(int code)
 {
     return __code_desc(code);
+}
+
+/* ---------- 人话建议（床头闭环：出门一句话） ---------- */
+
+/**
+ * WMO code + 当前温度 -> 一句行动建议（完整句，UI 直显；空串=温和天气不出行）。
+ * 优先级：雨雪（出门动作明确）> 温度分档兜底。字表全部 GB2312 一级常用字 +
+ * 全角逗号（lv_font_cjk_16 标点集内），与 __code_desc 同源核对（font_audit）。
+ */
+const char *weather_daily_advice(int code, int temp)
+{
+    if (code >= 95) {
+        return "今天有雷雨，记得带伞";
+    }
+    if ((code >= 51 && code <= 67) || (code >= 80 && code <= 82)) {
+        return "今天有雨，记得带伞";
+    }
+    if ((code >= 71 && code <= 77) || 85 == code || 86 == code) {
+        return "今天有雪，路滑慢行";
+    }
+    if (temp < 0) {
+        return "今天零下，注意防寒";
+    }
+    if (temp < 10) {
+        return "今天较凉，加件外套";
+    }
+    if (temp > 28) {
+        return "今天较热，注意防暑";
+    }
+    return "";
 }
 
 /* ---------- SNTP 对时（自写，UDP 123，一次一来回） ---------- */
@@ -493,16 +524,32 @@ static bool __tls_handshake(WEATHER_CONN_T *c, uint32_t deadline)
     mbedtls_ssl_set_hostname(&c->ssl, WEATHER_HOST);
     mbedtls_ssl_set_bio(&c->ssl, c, __bio_send, __bio_recv, NULL);
 
+    /* 跨模块握手串行化：mbedtls 全局 RNG/entropy 与 SSL context 非并发安全，
+     * 与 llm_client 的握手共用 tls_lock。只锁本段（conf 已设置完、即将进入
+     * mbedtls_ssl_handshake），握手结束即释放——后续读写各用独立 connection
+     * context，不共享，无需持锁。锁失败（极端 boot 兜底）降级为不加锁直接握手，
+     * 与原行为一致，不阻断天气拉取 */
+    bool locked = (OPRT_OK == tls_handshake_lock());
+
     for (;;) {
         if (s_quit) {
+            if (locked) {
+                tls_handshake_unlock();
+            }
             return false;
         }
         if ((int32_t)(deadline - __now_ms()) <= 0) {
             PR_ERR("weather tls: handshake timeout");
+            if (locked) {
+                tls_handshake_unlock();
+            }
             return false;
         }
         rt = mbedtls_ssl_handshake(&c->ssl);
         if (0 == rt) {
+            if (locked) {
+                tls_handshake_unlock();
+            }
             return true;
         }
         if (MBEDTLS_ERR_SSL_WANT_READ == rt || MBEDTLS_ERR_SSL_WANT_WRITE == rt) {
@@ -510,6 +557,9 @@ static bool __tls_handshake(WEATHER_CONN_T *c, uint32_t deadline)
             continue;
         }
         PR_ERR("weather tls: handshake failed: -0x%04x", (unsigned)(-rt));
+        if (locked) {
+            tls_handshake_unlock();
+        }
         return false;
     }
 }

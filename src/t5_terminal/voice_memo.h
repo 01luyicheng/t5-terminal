@@ -96,6 +96,16 @@ uint32_t voice_memo_rec_ms(void);
 int voice_memo_dir_set(const char *dir);
 
 /**
+ * @brief 设置文件名前缀（v0.12.1 惊艳包 B，留言人标识）：留言机录音前由
+ *        ui_note 按 KV 记住的选择设置（"b_"=爸爸 / "m_"=妈妈 / "w_"=我）；
+ *        空串或 NULL 清除（备忘录/导入路径不带前缀）。只接受三种前缀，
+ *        非法参数返回 OPRT_INVALID_PARM 不改状态。只在 LVGL 线程调用。
+ */
+int voice_memo_pfx_set(const char *pfx);
+/** 当前生效前缀（""=无前缀；读侧判定列表显示用） */
+const char *voice_memo_pfx(void);
+
+/**
  * @brief 加载并回放 memo/ 下指定 WAV
  *
  * 读文件校验 44B 标准头（RIFF/WAVE/fmt/data + 16k/16bit/mono），PCM 装进本模块
