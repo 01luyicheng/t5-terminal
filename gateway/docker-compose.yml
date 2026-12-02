@@ -1,0 +1,26 @@
+# T5 ECS 服务网关单容器编排（设计文档 §4.2）
+# 仅映射 8443；模型目录只读挂载；内存上限 1800m；异常自动重启。
+services:
+  t5-gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: t5-gateway:0.13.0
+    container_name: t5-gateway
+    restart: unless-stopped
+    ports:
+      - "8443:8443"          # 唯一对外端口
+    environment:
+      # token：务必用 openssl rand -hex 16 生成，勿用示例值
+      T5_GW_TOKEN: "${T5_GW_TOKEN:?set T5_GW_TOKEN in .env or shell}"
+      T5_GW_PORT: "8443"
+      T5_GW_TTS_ENGINE: "${T5_GW_TTS_ENGINE:-piper}"
+      T5_GW_ASR_ENGINE: "${T5_GW_ASR_ENGINE:-paraformer}"
+      T5_GW_IME_DICT: "data/ime_dict.json"
+    volumes:
+      # 模型目录只读挂载（piper/funasr 模型放 ./models）
+      - ./models:/app/models:ro
+    mem_limit: 1800m
+    # 仅允许出站，不监听其它端口（板子纯客户端出站）
+    expose:
+      - "8443"

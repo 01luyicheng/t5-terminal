@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.git/
+tests/
+*.log
+.env
+models/*.onnx
+models/*.onnx.json
+models/**/*.pt
+models/**/*.bin
+models/funasr/

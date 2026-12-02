@@ -1,0 +1,27 @@
+[project]
+name = "t5-ecs-gateway"
+version = "0.13.0"
+description = "T5 随身终端 ECS 服务网关：TTS / ASR / IME 纯客户端出站服务"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi==0.115.6",
+    "uvicorn[standard]==0.34.0",
+    "python-multipart==0.0.20",
+]
+
+[project.optional-dependencies]
+tts = ["piper-tts==1.3.0", "ffmpeg-python==0.2.0"]
+tts-edge = ["edge-tts==6.1.14"]
+asr = ["funasr==1.1.13", "modelscope==1.18.0", "torch==2.1.2", "torchaudio==2.1.2"]
+dev = ["pytest==8.3.4", "httpx==0.28.1", "ffmpeg-python==0.2.0"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["app"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
