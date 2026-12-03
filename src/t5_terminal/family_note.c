@@ -24,6 +24,7 @@
 #include "family_note.h"
 #include "voice_memo.h"
 #include "audio_app.h"
+#include "audio_arbiter.h"
 #include "ui_settings.h" /* v0.12.1：铃声音量三档（录完提示音统一缩放入口） */
 
 #include "tal_kv.h"
@@ -116,26 +117,23 @@ static void __chime_build(void)
 }
 
 /**
- * @brief 录完提示音。只在保存成功后调用；音频忙则放弃这一声（留言已落盘，
- *        提示音丢失无碍，不重试——与 pomo 的节拍重试语义不同）
+ * @brief 录完提示音。只在保存成功后调用；经统一音频仲裁提交（ARB_PRIO_CHIME）：
+ *        - 白噪音（最低优先级）在播 → 仲裁器抢占（修掉"白噪音下提示音静默
+ *          丢失"的审计问题）；
+ *        - 录音/更高或等权在播 → BUSY，放弃这一声（留言已落盘，提示音丢失无碍，
+ *          不重试——与 pomo 的节拍重试语义不同）。
  *
- * 不做"未保存录音"检查（pomo __ring_once 的 S3 场景）：本模块只在
- * rec_stop_save 落盘成功后响，此刻缓冲里的录音已保存，play_extern 覆盖它
- * 正是 memo/留言机"录完即播"的合法路径。
+ * 不检查"未保存录音"（pomo __ring_once 的 S3 场景）：本模块只在 rec_stop_save
+ * 落盘成功后响，此刻缓冲里的录音已保存，覆盖它正是"录完即播"的合法路径。
  */
 static void __chime_play(void)
 {
-    AUDIO_APP_STATE_E st;
-
     if (NULL == s_chime || !audio_app_ready()) {
         return; /* 合成失败降级静音：流程不中断 */
     }
-    st = audio_app_state();
-    if (AUDIO_APP_RECORDING == st || AUDIO_APP_PLAYING == st) {
-        return; /* 用户已再次按下录音 / 上一声未完：放弃，不抢占 */
-    }
     /* 铃声音量三档（惊艳包 B）：gain<100 时 audio_app 锁内统一缩放 PCM */
-    (void)audio_app_play_extern_vol(s_chime, CHIME_BYTES, ui_settings_bell_gain_pct());
+    (void)arb_request(ARB_SRC_CHIME, ARB_PRIO_CHIME, s_chime, CHIME_BYTES,
+                      ui_settings_bell_gain_pct(), NULL, NULL);
 }
 
 /* ---------- 目录上下文 ---------- */

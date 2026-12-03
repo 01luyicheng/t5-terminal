@@ -7,6 +7,7 @@
  */
 
 #include "audio_app.h"
+#include "audio_arbiter.h"
 #include "fs_app.h"
 #include "tal_api.h"
 #include "fs_posix_shim.h"
@@ -37,6 +38,11 @@ static volatile bool s_rec_pending = false; /* 跨线程读写（start_rec 写/p
 static SEM_HANDLE s_play_sem = NULL;
 static THREAD_HANDLE s_play_thrd = NULL;
 static volatile bool s_play_abort = true;
+/* 播放代号（v0.13 整改 2-C）：每次新提交（含仲裁器抢占替换）自增。播放线程
+ * 进入一次播放时捕获代号，退出/收尾时若代号已变（被替换）则不回写状态、
+ * 不关链路——避免旧循环把新播放的 PLAYING 状态覆盖成 READY。 */
+static volatile uint32_t s_play_gen = 0;
+static void (*s_play_end_hook)(void) = NULL;
 static bool s_inited = false;
 static bool s_audio_open = false;
 static MUTEX_HANDLE s_audio_lock = NULL;
@@ -169,6 +175,8 @@ static void __audio_play_thread(void *arg)
         uint32_t total = 0;
         uint32_t offset = 0;
         uint32_t frame = 0;
+        uint32_t gen = 0;
+        uint32_t token = 0;
 
         tal_semaphore_wait_forever(s_play_sem);
 
@@ -176,11 +184,13 @@ static void __audio_play_thread(void *arg)
             continue;
         }
 
+        /* 捕获本次播放的时代号与长度（v0.13 2-C：抢占替换会自增 gen） */
+        gen = s_play_gen;
         total = s_rec_bytes;
         frame = (0 != s_audio_info.frame_size) ? s_audio_info.frame_size : 640;
         offset = 0;
 
-        while (!s_play_abort && offset < total) {
+        while (!s_play_abort && s_play_gen == gen && offset < total) {
             uint32_t send = total - offset;
 
             if (send > frame) {
@@ -193,20 +203,32 @@ static void __audio_play_thread(void *arg)
 
             offset += send;
         }
+        token = gen; /* 本段是否是"当前这一代"（未被替换） */
 
-        /* 播放结束或被停止后回到可回放状态 */
-        if (AUDIO_APP_PLAYING == s_state) {
-            s_play_abort = true;
-            s_state = AUDIO_APP_READY;
-        }
+        /* 收尾（v0.13：状态回写放锁内，防与 start_rec 抢改 s_state；仅当
+         * 本段仍是当前代号时才回写，被替换的旧段不得覆盖新播放） */
+        {
+            bool ended = false;
 
-        /* 播完立刻关链路，避免扬声器/麦克风通道常开 */
-        if (NULL != s_audio_lock) {
-            tal_mutex_lock(s_audio_lock);
-            if (AUDIO_APP_RECORDING != s_state && AUDIO_APP_PLAYING != s_state) {
-                __audio_close_idle();
+            if (NULL != s_audio_lock) {
+                tal_mutex_lock(s_audio_lock);
+                if (token == s_play_gen && AUDIO_APP_PLAYING == s_state) {
+                    s_play_abort = true;
+                    s_state = AUDIO_APP_READY;
+                    ended = true;
+                }
+                /* 播完立刻关链路，避免扬声器/麦克风通道常开 */
+                if (AUDIO_APP_RECORDING != s_state && AUDIO_APP_PLAYING != s_state) {
+                    __audio_close_idle();
+                }
+                tal_mutex_unlock(s_audio_lock);
             }
-            tal_mutex_unlock(s_audio_lock);
+
+            /* 自然结束/被停止（非被替换）→ 通知仲裁器清 owner 并派发 DONE。
+             * 在释放 audio 锁之后调用，避免 audio→arbiter 与 arbiter→audio 成环 */
+            if (ended && NULL != s_play_end_hook) {
+                s_play_end_hook();
+            }
         }
     }
 }
@@ -297,6 +319,12 @@ int audio_app_init(void)
     s_rec_active = false;
     s_inited = true;
 
+    /* v0.13 整改 2-C：建立统一音频仲裁（幂等；须在播放线程就绪后、供各声源
+     * 提交前完成）。失败不阻断音频基础能力，仅记录日志。 */
+    if (ARB_OK != arb_init()) {
+        PR_ERR("audio arbiter init failed (fallback: no arbitration)");
+    }
+
     PR_NOTICE("audio ready: %u Hz, frame %u bytes / %u ms (opened on demand)",
               (unsigned)s_audio_info.sample_rate, (unsigned)s_audio_info.frame_size,
               (unsigned)s_audio_info.sample_tm_ms);
@@ -344,6 +372,10 @@ int audio_app_start_rec(void)
 
     tal_mutex_unlock(s_audio_lock);
 
+    /* 仲裁（v0.13 2-C）：在释放 audio 锁之后声明录音占用，把当前播放 owner
+     * 清掉并通知 PREEMPTED（避免 audio→arbiter 与 arbiter→audio 成环） */
+    arb_rec_begin();
+
     return OPRT_OK;
 }
 
@@ -357,7 +389,11 @@ int audio_app_stop_rec(void)
 
     if (AUDIO_APP_RECORDING != s_state) {
         tal_mutex_unlock(s_audio_lock);
-        return (AUDIO_APP_READY == s_state) ? OPRT_OK : OPRT_COM_ERROR;
+        if (AUDIO_APP_READY == s_state) {
+            arb_rec_end(); /* 录满自动停（回调改 READY）后 UI 才调 stop_rec：补解除录音占用 */
+            return OPRT_OK;
+        }
+        return OPRT_COM_ERROR;
     }
 
     s_rec_active = false;
@@ -365,6 +401,8 @@ int audio_app_stop_rec(void)
     __audio_close_idle();
 
     tal_mutex_unlock(s_audio_lock);
+
+    arb_rec_end(); /* 解除录音占用（锁外，避免与仲裁器锁序成环） */
 
     return OPRT_OK;
 }
@@ -424,7 +462,10 @@ int audio_app_play_extern_vol(const uint8_t *pcm, uint32_t bytes, uint32_t gain_
     } else {
         rt = __audio_ensure_open();
         if (OPRT_OK == rt) {
-            memcpy(s_pcm_buf, pcm, bytes);   /* 复用 10s PSRAM 缓冲 */
+            /* pcm == 本缓冲（媒体页就地回放已录音频）时不 memcpy，避免自拷贝 */
+            if (pcm != s_pcm_buf) {
+                memcpy(s_pcm_buf, pcm, bytes);   /* 复用 PSRAM 缓冲 */
+            }
             if (gain_pct < 100) {
                 /* 铃声音量缩放（惊艳包 B，B10）：锁内、semaphore post 之前做——
                  * 播放线程还没拿到信号量，与工作线程调用方（pomo/sleepbox 等）
@@ -444,6 +485,7 @@ int audio_app_play_extern_vol(const uint8_t *pcm, uint32_t bytes, uint32_t gain_
                 }
             }
             s_rec_bytes = bytes;             /* 播放长度：播放线程按它分帧发送 */
+            s_play_gen++;                    /* 新播放代号（旧循环退出不覆盖状态） */
             s_play_abort = false;
             s_state = AUDIO_APP_PLAYING;
             tal_semaphore_post(s_play_sem);  /* 交给现成播放线程 */
@@ -453,6 +495,92 @@ int audio_app_play_extern_vol(const uint8_t *pcm, uint32_t bytes, uint32_t gain_
     tal_mutex_unlock(s_audio_lock);
 
     return rt;
+}
+
+/**
+ * @brief 仲裁器专用：抢占/换曲（v0.13 整改 2-C）
+ *
+ * 与 play_extern_vol 的差别：允许当前正在 PLAYING 时在锁内 tdl_audio_play_stop
+ * 排空旧帧、换上新 PCM、自增代号后重新起播，全程持 audio 锁，无 stop→play 竞态。
+ * 旧播放线程被代号变化识别为"已替换"，退出时不会回写状态。
+ * 录音中（RECORDING）拒绝——录音独占缓冲，交给仲裁器按录音占用阻塞。
+ */
+int audio_app_play_replace(const uint8_t *pcm, uint32_t bytes, uint32_t gain_pct)
+{
+    int rt = OPRT_OK;
+
+    if (!audio_app_ready() || NULL == pcm || 0 == bytes || bytes > AUDIO_APP_MAX_BYTES) {
+        return OPRT_INVALID_PARM;
+    }
+    if (gain_pct > 100) {
+        gain_pct = 100;
+    }
+
+    tal_mutex_lock(s_audio_lock);
+
+    if (AUDIO_APP_RECORDING == s_state) {
+        tal_mutex_unlock(s_audio_lock);
+        return OPRT_COM_ERROR; /* 录音中不抢占（缓冲被录音占用） */
+    }
+
+    /* 排空旧播放：置 abort + 驱动停帧。旧播放线程随后会因代号不变？
+     * ——不，下面自增代号，旧线程以 gen 不等识别为已替换，静默退出 */
+    s_play_abort = true;
+    tdl_audio_play_stop(s_audio_hdl);
+
+    rt = __audio_ensure_open();
+    if (OPRT_OK != rt) {
+        tal_mutex_unlock(s_audio_lock);
+        return rt;
+    }
+
+    if (pcm != s_pcm_buf) {
+        memcpy(s_pcm_buf, pcm, bytes);
+    }
+    if (gain_pct < 100) {
+        int16_t *sp = (int16_t *)s_pcm_buf;
+        uint32_t n = bytes / 2;
+
+        for (uint32_t i = 0; i < n; i++) {
+            int32_t v = ((int32_t)sp[i] * (int32_t)gain_pct) / 100;
+
+            if (v > 32767) {
+                v = 32767;
+            } else if (v < -32768) {
+                v = -32768;
+            }
+            sp[i] = (int16_t)v;
+        }
+    }
+
+    s_rec_bytes = bytes;
+    s_play_gen++;          /* 新代号：旧播放线程退出时不覆盖本次状态 */
+    s_play_abort = false;
+    s_state = AUDIO_APP_PLAYING;
+    tal_semaphore_post(s_play_sem);
+
+    tal_mutex_unlock(s_audio_lock);
+
+    return OPRT_OK;
+}
+
+const uint8_t *audio_app_pcm(uint32_t *len)
+{
+    if (!audio_app_ready()) {
+        if (NULL != len) {
+            *len = 0;
+        }
+        return NULL;
+    }
+    if (NULL != len) {
+        *len = s_rec_bytes;
+    }
+    return s_pcm_buf;
+}
+
+void audio_app_set_play_end_hook(void (*hook)(void))
+{
+    s_play_end_hook = hook;
 }
 
 bool audio_app_rec_pending(void)

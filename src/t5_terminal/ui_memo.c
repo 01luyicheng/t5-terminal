@@ -52,6 +52,7 @@
 #include "ui_memo.h"
 #include "voice_memo.h"
 #include "audio_app.h"
+#include "audio_arbiter.h"
 #include "ui_power.h" /* v0.11：息屏豁免注册表 */
 #include "ui_font.h"
 #include "ui_app.h"    /* UI_APP_ID_LAUNCHER / ui_app_launch（返回语义） */
@@ -134,6 +135,8 @@ static char g_name[32] = {0}; /* 在途任务对应的录音文件名（按名�
 static uint32_t g_gen = 0;    /* TTS 提交回填的代数（过滤残留 PCM） */
 static uint32_t g_asr_gen = 0; /* ASR 提交回填的代数（过滤残留转写文本） */
 static uint8_t *g_pcm = NULL; /* TTS 取到的 PSRAM PCM 所有权（播完/停/销毁释放） */
+static size_t g_pcm_len = 0;  /* g_pcm 的 PCM 字节数（重试提交用） */
+static uint32_t g_tts_deadline = 0; /* v0.13 2-C：TTS 提交重试截止（ms 时间轴，0=无） */
 static bool g_avail = false;  /* gw_available 缓存（动作行按钮灰置依据） */
 
 /* 转写/朗读硬上限（与 gateway_client.h 对齐）：WAV ≤360KB、TTS ≤60 字 */
@@ -298,10 +301,13 @@ static void gw_release_inflight(void)
 {
     if (NULL != g_pcm) {
         /* PCM 可能正被 audio_app 播放（同步 memcpy 已拷走，此处释放安全）；
-         * 先停播放防后台线程仍在读，再还 PSRAM */
-        audio_app_stop_play();
+         * 只停 TTS 自己占着的喇叭（按 owner 释放，避免误杀抢占 TTS 的铃声），
+         * 再还 PSRAM */
+        arb_release(ARB_SRC_TTS);
         tal_psram_free(g_pcm);
         g_pcm = NULL;
+        g_pcm_len = 0;
+        g_tts_deadline = 0;
     }
     g_kind = GM_IDLE;
     g_name[0] = '\0';
@@ -761,6 +767,33 @@ static void refresh_btn_cb(void *user_data)
 
 /* ---------- 周期任务 ---------- */
 
+/* TTS 播放提交（v0.13 整改 2-C）：经统一仲裁，TTS 优先级高于白噪音/提示音，
+ * 白噪音在播时会抢占（修掉"噪音下朗读必失败"）；遇更高/等权在播返回 BUSY，
+ * 由 gw_poll 在 g_tts_deadline 内下一拍重试（修掉"TTS 不重试"）。
+ * @return ARB_OK 已起播；ARB_BUSY 稍后再试；ARB_ERR 永久失败（已释放 PCM） */
+static int tts_try_submit(void)
+{
+    int rt;
+
+    if (NULL == g_pcm || 0 == g_pcm_len) {
+        return ARB_ERR;
+    }
+    rt = arb_request(ARB_SRC_TTS, ARB_PRIO_TTS, g_pcm, (uint32_t)g_pcm_len, 100, NULL, NULL);
+    if (ARB_OK == rt) {
+        g_tts_deadline = 0; /* 已起播：不再走"等通道"重试（避免被抢占后整个重播） */
+    } else if (ARB_ERR == rt) {
+        /* 参数/超长等永久失败：释放所有权并提示，不再重试 */
+        tal_psram_free(g_pcm);
+        g_pcm = NULL;
+        g_pcm_len = 0;
+        g_tts_deadline = 0;
+        if (NULL != s_pg) {
+            ui_ds_page_status(s_pg, "播放语音失败", UI_DS_ST_ERR);
+        }
+    }
+    return rt;
+}
+
 /* v0.13 网关轮询（LVGL 线程，memo_timer 节流调用）：取 gw_available 灰置 +
  * 在途任务 DONE/ERROR 收尾。DONE 取数据（ASR 存 txt / TTS 取 PCM 播放），
  * 播完由本函数检测 audio_app 离开 PLAYING 再释放 PSRAM（不碰工作线程）。 */
@@ -779,6 +812,32 @@ static void gw_poll(void)
     }
     s_last_poll = now;
 
+    /* v0.13 2-C：TTS PCM 已取得但尚未起播（首次被 BUSY 或中途让路）→ 重试提交。
+     * 仅当通道空闲（非 PLAYING）才重试，避免与自己的在播混淆；超时则放弃。 */
+    if (GM_KIND_TTS == g_kind && NULL != g_pcm && 0 != g_tts_deadline &&
+        AUDIO_APP_PLAYING != audio_app_state()) {
+        int srt = tts_try_submit();
+
+        if (ARB_OK == srt) {
+            ui_ds_page_status(s_pg, "朗读中…", UI_DS_ST_ACCENT);
+            return; /* 已起播：等播完由下面空闲分支释放 */
+        }
+        if (ARB_BUSY == srt && (int32_t)(now - g_tts_deadline) < 0) {
+            return; /* 通道被更高优先级短暂占用：下一拍再试 */
+        }
+        /* 超时仍被占用：放弃这一次朗读（PCM 已由 tts_try_submit/下面释放） */
+        if (NULL != g_pcm) {
+            tal_psram_free(g_pcm);
+            g_pcm = NULL;
+            g_pcm_len = 0;
+            g_tts_deadline = 0;
+        }
+        ui_ds_page_status(s_pg, "音频通道忙，朗读取消", UI_DS_ST_WARN);
+        gw_release_inflight();
+        action_btns_sync();
+        return;
+    }
+
     /* 在途任务：先查状态机（DONE/ERROR 才收尾，BUSY 每拍只刷按钮态） */
     if (GM_IDLE != g_kind) {
         gw_status(&st);
@@ -792,9 +851,11 @@ static void gw_poll(void)
             ui_ds_page_status(s_pg, e, UI_DS_ST_ERR);
             if (GM_KIND_TTS == g_kind && NULL != g_pcm) {
                 /* 理论不会走到（PCM 只在 DONE 后 take），防御释放 */
-                audio_app_stop_play();
+                arb_release(ARB_SRC_TTS);
                 tal_psram_free(g_pcm);
                 g_pcm = NULL;
+                g_pcm_len = 0;
+                g_tts_deadline = 0;
             }
             gw_ack();
             g_kind = GM_IDLE;
@@ -828,20 +889,24 @@ static void gw_poll(void)
             size_t plen = 0;
 
             if (gw_tts_pcm_take(&pcm, &plen, g_gen) && NULL != pcm && plen > 0) {
-                int prt = audio_app_play_extern(pcm, (uint32_t)plen);
+                int prt;
 
-                if (OPRT_OK == prt) {
-                    g_pcm = pcm; /* 所有权移交：播完由 poll 检测停止后释放 */
+                /* 所有权先移交，再由仲裁提交：BUSY 时可跨拍重试，不丢 PCM */
+                g_pcm = pcm;
+                g_pcm_len = plen;
+                g_tts_deadline = now + 5000; /* 最多等 5s 等通道空出来 */
+                gw_ack();
+                prt = tts_try_submit();
+                if (ARB_OK == prt) {
                     ui_ds_page_status(s_pg, "朗读中…", UI_DS_ST_ACCENT);
-                } else {
-                    tal_psram_free(pcm); /* 提交失败立即还，不留所有权 */
-                    ui_ds_page_status(s_pg, "播放语音失败", UI_DS_ST_ERR);
-                }
+                } else if (ARB_BUSY == prt) {
+                    ui_ds_page_status(s_pg, "等待音频通道…", UI_DS_ST_ACCENT);
+                } /* ARB_ERR 已在 tts_try_submit 内释放并提示 */
             } else {
                 ui_ds_page_status(s_pg, "取语音失败", UI_DS_ST_ERR);
+                gw_ack();
             }
-            gw_ack();
-            /* 注意：g_kind 保持 GM_KIND_TTS 直到 PCM 播完才清（下方在播检测） */
+            /* g_kind 保持 GM_KIND_TTS 直到 PCM 播完/超时才清 */
             return;
         }
         /* 类型不匹配（残留/异常）：直接收尾 */
@@ -856,6 +921,8 @@ static void gw_poll(void)
     if (NULL != g_pcm && AUDIO_APP_PLAYING != audio_app_state()) {
         tal_psram_free(g_pcm);
         g_pcm = NULL;
+        g_pcm_len = 0;
+        g_tts_deadline = 0;
         g_kind = GM_IDLE;
         g_name[0] = '\0';
         ui_ds_page_status(s_pg, "朗读结束", UI_DS_ST_DIM);

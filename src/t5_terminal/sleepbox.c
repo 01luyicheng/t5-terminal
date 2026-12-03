@@ -41,6 +41,7 @@
 
 #include "sleepbox.h"
 #include "audio_app.h"
+#include "audio_arbiter.h"
 #include "ui_power.h"
 #include "ui_notify.h" /* 波 1：闹钟全局事件（原 ui_app 心跳专用钩子迁入通用
                         * 机制——本文件 __goto_ring 置沿 post，心跳亮屏+弹回） */
@@ -501,36 +502,32 @@ static void __bell_build(void)
 }
 
 /**
- * @brief 响一声（渐进音量）：守卫（录音中/缓冲有未落盘录音/上一声未完→本拍
- *        放弃），母版缩放到暂存缓冲后 play_extern
+ * @brief 响一声（渐进音量）：经统一音频仲裁提交（ARB_PRIO_ALARM，最高优先级）。
+ *        - 白噪音/响铃/媒体等更低优先级在播 → 仲裁器抢占并通知原 owner；
+ *        - 录音/未落盘录音在播 → BUSY，节奏点重试。
+ *        恢复靠 RING 态每 2.2s 一声的节拍（被停后自然重响），不在仲裁器里。
  * @return true 本声已提交；false 音频忙（节奏点重试）
  */
 static bool __ring_submit(uint32_t gain_pct)
 {
     const int16_t *src = (const int16_t *)s_bell;
     int16_t *dst = (int16_t *)s_bell_scr;
-    AUDIO_APP_STATE_E st = audio_app_state();
     int rt;
 
     if (NULL == s_bell || NULL == s_bell_scr || !audio_app_ready()) {
         return false;
     }
-    if (AUDIO_APP_RECORDING == st || AUDIO_APP_PLAYING == st) {
-        return false; /* 录音中不抢占；上一声未完下拍再试 */
-    }
-    if (audio_app_rec_pending()) {
-        return false; /* 缓冲里有未落盘录音（wave2 §4.1 rec_pending 守卫），不覆盖 */
-    }
 
+    /* 渐进音量：母版按本档 gain 缩放到暂存缓冲（sleepbox 侧自带三档，故传
+     * gain=100 给仲裁器，缩放已在此完成） */
     for (uint32_t i = 0; i < SLP_BELL_SAMPLES; i++) {
         dst[i] = (int16_t)__clamp16((int32_t)src[i] * (int32_t)gain_pct / 100);
     }
 
-    rt = audio_app_play_extern((const uint8_t *)s_bell_scr, SLP_BELL_BYTES);
-    if (OPRT_OK != rt) {
-        /* stop→play 竞态（播放线程退出当前帧的小窗口）：下拍重试即可，
-         * 响铃是 2.2s 节奏循环，无需 voice_memo 那样的同步退避 */
-        return false;
+    rt = arb_request(ARB_SRC_ALARM, ARB_PRIO_ALARM, (const uint8_t *)s_bell_scr, SLP_BELL_BYTES, 100,
+                     NULL, NULL);
+    if (ARB_OK != rt) {
+        return false; /* 录音/等权在播：下拍重试即可 */
     }
     return true;
 }
@@ -539,9 +536,8 @@ static bool __ring_submit(uint32_t gain_pct)
 
 static void __noise_halt(void)
 {
-    if (s_noise_wanted && AUDIO_APP_PLAYING == audio_app_state()) {
-        (void)audio_app_stop_play(); /* G7 惯例：只对 PLAYING 态发停止 */
-    }
+    /* 只停"白噪音自己"占着的喇叭（仲裁器按 owner 精确释放，不误杀铃/闹钟） */
+    arb_release(ARB_SRC_NOISE);
     s_noise_wanted = false;
     s_noise_blocked = false;
     s_noise_out = false;
@@ -767,6 +763,22 @@ static void __tick(uint32_t now)
 
 /* ---------- 噪音送播（仅工作线程，100ms 拍） ---------- */
 
+/**
+ * @brief 白噪音被更高优先级抢占的回调（在 AUDIO 播放线程调用）
+ *
+ * 只置"让路请求"标志（与 sleepbox_noise_yield 完全同款），由本模块 100ms
+ * 节拍线程下一拍消化：s_noise_wanted=false，不自动恢复。不在回调里碰
+ * 线程私有状态，避免跨线程竞态。
+ */
+static void __noise_preempted_cb(uint8_t src, ARB_WHY_E why, void *ud)
+{
+    (void)src;
+    (void)ud;
+    if (ARB_WHY_PREEMPTED == why) {
+        s_req_noise_yield = true;
+    }
+}
+
 static void __noise_feed(void)
 {
     AUDIO_APP_STATE_E st;
@@ -779,7 +791,7 @@ static void __noise_feed(void)
     st = audio_app_state();
     if (AUDIO_APP_PLAYING == st) {
         s_noise_blocked = false;
-        return; /* 上一块还在播 */
+        return; /* 上一块还在播（不替换自己：4s 块要播完再续下一块） */
     }
     if (AUDIO_APP_RECORDING == st || audio_app_rec_pending()) {
         /* 被录音抢走，或缓冲里有未落盘录音（保存前白噪音持续让路）：
@@ -809,12 +821,15 @@ static void __noise_feed(void)
         __chunk_finish(g0, g1);
     }
 
-    if (OPRT_OK != audio_app_play_extern(s_chunk, SLP_CHUNK_BYTES)) {
-        /* PLAYING 竞态窗口（播放线程退出当前帧）或参数错：下一拍重试 */
-        return;
+    /* 白噪音经仲裁提交（最低优先级 ARB_PRIO_NOISE）：永远给铃/闹钟/媒体让路。
+     * 被更高优先级抢占时 on_done(PREEMPTED) 置让路请求，节拍线程下一拍消化
+     * （与原 sleepbox_noise_yield 语义一致：不自动恢复）。 */
+    if (ARB_OK != arb_request(ARB_SRC_NOISE, ARB_PRIO_NOISE, s_chunk, SLP_CHUNK_BYTES, 100,
+                              __noise_preempted_cb, NULL)) {
+        return; /* 竞态窗口：下一拍重试 */
     }
     s_noise_blocked = false;
-    s_noise_out = true; /* 提交成功：通道归噪音，直到 halt / 外部 yield */
+    s_noise_out = true; /* 提交成功：通道归噪音，直到 halt / 外部 yield / 被抢占 */
 }
 
 /* ---------- 常驻线程 ---------- */
@@ -910,9 +925,7 @@ static void __slp_thread(void *arg)
         if (s_req_alarm_stop) {
             s_req_alarm_stop = false;
             if (SLP_ST_ALARM_RING == s_st) {
-                if (AUDIO_APP_PLAYING == audio_app_state()) {
-                    (void)audio_app_stop_play(); /* 正在响的这一声掐掉 */
-                }
+                arb_release(ARB_SRC_ALARM); /* 只掐本闹钟自己正在响的这一声 */
                 s_st = SLP_ST_IDLE;
                 s_ring_done = 0;
                 __sess_close(); /* 床头闭环："起床"停止结算时长（会话早自然结束
@@ -925,9 +938,7 @@ static void __slp_thread(void *arg)
             if (SLP_ST_ALARM_RING == s_st) {
                 int32_t local_s = __local_day_s();
 
-                if (AUDIO_APP_PLAYING == audio_app_state()) {
-                    (void)audio_app_stop_play(); /* 掐掉正在响的一声 */
-                }
+                arb_release(ARB_SRC_ALARM); /* 掐掉正在响的一声（按 owner，不误杀他声） */
                 if (local_s < 0) {
                     /* 时间丢失（极端）：退化为普通停止，不贪睡 */
                     s_st = SLP_ST_IDLE;

@@ -18,7 +18,8 @@
 
 #include "kitchen.h"
 #include "audio_app.h"
-#include "sleepbox.h"
+#include "audio_arbiter.h"
+#include "sleepbox.h"    /* 业务策略：铃响时背景白噪音应永久停止（不自动恢复） */
 #include "ui_notify.h"   /* 波 1：到点全局事件（事件区 + 亮屏弹回计时页） */
 #include "ui_app.h"      /* UI_APP_ID_KITCHEN（弹回目标） */
 #include "ui_settings.h" /* v0.12.1：铃声音量三档（到点铃统一缩放入口） */
@@ -130,42 +131,25 @@ static void __bell_build(void)
 }
 
 /**
- * @brief 响一声。音频被占用（录音/回放/缓冲有未落盘录音）就放弃这一拍，
- *        下个节拍点再试；例外：占通道的是睡眠盒白噪音（4s 块 ~97% 占空比
- *        的无缝续播）时抢停后本拍直接提交——铃优先于背景声（wave3b §1）
+ * @brief 响一声。经统一音频仲裁提交（ARB_PRIO_RING）：
+ *        - 白噪音/提示音等更低优先级在播 → 仲裁器抢占并通知原 owner；
+ *        - 录音/未落盘录音/等权或更高在播 → 返回 BUSY，下个节拍点再试。
+ *        本函数不再手写"谁让谁"，恢复/重试节奏仍由本模块节拍驱动。
  */
 static void __ring_once(void)
 {
-    AUDIO_APP_STATE_E st;
-
     if (NULL == s_bell || !audio_app_ready()) {
         return; /* 无铃声资源：UI 靠该路闪红提示，到点提示不中断 */
     }
-    st = audio_app_state();
-    if (AUDIO_APP_RECORDING == st) {
-        return; /* 录音中不抢占 */
-    }
-    if (AUDIO_APP_PLAYING == st && !sleepbox_noise_playing()) {
-        return; /* 别人的播放（备忘录/媒体回放等）：下个节拍点再试 */
-    }
-    /* 断噪音续播（含铃在 4s 块间隙插队的场景：此时 READY 也可能"下一拍
-     * 就续上"）。未开噪音时空操作；线程侧只断续播不调 stop，本模块下面
-     * 同步停音，不会掐掉自己刚提交的铃。铃播完后噪音不自动恢复 */
-    sleepbox_noise_yield();
-    if (AUDIO_APP_PLAYING == st) {
-        (void)audio_app_stop_play(); /* 停掉在播的噪音块，立即给铃让通道 */
-    }
-    if (audio_app_rec_pending()) {
-        /* 缓冲里有未落盘录音：本声降级为闪红提示，保存成功后自动恢复
-         * （wave2 §4.1 S3 策略）。rec_pending 只认录音链路（start_rec 置位、
-         * save_wav 清位），play_extern 播放不触碰它——"上一声是自己的铃"
-         * 不会被误判，无需旧版 s_own_ring 补偿标志（守卫统一时删除） */
-        return;
-    }
 
-    /* COM_ERROR：stop→play 竞态小窗口，5s 后的下一拍自然重试。
-     * 铃声音量三档（惊艳包 B）：gain<100 时 audio_app 锁内统一缩放 PCM */
-    (void)audio_app_play_extern_vol(s_bell, KTC_BELL_BYTES, ui_settings_bell_gain_pct());
+    /* 业务策略（非"让路守卫"）：铃响时背景白噪音应永久停止、不自动恢复，
+     * 否则 3 声/组的铃声节奏会被续播的噪音在间隙打断。喇叭抢占本身交给
+     * 仲裁器（RING 50 > NOISE 10），这里只表达"关掉背景"的意图 */
+    sleepbox_noise_yield();
+
+    /* 铃声音量三档（惊艳包 B）：gain<100 时 audio_app 锁内统一缩放 PCM */
+    (void)arb_request(ARB_SRC_KITCHEN, ARB_PRIO_RING, s_bell, KTC_BELL_BYTES,
+                      ui_settings_bell_gain_pct(), NULL, NULL);
 }
 
 /* ---------- 计时状态（全部仅 LVGL 线程访问：tick 与 UI 回调同线程，零锁） ---------- */

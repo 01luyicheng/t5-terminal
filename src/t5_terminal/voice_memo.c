@@ -19,7 +19,7 @@
 
 #include "voice_memo.h"
 #include "audio_app.h"
-#include "sleepbox.h"
+#include "audio_arbiter.h"
 #include "fs_app.h"
 
 #include "fs_posix_shim.h"
@@ -65,6 +65,18 @@ static uint32_t s_play_ms0 = 0; /* play_extern 成功那刻 */
 static char s_play_name[MEMO_NAME_MAX] = {0}; /* 已装载 PCM 的文件名（免重读） */
 static uint32_t s_play_loaded = 0;            /* s_pcm 里当前装载的字节数 */
 static bool s_inited = false;
+
+/**
+ * @brief 仲裁结束回调（AUDIO 播放线程/提交方线程）：播完/被抢占/被停都收尾
+ * 只清 volatile 标志，不碰 PSRAM/文件（那些在 UI 线程的生命周期里处理）
+ */
+static void __play_done_cb(uint8_t src, ARB_WHY_E why, void *ud)
+{
+    (void)src;
+    (void)why;
+    (void)ud;
+    s_play_active = false;
+}
 
 /* ---------- 内部工具 ---------- */
 
@@ -501,30 +513,14 @@ __PLAY:
     snprintf(s_play_name, sizeof(s_play_name), "%s", name);
     s_play_loaded = n;
 
-    /* 背景白噪音让路（wave3b 真机修复 §5，kitchen/pomo 铃 §1 同策略）：
-     * 占通道的是 sleepbox 噪音 4s 块时，yield 断续播 + 同步停音，回放播完
-     * 后噪音不自动恢复（简单一致）；放在提交前最后一步，文件打开失败等
-     * 早退路径不会白停噪音。别人的播放不抢——play_extern 被拒即报错 */
-    if (AUDIO_APP_PLAYING == audio_app_state() && sleepbox_noise_playing()) {
-        sleepbox_noise_yield();
-        (void)audio_app_stop_play();
-    }
-
-    /* audio_app 既有竞态（详见 INTEGRATION.md §2）：stop_play 置 abort 后，
-     * 播放线程要等当前帧发完才回 READY，紧跟着的 play_extern 可能撞上
-     * PLAYING 态被拒。"停止后立即点播/换一条"是常规操作，这里对
-     * OPRT_COM_ERROR（=仍在 PLAYING 的拒绝码）做 2 次短退避重试；
-     * 参数类错误不重试 */
-    for (int tries = 0; tries < 3; tries++) {
-        rt = audio_app_play_extern(s_pcm, n);
-        if (OPRT_COM_ERROR != rt) {
-            break;
-        }
-        tal_system_sleep(20 * (tries + 1)); /* 20/40ms：等播放线程退出当前帧 */
-    }
-    if (OPRT_OK != rt) {
-        PR_ERR("memo play_extern failed: %d", rt);
-        return rt;
+    /* v0.13 整改 2-C：经统一音频仲裁提交（ARB_PRIO_MEDIA）。
+     * - 白噪音（更低优先级）在播 → 仲裁器抢占并通知其让路（不再手写
+     *   yield+stop_play 的"先掐后拒"逻辑，也不再需要 stop→play 竞态重试）；
+     * - 录音/未落盘录音/响铃/TTS/闹钟等更高或等权在播 → BUSY，报错交 UI。 */
+    rt = arb_request(ARB_SRC_MEDIA, ARB_PRIO_MEDIA, s_pcm, n, 100, __play_done_cb, NULL);
+    if (ARB_OK != rt) {
+        PR_ERR("memo play submit failed: %d", rt);
+        return (ARB_BUSY == rt) ? OPRT_COM_ERROR : OPRT_INVALID_PARM;
     }
 
     s_play_active = true;
@@ -538,20 +534,20 @@ __PLAY:
 
 void voice_memo_play_stop(void)
 {
-    /* 只停自己的回放（wave3b 真机修复 §5）：旧判定 "|| PLAYING == state"
-     * 在本模块没在播时会误杀音频通道上的其他声音（背景白噪音首当其冲）。
+    /* 只停"备忘录自己"占着的喇叭（仲裁器按 owner 精确释放，不误杀白噪音/他声）。
      * 所有调用方（UI 停止键/页面销毁/dir_set/rec_start/save）语义都是
-     * "停备忘录回放"，s_play_active 已覆盖；备忘录没在播时本函数只清标志 */
+     * "停备忘录回放"，s_play_active 已覆盖；没在播时 arb_release 空操作 */
     if (s_play_active) {
-        audio_app_stop_play();
+        arb_release(ARB_SRC_MEDIA);
     }
     s_play_active = false;
 }
 
 bool voice_memo_play_active(void)
 {
-    /* 播放线程结束后 state 回 READY，本函数被 UI 轮询时顺手收尾标志 */
-    if (s_play_active && AUDIO_APP_PLAYING != audio_app_state()) {
+    /* 兜底收尾：仲裁 on_done 未覆盖的极端路径（被外部 stop_play 等）——只在
+     * 当前 owner 已不是媒体回放时清标志，避免把"别人正在播"误判成自己还在播 */
+    if (s_play_active && ARB_SRC_MEDIA != arb_owner()) {
         s_play_active = false;
     }
     return s_play_active;

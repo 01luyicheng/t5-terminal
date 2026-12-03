@@ -9,6 +9,7 @@
 #include "ui_kbd.h"
 #include "ui_theme.h" /* 波 2b：设计令牌（按下态） */
 #include "audio_app.h"
+#include "audio_arbiter.h"
 #include "voice_memo.h" /* v0.11：媒体页保存的录音同步落一份进 memo/（wave2b INTEGRATION §5） */
 #include "camera_app.h"
 #include "fs_app.h"
@@ -165,19 +166,24 @@ static void play_cb(lv_event_t *e)
 {
     (void)e;
 
-    if (AUDIO_APP_PLAYING == audio_app_state()) {
-        audio_app_stop_play();
+    if (ARB_SRC_RECPLAY == arb_owner()) {
+        arb_release(ARB_SRC_RECPLAY); /* 正在播本页录音：只停自己 */
     } else {
-        int rt = audio_app_start_play();
+        uint32_t len = 0;
+        const uint8_t *pcm = audio_app_pcm(&len);
+        int rt;
 
-        if (rt != 0) {
-            /* 波 2b：错误码直出 → 人话 + 下一步 */
-            if (OPRT_COM_ERROR == rt) {
-                snprintf(s_shot_text, sizeof(s_shot_text), "还没有录音，先录音再回放");
-            } else {
+        if (NULL == pcm || 0 == len) {
+            snprintf(s_shot_text, sizeof(s_shot_text), "还没有录音，先录音再回放");
+        } else {
+            /* v0.13 整改 2-C：就地回放录音缓冲（pcm == audio_app_pcm()，不拷贝、
+             * 不破坏未落盘录音），按媒体优先级交给统一仲裁。白噪音更低会被
+             * 抢占；等权/更高在播则 BUSY，提示稍后再试 */
+            rt = arb_request(ARB_SRC_RECPLAY, ARB_PRIO_MEDIA, pcm, len, 100, NULL, NULL);
+            if (ARB_OK != rt) {
                 snprintf(s_shot_text, sizeof(s_shot_text), "回放失败：音频被占用，请稍后再试");
+                PR_ERR("play submit failed: %d", rt);
             }
-            PR_ERR("play start failed: %d", rt);
         }
     }
     rec_text_update();
@@ -437,9 +443,8 @@ void ui_media_on_show(void)
 
 void ui_media_on_hide(void)
 {
-    if (AUDIO_APP_PLAYING == audio_app_state()) {
-        audio_app_stop_play();
-    }
+    /* 只停本页自己占着的回放/录音，不误杀他声（白噪音/铃声） */
+    arb_release(ARB_SRC_RECPLAY);
     if (AUDIO_APP_RECORDING == audio_app_state()) {
         audio_app_stop_rec();
     }

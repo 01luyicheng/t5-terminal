@@ -16,7 +16,8 @@
 
 #include "pomo.h"
 #include "audio_app.h"
-#include "sleepbox.h"
+#include "audio_arbiter.h"
+#include "sleepbox.h"    /* 业务策略：铃响时背景白噪音应永久停止（不自动恢复） */
 #include "ui_notify.h"   /* 波 1：段完成全局事件（事件区 + 亮屏弹回专注页） */
 #include "ui_app.h"      /* UI_APP_ID_POMO（弹回目标） */
 #include "ui_settings.h" /* v0.12.1：铃声音量三档（结束铃统一缩放入口） */
@@ -355,46 +356,24 @@ static void __bell_build(void)
 }
 
 /**
- * @brief 响一声。音频被占用或有未保存录音就放弃这一拍，下个节拍点再试；
- *        例外：占通道的是睡眠盒白噪音（4s 块 ~97% 占空比的无缝续播）时
- *        抢停后本拍直接提交——铃优先于背景声（wave3b §1，kitchen 同款）
+ * @brief 响一声。经统一音频仲裁提交（ARB_PRIO_RING）：
+ *        - 白噪音/提示音等更低优先级在播 → 仲裁器抢占并通知原 owner；
+ *        - 录音/未落盘录音/等权或更高在播 → 返回 BUSY，下个节拍点再试。
+ *        本函数不再手写"谁让谁"，恢复/重试节奏仍由本模块节拍驱动。
  */
 static void __ring_once(void)
 {
-    AUDIO_APP_STATE_E st;
-
     if (NULL == s_bell || !audio_app_ready()) {
         return; /* 无铃声资源：UI 靠 RING 状态闪烁提示，流程不中断 */
     }
-    st = audio_app_state();
-    if (AUDIO_APP_RECORDING == st) {
-        return; /* 录音中不抢占 */
-    }
-    if (AUDIO_APP_PLAYING == st && !sleepbox_noise_playing()) {
-        return; /* 别人的播放（备忘录/媒体回放等）：下个节拍点再试 */
-    }
-    /* 断噪音续播（含铃在 4s 块间隙插队的场景）。未开噪音时空操作；线程侧
-     * 只断续播不调 stop，本模块下面同步停音。铃播完后噪音不自动恢复 */
+    /* 业务策略（非"让路守卫"）：铃响时背景白噪音应永久停止、不自动恢复，
+     * 否则 3 声/组的铃声节奏会被续播的噪音在间隙打断。喇叭抢占交给仲裁器
+     * （RING 50 > NOISE 10），这里只表达"关掉背景"的意图 */
     sleepbox_noise_yield();
-    if (AUDIO_APP_PLAYING == st) {
-        (void)audio_app_stop_play(); /* 停掉在播的噪音块，立即给铃让通道 */
-    }
-    if (audio_app_rec_pending()) {
-        /* S3：缓冲里有未保存录音（媒体页录了还没点保存），play_extern 一响
-         * 就会覆盖它。本声降级为屏幕闪烁（RING 态 UI 本就有 250ms 闪烁），
-         * 录音被保存/清除后自动恢复。
-         * wave3 审查修复：不再用 READY && audio_app_bytes()>0 反推——
-         * play_extern 播放也要写 s_rec_bytes 当长度（audio_app.c:175 播放
-         * 线程 total=s_rec_bytes）且播完回 READY 不清零（只有 start_rec
-         * 清，:336），备忘录/留言机每播一条就残留一次，旧守卫会把"刚播完
-         * 一条留言"永久误判成"有未保存录音"，铃声静默到下一次录音为止。
-         * 改读 audio_app_rec_pending()（录音链路的专用标志），播放残留
-         * bytes 不再影响铃声 */
-        return;
-    }
     /* 铃声音量三档（惊艳包 B）：gain<100 时 audio_app 锁内统一缩放 PCM。
      * 本函数在工作线程（pomo 线程）调用：getter lazy 读 KV 后只读内存 */
-    (void)audio_app_play_extern_vol(s_bell, BELL_BYTES, ui_settings_bell_gain_pct());
+    (void)arb_request(ARB_SRC_POMO, ARB_PRIO_RING, s_bell, BELL_BYTES, ui_settings_bell_gain_pct(),
+                      NULL, NULL);
 }
 
 /* ---------- 状态机 ---------- */
@@ -531,11 +510,9 @@ static void __on_giveup(void)
     } else {
         PR_NOTICE("pomo giveup (no record, phase=%s)", __phase_name(s_phase));
     }
-    /* G7：audio_app_stop_play 内部会无条件 tdl_audio_play_stop + 置 abort，
-     * 先确认 PLAYING 再调，避免对录音/空闲态误发停止 */
-    if (AUDIO_APP_PLAYING == audio_app_state()) {
-        (void)audio_app_stop_play(); /* 若有一声还在播，掐掉 */
-    }
+    /* 只停"本番茄钟"自己占着的喇叭（仲裁器按 owner 精确释放），不误杀
+     * 音量/白噪音/其他来源的声音 */
+    arb_release(ARB_SRC_POMO);
     s_st = POMO_ST_IDLE;
     s_phase = POMO_PHASE_FOCUS;
     s_round = 0;
@@ -549,10 +526,8 @@ static void __on_ack(uint32_t now)
     if (POMO_ST_RING != s_st) {
         return;
     }
-    /* G7：先确认 PLAYING 再停（理由同 __on_giveup） */
-    if (AUDIO_APP_PLAYING == audio_app_state()) {
-        (void)audio_app_stop_play(); /* 正在响的这一声掐掉 */
-    }
+    /* 只停本番茄钟自己的响铃（按 owner 释放，不误杀他声） */
+    arb_release(ARB_SRC_POMO);
     s_st = POMO_ST_RUN;
     /* 响铃太久导致新段也耗尽：确认即推进，下一段立刻开始并重新进入 RING 提示 */
     if ((int32_t)(now - s_end_ms) >= 0) {

@@ -48,8 +48,23 @@ int audio_app_play_extern(const uint8_t *pcm, uint32_t bytes);
  * 语义同 play_extern，提交前在 audio_app 锁内、播放线程拿到信号量之前对
  * PCM 做 int16 缩放（gain_pct=100 时零拷贝开销直接走原路径），__clamp 防溢出。
  * 只给"铃声/提示音"调用方用（kitchen/pomo/family_note 提示音）；备忘录回放
- * 与白噪音（自带 sleepbox 侧三档）必须继续走 play_extern，不在此乘系数 */
+ * 与白噪音（自带 sleepbox 侧三档）必须继续走 play_extern，不在此乘系数。
+ * 例外：pcm == audio_app_pcm()（就地播录音缓冲）时跳过 memcpy。 */
 int audio_app_play_extern_vol(const uint8_t *pcm, uint32_t bytes, uint32_t gain_pct);
+
+/* v0.13 整改 2-C：仲裁器专用"抢占/换曲"提交——即使当前 PLAYING 也在锁内
+ * 停掉旧播放、换上新 PCM 并重新起播，无 stop→play 竞态（用 s_play_gen 代号
+ * 让旧播放线程退出时不覆盖新播放状态）。仅 audio_arbiter 调用；普通调用方
+ * 继续用 play_extern_vol。录音中（RECORDING）返回错误。 */
+int audio_app_play_replace(const uint8_t *pcm, uint32_t bytes, uint32_t gain_pct);
+
+/* 取录音缓冲指针与当前长度（用于媒体页"就地回放已录音频"——不拷贝、不破坏
+ * 未落盘录音）。未就绪返回 NULL。 */
+const uint8_t *audio_app_pcm(uint32_t *len);
+
+/* 注册播放线程"自然结束"回调（仲裁器清 owner 用）：一次只有一个监听者，
+ * 传 NULL 取消。回调在 AUDIO 播放线程、且已释放 audio 锁后被调用。 */
+void audio_app_set_play_end_hook(void (*hook)(void));
 
 /* 缓冲里是否有"录音产生且尚未保存"的数据（铃声 S3 守卫专用：调用方在
  * play_extern 之前查询，命中则让路。play_extern 的播放残留不算——播放
