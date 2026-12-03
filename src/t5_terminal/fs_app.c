@@ -5,6 +5,7 @@
 
 #include "fs_app.h"
 #include "net_app.h"
+#include "cfg_store.h" /* 阶段2-B：ext.conf 里的 VNC 口令属凭据，写入收口 */
 #include "fs_posix_shim.h"
 #include "tkl_fs.h"
 
@@ -143,12 +144,17 @@ static void __ext_conf_apply(const char *ssid, const char *pass, const char *hos
         }
     }
 
-    /* VNC 口令：日志只打长度，不打印明文 */
-    if ('\0' != vnc_pass[0] && !__kv_has(FS_APP_VNC_KV_PASS)) {
-        if (OPRT_OK == tal_kv_set(FS_APP_VNC_KV_PASS, (const uint8_t *)vnc_pass, strlen(vnc_pass))) {
-            PR_NOTICE("fs_app ext.conf vnc pass saved len=%u", (unsigned)strlen(vnc_pass));
-        } else {
-            PR_WARN("fs_app ext.conf vnc pass save failed");
+    /* VNC 口令：日志只打长度，不打印明文；属凭据，读写经 cfg_store */
+    if ('\0' != vnc_pass[0]) {
+        size_t probe = 0;
+
+        if (CFG_STORE_OK != cfg_store_get_cred(FS_APP_VNC_KV_PASS, NULL, 0, &probe)) {
+            if (CFG_STORE_OK == cfg_store_set_cred(FS_APP_VNC_KV_PASS, vnc_pass,
+                                                   strlen(vnc_pass))) {
+                PR_NOTICE("fs_app ext.conf vnc pass saved len=%u", (unsigned)strlen(vnc_pass));
+            } else {
+                PR_WARN("fs_app ext.conf vnc pass save failed");
+            }
         }
     }
 }

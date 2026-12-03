@@ -17,6 +17,7 @@
 #include "fs_app.h"
 #include "tf_check.h"
 #include "audio_app.h"
+#include "cfg_store.h"
 #include "net_app.h"
 #include "key_app.h"
 #include "ssh_client.h"
@@ -68,6 +69,11 @@ void user_main(void)
 
     /* 板级外设：音频/按键/LED + LCD(ILI9488) + 触摸(GT1151) + 相机(GC2145) */
     board_register_hardware();
+
+    /* 配置存储：tal_kv_init 全仓唯一入口（幂等）。必须早于任何可能读凭据的
+     * 线程（gw_client_init 的后台线程、net_app、key_app）。重复调用是安全的，
+     * 但 SDK 的 tal_kv_init 本身不幂等——所以只允许经 cfg_store_init 调。 */
+    (void)cfg_store_init();
 
     /* 跨模块 TLS 握手串行化锁：weather/llm 两条 TLS 握手段共用，必须在任何
      * 网络线程拉起前（单线程启动阶段）建好，避免懒初始化竞态。gateway_client

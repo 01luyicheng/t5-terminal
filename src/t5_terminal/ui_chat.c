@@ -199,12 +199,15 @@ static void cfg_open_cb(lv_event_t *e)
     lv_obj_set_style_text_color(lbl, lv_color_hex(0x93c5fd), 0);
     lv_obj_set_pos(lbl, 10, 8);
 
-    /* 顺序与 cfg_save_cb 的 child 索引一致：key/host/model */
+    /* 子控件顺序：0 标题、1 key、2 服务、3 模型。回填必须与创建顺序严格对齐：
+     * 历史 bug（审计 06/09 号 P1）把 host 填进 key 框、model 填进服务框，一保存
+     * 就把 KV 里的 key/host 互相覆盖。key 属凭据，按掩码铁律一律不回填（留空=
+     * 保持原值），host/model 是普通配置，回填真值。 */
     cfg_ta(panel, 40, "API Key（留空=不修改）", true);
     cfg_ta(panel, 84, "服务地址 https://api.example.com", false);
     cfg_ta(panel, 128, "模型名 gpt-4o-mini", false);
-    lv_textarea_set_text(lv_obj_get_child(panel, 1), host);
-    lv_textarea_set_text(lv_obj_get_child(panel, 2), model);
+    lv_textarea_set_text(lv_obj_get_child(panel, 2), host);
+    lv_textarea_set_text(lv_obj_get_child(panel, 3), model);
 
     lbl = lv_label_create(panel);
     snprintf(host, sizeof(host), "%s", llm_pin_text());

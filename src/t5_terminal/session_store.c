@@ -12,6 +12,7 @@
  */
 
 #include "session_store.h"
+#include "cfg_store.h" /* 阶段2-B：vnc_pass / ssh_cfg 含口令，属凭据读取收口 */
 #include "tal_api.h"
 #include "tal_kv.h"
 
@@ -138,7 +139,7 @@ static int split_record(char *line, char *out[], int max)
 
 static void store_load(void)
 {
-    uint8_t *val = NULL;
+    static char val[BUF_LEN + 1]; /* 会话表整串（含每条会话口令），走 cfg_store */
     size_t len = 0;
     char *p = NULL;
     char *nl = NULL;
@@ -147,26 +148,24 @@ static void store_load(void)
     s_loaded = true;
     s_count = 0;
 
-    if (0 != tal_kv_get(KV_KEY, &val, &len) || NULL == val) {
+    val[0] = '\0';
+    if (CFG_STORE_OK != cfg_store_get_cred(KV_KEY, val, sizeof(val), &len) || 0 == len) {
         return;
     }
     /* 头行 v1 / v2；v2 起每行多一个口令字段 */
-    if (len < 2 || 'v' != ((const char *)val)[0]) {
+    if (len < 2 || 'v' != val[0]) {
         PR_ERR("SESS: bad kv header, reset list");
-        tal_kv_free(val);
         return;
     }
-    ver = atoi((const char *)val + 1);
+    ver = atoi(val + 1);
     if (ver < 1 || ver > 2) {
         PR_ERR("SESS: unknown kv version %d, reset list", ver);
-        tal_kv_free(val);
         return;
     }
 
     /* KV 解密后末尾已补 '\0'，直接按文本切行 */
-    nl = strchr((char *)val, '\n');
+    nl = strchr(val, '\n');
     if (NULL == nl) {
-        tal_kv_free(val);
         return;
     }
     p = nl + 1;
@@ -218,7 +217,6 @@ static void store_load(void)
         p = nl + 1;
     }
 
-    tal_kv_free(val);
     PR_NOTICE("SESS: loaded %d session(s), fmt v%d", s_count, ver);
 }
 
@@ -227,7 +225,7 @@ static void store_save(void)
     int n = 0;
 
     if (s_count <= 0) {
-        (void)tal_kv_del(KV_KEY);
+        (void)cfg_store_set_cred(KV_KEY, NULL, 0); /* 空表 = 删除（整串含每条会话口令） */
         return;
     }
 
@@ -252,7 +250,7 @@ static void store_save(void)
         s_buf[n - 1] = '\0';
     }
 
-    if (0 != tal_kv_set(KV_KEY, (const uint8_t *)s_buf, strlen(s_buf))) {
+    if (CFG_STORE_OK != cfg_store_set_cred(KV_KEY, s_buf, strlen(s_buf))) {
         PR_ERR("SESS: kv write failed");
     }
 }
@@ -384,7 +382,6 @@ const char *session_store_proto_text(uint8_t proto)
 
 int session_store_cred(uint8_t proto, char *pass, uint32_t len, bool *use_key)
 {
-    uint8_t *val = NULL;
     size_t n = 0;
     char buf[257];
     char *line[5] = {0};
@@ -401,21 +398,18 @@ int session_store_cred(uint8_t proto, char *pass, uint32_t len, bool *use_key)
 
     /* RDP 走 xrdp 的 VNC 后端，凭据与 VNC 共用同一槽位 */
     if (SESSION_PROTO_VNC == proto || SESSION_PROTO_RDP == proto) {
-        if (0 != tal_kv_get("vnc_pass", &val, &n) || NULL == val) {
+        /* VNC 口令属凭据：经 cfg_store 读（二进制安全，无值返回非 0） */
+        if (CFG_STORE_OK != cfg_store_get_cred("vnc_pass", buf, sizeof(buf), &n)) {
             return -1;
         }
-        snprintf(pass, len, "%s", (const char *)val);
-        tal_kv_free(val);
+        snprintf(pass, len, "%s", buf);
         return 0;
     }
 
-    if (0 != tal_kv_get("ssh_cfg", &val, &n) || NULL == val) {
+    /* ssh_cfg 含 SSH 密码：整串属凭据，经 cfg_store 读 */
+    if (CFG_STORE_OK != cfg_store_get_cred("ssh_cfg", buf, sizeof(buf), &n)) {
         return -1;
     }
-    n = (n < sizeof(buf) - 1) ? n : sizeof(buf) - 1;
-    memcpy(buf, val, n);
-    buf[n] = '\0';
-    tal_kv_free(val);
 
     /* host\nport\nuser\npass\nuse_key */
     line[nl++] = buf;

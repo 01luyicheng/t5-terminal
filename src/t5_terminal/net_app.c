@@ -3,6 +3,7 @@
  * @brief P4 联网层实现：KV 凭据 + Wi-Fi station 连接
  */
 #include "net_app.h"
+#include "cfg_store.h"
 
 #include "tal_api.h"
 #include "tal_kv.h"
@@ -12,8 +13,8 @@
 #include <stdio.h>
 #include <string.h>
 
-#define NET_APP_KV_SEED "vmlkasdh93dlvlcy"
-#define NET_APP_KV_KEY  "dflfuap134ddlduq"
+/* Wi-Fi 凭据（SSID + 口令）的存取已收口到 cfg_store（阶段 2-B）：口令属凭据类。
+ * KV 初始化也由 cfg_store_init() 幂等完成，本文件不再直接 tal_kv_init。 */
 #define NET_APP_CFG_KEY "wifi_cfg"
 
 /* 状态与对外可见数据，回调线程会写，业务线程会读，统一加 volatile */
@@ -22,7 +23,6 @@ static char s_ip[20];
 static char s_ssid[33];
 static char s_pass[65];
 static bool s_have_cfg = false;
-static bool s_kv_inited = false;
 static bool s_inited = false;
 
 /* ---------- Wi-Fi 扫描 ---------- */
@@ -64,19 +64,7 @@ static void __net_schedule(uint32_t delay_ms)
 
 static int __net_app_kv_init(void)
 {
-    int rt;
-
-    if (s_kv_inited) {
-        return OPRT_OK;
-    }
-
-    /* 重复初始化要容忍，SDK 内部可能已经初始化过 KV */
-    rt = tal_kv_init(&(tal_kv_cfg_t){.seed = NET_APP_KV_SEED, .key = NET_APP_KV_KEY});
-    if (OPRT_OK != rt) {
-        PR_ERR("kv init failed, maybe already inited: %d", rt);
-    }
-
-    s_kv_inited = true;
+    (void)cfg_store_init(); /* 幂等：tal_kv_init 全仓只调一次（见 cfg_store.h 铁律 2） */
     return OPRT_OK;
 }
 
@@ -515,7 +503,7 @@ int net_app_save_cfg(const char *ssid, const char *pass)
         return OPRT_INVALID_PARM;
     }
 
-    rt = tal_kv_set(NET_APP_CFG_KEY, (const uint8_t *)buf, (size_t)len);
+    rt = cfg_store_set_cred_if_changed(NET_APP_CFG_KEY, buf, (size_t)len);
     if (OPRT_OK != rt) {
         PR_ERR("save wifi cfg failed: %d", rt);
         return rt;
@@ -528,9 +516,9 @@ int net_app_save_cfg(const char *ssid, const char *pass)
 
 int net_app_load_cfg(char *ssid, size_t sl, char *pass, size_t pl)
 {
-    uint8_t *val = NULL;
+    char val[104]; /* 与 save 侧 buf 同尺寸：ssid(<=32) + '\n' + pass(<=64) */
     size_t len = 0;
-    uint8_t *nl;
+    char *nl;
     size_t n;
     size_t off;
     int rt;
@@ -541,11 +529,8 @@ int net_app_load_cfg(char *ssid, size_t sl, char *pass, size_t pl)
 
     __net_app_kv_init();
 
-    rt = tal_kv_get(NET_APP_CFG_KEY, &val, &len);
-    if (OPRT_OK != rt || NULL == val || 0 == len) {
-        if (NULL != val) {
-            tal_kv_free(val);
-        }
+    rt = cfg_store_get_cred(NET_APP_CFG_KEY, val, sizeof(val), &len);
+    if (CFG_STORE_OK != rt || 0 == len) {
         return 0;
     }
 
@@ -574,11 +559,9 @@ int net_app_load_cfg(char *ssid, size_t sl, char *pass, size_t pl)
         if (n >= pl) {
             n = pl - 1;
         }
-        memcpy(pass, (uint8_t *)val + off, n);
+        memcpy(pass, val + off, n);
         pass[n] = '\0';
     }
-
-    tal_kv_free(val);
 
     if ('\0' == ssid[0]) {
         return 0;
@@ -597,8 +580,9 @@ int net_app_forget(void)
 
     have = net_app_load_cfg(ssid, sizeof(ssid), pass, sizeof(pass));
     if (have > 0) {
-        rt = tal_kv_del(NET_APP_CFG_KEY);
-        if (OPRT_OK != rt) {
+        /* 凭据删除也走 cfg_store（len=0 → 删除），保持"凭据只经一个口" */
+        rt = cfg_store_set_cred(NET_APP_CFG_KEY, NULL, 0);
+        if (CFG_STORE_OK != rt) {
             PR_ERR("forget wifi: kv del failed: %d", rt);
             return rt;
         }

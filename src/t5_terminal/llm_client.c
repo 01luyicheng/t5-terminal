@@ -8,6 +8,7 @@
 #include "tal_api.h"
 #include "tal_kv.h"
 
+#include "cfg_store.h" /* 阶段2-B：LLM API key 属凭据，读写收口到此 */
 #include "tls_lock.h" /* 跨模块 TLS 握手串行化锁（与 weather_client 共用） */
 #include "t5_http.h" /* 公共 HTTP/TLS 传输层（阶段2-A：收敛连接/TLS/收发/头解析/TOFU） */
 
@@ -123,7 +124,9 @@ static int __cfg_load(LLM_CFG_T *c)
     memset(c, 0, sizeof(*c));
     (void)__kv_str(LLM_KV_HOST, c->host, sizeof(c->host));
     (void)__kv_str(LLM_KV_MODEL, c->model, sizeof(c->model));
-    (void)__kv_str(LLM_KV_KEY, c->key, sizeof(c->key));
+    /* key 属凭据：走 cfg_store（server/模型名仍是普通设置，留在 __kv_str） */
+    c->key[0] = '\0';
+    (void)cfg_store_get_cred(LLM_KV_KEY, c->key, sizeof(c->key), NULL);
 
     if ('\0' == c->host[0]) {
         snprintf(c->host, sizeof(c->host), "https://api.openai.com");
@@ -159,13 +162,14 @@ int llm_save_cfg(const char *key, const char *host, const char *model)
 
     /* 空字段保留原值：避免界面上留空把 key 清掉 */
     if (NULL != key && '\0' != key[0]) {
-        rt = tal_kv_set(LLM_KV_KEY, (const uint8_t *)key, strlen(key));
-        if (OPRT_OK != rt) {
-            PR_ERR("llm save key failed: %d", rt);
-            return rt;
+        /* API key 属凭据（阶段2-B 收口到 cfg_store）。if_changed：配置弹窗
+         * 不回填 key（留空=保持原值），若回填真值则未改不落盘。 */
+        if (CFG_STORE_OK != cfg_store_set_cred_if_changed(LLM_KV_KEY, key, strlen(key))) {
+            PR_ERR("llm save key failed");
+            return OPRT_COM_ERROR;
         }
     } else {
-        (void)__kv_str(LLM_KV_KEY, cur, sizeof(cur));
+        (void)cfg_store_get_cred(LLM_KV_KEY, cur, sizeof(cur), NULL);
         if ('\0' == cur[0]) {
             PR_WARN("llm save: empty key, chat will prompt for configuration");
         }
@@ -193,10 +197,13 @@ int llm_save_cfg(const char *key, const char *host, const char *model)
 bool llm_has_key(void)
 {
     char key[LLM_KEY_MAX + 1];
+    size_t n = 0;
 
-    (void)__kv_str(LLM_KV_KEY, key, sizeof(key));
+    if (CFG_STORE_OK != cfg_store_get_cred(LLM_KV_KEY, key, sizeof(key), &n)) {
+        return false;
+    }
 
-    return ('\0' != key[0]);
+    return (0 != n);
 }
 
 const char *llm_pin_text(void)

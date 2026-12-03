@@ -35,6 +35,7 @@
 #include "ui_ds.h" /* M3.3：按钮/状态行组件（含 ui_theme 令牌） */
 #include "vnc_client.h"
 
+#include "cfg_store.h" /* 阶段2-B：VNC 口令属凭据，读写收口到此 */
 #include "tal_api.h"
 #include "tal_kv.h"
 
@@ -190,7 +191,9 @@ static void __load_cfg(void)
     char proto[8] = "";
 
     (void)__kv_read(KV_HOST, s_host, sizeof(s_host));
-    (void)__kv_read(KV_PASS, s_pass, sizeof(s_pass));
+    /* VNC 口令属凭据：走 cfg_store；无值时置空（面板只显示"未设置"） */
+    s_pass[0] = '\0';
+    (void)cfg_store_get_cred(KV_PASS, s_pass, sizeof(s_pass), NULL);
     (void)__kv_read(KV_PROTO, proto, sizeof(proto));
     s_proto = (0 == strcmp(proto, "rdp")) ? SESSION_PROTO_RDP : SESSION_PROTO_VNC;
 }
@@ -210,7 +213,9 @@ static void __save_cfg(void)
         }
     }
     __kv_write(KV_HOST, s_host);
-    __kv_write(KV_PASS, s_pass);
+    /* VNC 口令属凭据：if_changed 避免"只改主机"时重复写同一口令；
+     * 口令为空则删除（与旧行为一致：清空即无口令） */
+    (void)cfg_store_set_cred_if_changed(KV_PASS, s_pass, strlen(s_pass));
     __kv_write(KV_PROTO, (SESSION_PROTO_RDP == s_proto) ? "rdp" : "vnc");
     PR_NOTICE("VNC cfg saved: proto=%s host=%s pass=%s",
               (SESSION_PROTO_RDP == s_proto) ? "RDP(vnc-backend)" : "VNC", s_host,

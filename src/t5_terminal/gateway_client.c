@@ -21,7 +21,8 @@
 #include "tal_api.h"
 #include "tal_kv.h"
 
-#include "tls_lock.h" /* 跨模块 TLS 握手串行化锁（与 llm/weather 共用） */
+#include "cfg_store.h" /* 阶段2-B：网关 token 属凭据，读写收口到此 */
+#include "tls_lock.h"  /* 跨模块 TLS 握手串行化锁（与 llm/weather 共用） */
 #include "t5_http.h"  /* 公共 HTTP/TLS 传输层（阶段2-A：收敛连接/TLS/收发/头解析/TOFU） */
 
 #include "ui_notify.h"
@@ -173,7 +174,11 @@ int gw_cfg_load(char *host, size_t host_len, char *token, size_t token_len)
         return -1;
     }
     (void)__kv_str(GW_KV_HOST, host, host_len);
-    (void)__kv_str(GW_KV_TOKEN, token, token_len);
+    /* token 是凭据：走 cfg_store（二进制安全 + 掩码防线）；无值时置空 */
+    token[0] = '\0';
+    if (CFG_STORE_OK != cfg_store_get_cred(GW_KV_TOKEN, token, token_len, NULL)) {
+        token[0] = '\0';
+    }
     return ('\0' != host[0]) ? 0 : -1;
 }
 
@@ -189,8 +194,10 @@ int gw_cfg_save(const char *host, const char *token)
         }
     }
     if (NULL != token && '\0' != token[0]) {
-        rt = tal_kv_set(GW_KV_TOKEN, (const uint8_t *)token, strlen(token));
-        if (OPRT_OK != rt) {
+        /* if_changed：界面回填真值 + password 模式，用户没改就不写；
+         * 若误传 "********" 掩码，cfg_store 会拒绝（CFG_STORE_ERR_MASK） */
+        rt = cfg_store_set_cred_if_changed(GW_KV_TOKEN, token, strlen(token));
+        if (CFG_STORE_OK != rt) {
             PR_ERR("gw save token failed: %d", rt);
             return rt;
         }
@@ -204,9 +211,12 @@ int gw_cfg_save(const char *host, const char *token)
 bool gw_has_token(void)
 {
     char token[GW_TOKEN_MAX + 1];
+    size_t n = 0;
 
-    (void)__kv_str(GW_KV_TOKEN, token, sizeof(token));
-    return ('\0' != token[0]);
+    if (CFG_STORE_OK != cfg_store_get_cred(GW_KV_TOKEN, token, sizeof(token), &n)) {
+        return false;
+    }
+    return (0 != n);
 }
 
 const char *gw_pin_text(void)

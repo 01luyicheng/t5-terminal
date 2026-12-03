@@ -24,6 +24,7 @@
 #include "gateway_client.h"
 #include "net_app.h"
 #include "key_app.h"
+#include "cfg_store.h" /* 阶段2-B：SSH 凭据 / 网关 token 的读写唯一入口 */
 #include "ui_theme.h" /* 波 1：设计令牌（内存信息行由状态栏迁入本页） */
 #include "tal_api.h"
 
@@ -319,28 +320,15 @@ lv_obj_t *ui_settings_selftest_ta(void)
     return s_host_ta;
 }
 
-/* 从 KV 的 host\nport\nuser\npass\nuse_key 恢复界面 */
+/* 从 KV 的 host\nport\nuser\npass\nuse_key 恢复界面（密码属凭据，经 cfg_store 读） */
 static void load_ssh_cfg(void)
 {
-    uint8_t *val = NULL;
-    size_t len = 0;
     char buf[SSH_CFG_KV_LEN + 1];
     size_t n = 0;
 
-    if (0 != tal_kv_get(SSH_CFG_KV_KEY, &val, &len)) {
+    if (CFG_STORE_OK != cfg_store_get_cred(SSH_CFG_KV_KEY, buf, sizeof(buf), &n) || 0 == n) {
         return;
     }
-    if (NULL == val || len == 0) {
-        if (val != NULL) {
-            tal_kv_free(val);
-        }
-        return;
-    }
-
-    n = (len < SSH_CFG_KV_LEN) ? len : SSH_CFG_KV_LEN;
-    memcpy(buf, val, n);
-    buf[n] = '\0';
-    tal_kv_free(val);
 
     char *p = buf;
     char *line = NULL;
@@ -534,7 +522,8 @@ static void save_cb(lv_event_t *e)
     cfg_from_ui(&cfg);
     snprintf(kv, sizeof(kv), "%s\n%u\n%s\n%s\n%d", cfg.host, (unsigned)cfg.port, cfg.user,
              cfg.password, cfg.use_key ? 1 : 0);
-    krt = tal_kv_set(SSH_CFG_KV_KEY, (const uint8_t *)kv, strlen(kv));
+    /* 凭据含 SSH 密码：经 cfg_store 落盘；if_changed 避免"打开→保存"空写 flash */
+    krt = cfg_store_set_cred_if_changed(SSH_CFG_KV_KEY, kv, strlen(kv));
 
     if (0 != krt) {
         msg_set("保存失败：存储写入出错", UI_COL_ERR_TEXT);
@@ -663,8 +652,8 @@ static void reset_key_apply(void)
         return;
     }
 
-    drt = tal_kv_del("ssh_key_ec");
-    if (0 != drt) {
+    drt = cfg_store_set_cred("ssh_key_ec", NULL, 0); /* len=0 → 删除该凭据 */
+    if (CFG_STORE_OK != drt) {
         msg_set("密钥重置失败", UI_COL_ERR_TEXT);
         PR_ERR("SET key reset failed: %d", drt);
     } else {
@@ -830,7 +819,12 @@ static void gw_reset_pin_cb(lv_event_t *e)
                  gw_forget_pin_apply);
 }
 
-/* 从 KV 回填网关 HOST/TOKEN（token 不显示明文：仅显示掩码占位） */
+/* 从 KV 回填网关 HOST/TOKEN
+ *
+ * 掩码铁律（阶段 2-B）：输入框只回填真值，遮挡交给控件的 password 模式
+ * （s_gw_token_ta 已设 lv_textarea_set_password_mode）。绝不把 "********"
+ * 写进输入框——否则保存/测连会把它当真 token 落盘，静默毁掉凭据（审计 06/09
+ * 号 P1）。清空输入框表示"保持原值"：gw_cfg_save 对空 token 不写。 */
 static void load_gw_cfg(void)
 {
     char host[GW_HOST_MAX + 1];
@@ -843,8 +837,7 @@ static void load_gw_cfg(void)
         lv_textarea_set_text(s_gw_host_ta, host);
     }
     if (NULL != s_gw_token_ta && '\0' != token[0]) {
-        /* 掩码显示：不回显明文，只放占位提示"已保存，长按可改" */
-        lv_textarea_set_text(s_gw_token_ta, "********");
+        lv_textarea_set_text(s_gw_token_ta, token); /* password 模式显示为圆点 */
     }
 }
 

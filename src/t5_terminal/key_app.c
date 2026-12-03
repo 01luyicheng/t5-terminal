@@ -8,6 +8,7 @@
 
 #include "key_app.h"
 
+#include "cfg_store.h" /* 阶段2-B：SSH 主机私钥属凭据，二进制存取收口到此 */
 #include "tal_api.h"
 #include "tal_kv.h"
 
@@ -203,10 +204,11 @@ static int __key_save(void)
     }
 
     p = der + sizeof(der) - (size_t)n;
-    rt = tal_kv_set(KEY_APP_EC_KEY, p, (size_t)n);
-    if (0 != rt) {
+    /* 私钥属凭据：经 cfg_store 二进制落盘；if_changed 避免重复写同一把钥 */
+    rt = cfg_store_set_cred_if_changed(KEY_APP_EC_KEY, p, (size_t)n);
+    if (CFG_STORE_OK != rt) {
         PR_ERR("save ec key failed: %d", rt);
-        return rt;
+        return OPRT_COM_ERROR;
     }
 
     PR_NOTICE("ec key saved to kv (%u bytes)", (unsigned int)n);
@@ -215,16 +217,15 @@ static int __key_save(void)
 
 static int __key_load(void)
 {
-    uint8_t *val = NULL;
+    uint8_t val[160]; /* 与 __key_save 的 DER 缓冲同尺寸 */
     size_t len = 0;
     int ret;
 
-    ret = tal_kv_get(KEY_APP_EC_KEY, &val, &len);
-    if (0 != ret || NULL == val || len < 32) {
-        if (NULL != val) {
-            tal_kv_free(val);
-        }
-        return OPRT_NOT_FOUND;
+    ret = cfg_store_get_cred(KEY_APP_EC_KEY, val, sizeof(val), &len);
+    if (CFG_STORE_OK != ret || len < 32) {
+        /* 缓冲不足属于"存储里有值但读不全"，不能当成"没有钥"去重建覆盖
+         * （否则会把一把好钥悄悄换成新钥，审计 03 号 P2 的触发条件） */
+        return (CFG_STORE_ERR_NOSPACE == ret) ? OPRT_COM_ERROR : OPRT_NOT_FOUND;
     }
 
     mbedtls_pk_init(&s_key);
@@ -232,7 +233,6 @@ static int __key_load(void)
 
     ret = mbedtls_pk_parse_key(&s_key, val, len, NULL, 0,
                                mbedtls_ctr_drbg_random, &s_drbg);
-    tal_kv_free(val);
 
     if (0 != ret) {
         PR_ERR("parse ec key failed: -0x%04x", (unsigned int)-ret);
