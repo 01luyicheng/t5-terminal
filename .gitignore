@@ -1,5 +1,16 @@
-# 涂鸦官方 SDK（约 5G，含子模块）
-src/TuyaOpen/
+# 涂鸦官方 SDK（约 5G，含子模块）——只保留我们自己的 app 源码入库
+src/TuyaOpen/*
+!src/TuyaOpen/apps/
+src/TuyaOpen/apps/*
+!src/TuyaOpen/apps/t5_terminal/
+src/TuyaOpen/apps/t5_terminal/*
+!src/TuyaOpen/apps/t5_terminal/src/
+!src/TuyaOpen/apps/t5_terminal/CMakeLists.txt
+!src/TuyaOpen/apps/t5_terminal/app_default.config
+# 应用的编译产物（149M .build + 1.2G dist）绝不入库
+src/TuyaOpen/apps/t5_terminal/.build/
+src/TuyaOpen/apps/t5_terminal/.cache/
+src/TuyaOpen/apps/t5_terminal/dist/
 
 # 编译产物与原厂整片 dump
 backup/
@@ -31,3 +42,12 @@ firmware/*seg*.bin
 firmware/*_format.bin
 firmware/*_selftest.bin
 firmware/*_tls16k.bin
+
+# ECS 服务网关：本地虚拟环境与大模型文件（不进版本库）
+gateway/.venv/
+gateway/models/*.onnx
+gateway/models/*.onnx.json
+gateway/models/funasr/
+gateway/.pytest_cache/
+gateway/.mypy_cache/
+gateway/.ruff_cache/
