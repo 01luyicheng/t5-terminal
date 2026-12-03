@@ -4,6 +4,13 @@
  *
  * SSH 配置除写入 KV（host\nport\nuser\npass\nuse_key）外，还供 TERM 页
  * 通过 ui_settings_apply_cfg() 取用，避免 TERM 重复解析。
+ *
+ * 布局（P0-5 修复）：内容区实际 412 高（480 - 状态栏 28 - 标签栏 40），
+ * 页改可滚动（仅竖向 + 常显滚动条）；ui_settings_create 内用游标 y 按
+ * 分组累加排布，不再硬编码绝对 y——配置区（状态/输入/网关/铃声/亮度）
+ * 压在 0..410 不滚动即可用，操作行/跳转行/提示行滚动可达（总内容高 554，
+ * 滚动行程 142）。复核 19 指出的两处叠压（网关可用行压令牌框、铃声行压
+ * 亮度滑条）由游标累加自然消除。
  */
 
 #include "ui_settings.h"
@@ -14,6 +21,7 @@
 #include "ui_chat.h"
 #include "ui_bt.h"
 #include "ui_wifi.h"
+#include "gateway_client.h"
 #include "net_app.h"
 #include "key_app.h"
 #include "ui_theme.h" /* 波 1：设计令牌（内存信息行由状态栏迁入本页） */
@@ -24,14 +32,11 @@
 #include <string.h>
 
 #define SET_W         320
-#define SET_ROW_H     28  /* 波 2b：36→28，底部腾给 40 高按钮区 */
+#define SET_ROW_H     28  /* 输入行高（含行距），波 2b：36→28 */
 #define SET_TA_H      28
 #define SET_LABEL_W   76
-#define SET_INPUT_Y0  42  /* 输入区起点（顶部 wifi/key 两行只读状态之下） */
-#define SET_BRIGHT_Y  214 /* 亮度行（滑条 + 免息屏，屏显功耗收纳一行） */
-#define SET_ROW1_Y    258 /* 保存/Wi-Fi/SSH/忘记 */
-#define SET_ROW2_Y    302 /* 认证/息屏/重置密钥 */
-#define SET_ROW3_Y    346 /* AI 对话/AI 配置/蓝牙/Wi-Fi 扫描 */
+#define SET_LINE_H    16  /* 只读状态/提示行高（cjk16 字高） */
+#define SET_BTN_STEP  42  /* 40 高触控行步进（UI_TOUCH_MIN + 2 行距），P0-5 游标式 */
 
 #define SSH_CFG_KV_KEY "ssh_cfg"
 #define SSH_CFG_KV_LEN 256
@@ -75,6 +80,21 @@ static lv_obj_t *s_confirm = NULL;
 static void (*s_confirm_ok_fn)(void) = NULL;
 
 static bool s_use_key = false;
+
+/* ---------- v0.13 ECS 服务网关分组（HOST/TOKEN/测连/指纹重置）----------
+ * 布局紧凑塞进设置页中部空隙：HOST/TOKEN 两行输入 + 一行操作钮（测连/指纹
+ * 重置/保存网关）。token 掩码显示，只进 KV 不回显明文。测连结果走 500ms
+ * 定时器轮询 gw_status() 快照（与本页 status 行同机制，LVGL 线程内安全）。 */
+static lv_obj_t *s_gw_host_ta = NULL;
+static lv_obj_t *s_gw_token_ta = NULL;
+static lv_obj_t *s_gw_avail_lbl = NULL; /* 可用状态行（在线/离线/检测中） */
+static lv_obj_t *s_gw_test_btn = NULL;
+static lv_obj_t *s_gw_test_lbl = NULL;
+static bool s_gw_testing = false;       /* 测连进行中（禁用按钮 + 轮询） */
+
+/* 前向声明（实现见网关事件段；status_refresh/定时器先于其定义使用） */
+static void gw_avail_refresh(void);
+static void gw_test_poll(void);
 
 /* ---------- 工具 ---------- */
 
@@ -464,12 +484,14 @@ static void status_refresh(void)
                  (int)(tal_psram_get_free_heap_size() / 1024));
         status_set_text(s_mem_lbl, buf, s_mem_txt, sizeof(s_mem_txt));
     }
+    gw_avail_refresh(); /* v0.13：网关可用状态行（在线/未连接/检测中） */
 }
 
 static void status_timer_cb(lv_timer_t *t)
 {
     (void)t;
     status_refresh();
+    gw_test_poll();    /* v0.13：轮询网关测连结果（无进行中时轻量 no-op） */
 }
 
 /* ---------- 事件 ---------- */
@@ -659,6 +681,173 @@ static void reset_key_cb(lv_event_t *e)
     confirm_show("确认重置密钥？删除后需重新添加公钥，重启生效。", "确认重置", reset_key_apply);
 }
 
+/* ---------- v0.13 ECS 服务网关分组 ---------- */
+
+/* 测连按钮启用/禁用视觉切换（btn_new 是裸 lv_obj 按钮，无 LVGL 禁用旗标，
+ * 这里手工切底色 + 清 CLICKABLE 表达"忙，别点"） */
+static void gw_test_btn_set(bool en)
+{
+    if (NULL == s_gw_test_btn) {
+        return;
+    }
+    if (en) {
+        lv_obj_add_flag(s_gw_test_btn, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_style_bg_color(s_gw_test_btn, lv_color_hex(UI_COL_TEAL), 0);
+    } else {
+        lv_obj_clear_flag(s_gw_test_btn, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_style_bg_color(s_gw_test_btn, lv_color_hex(UI_COL_DISABLED), 0);
+    }
+}
+
+/* 取网关输入（host/token），host 必填 */
+static bool gw_inputs(char *host, size_t host_len, char *token, size_t token_len)
+{
+    text_copy(host, host_len, s_gw_host_ta);
+    text_copy(token, token_len, s_gw_token_ta);
+    return ('\0' != host[0]);
+}
+
+/* 测连执行体：发 PING（gen 记账，轮询据此判定完成） */
+static void gw_test_apply(void)
+{
+    char host[GW_HOST_MAX + 1];
+    char token[GW_TOKEN_MAX + 1];
+    int rt = 0;
+
+    if (!gw_inputs(host, sizeof(host), token, sizeof(token))) {
+        msg_set("请先填网关地址", UI_COL_WARN);
+        return;
+    }
+    /* 凭据先落 KV：测连也要带 token（服务端 401 判定），保存与测连解耦，
+     * 这样用户"只测连不保存"也能验证 token 是否正确 */
+    if ('\0' != token[0]) {
+        (void)gw_cfg_save(NULL, token);
+    }
+    rt = gw_ping();
+    if (0 == rt) {
+        s_gw_testing = true;
+        gw_test_btn_set(false);
+        if (NULL != s_gw_test_lbl) {
+            lv_label_set_text(s_gw_test_lbl, "测连中");
+        }
+        msg_set("网关测连中…", UI_COL_WARN);
+    } else {
+        msg_set("网关忙，请稍后再试", UI_COL_WARN);
+    }
+}
+
+/* 轮询测连结果（500ms 定时器，LVGL 线程）：状态从 BUSY 落定后取快照显示 */
+static void gw_test_poll(void)
+{
+    gw_status_t st;
+    char buf[120];
+
+    if (!s_gw_testing) {
+        return;
+    }
+    gw_status(&st);
+    if (GW_BUSY == st.state) {
+        return; /* 仍在跑 */
+    }
+    /* 完成/失败：还原按钮 + 显示人话结果 */
+    s_gw_testing = false;
+    gw_ack(); /* 消费快照后回 IDLE（契约 §9：DONE/ERROR → IDLE） */
+    gw_test_btn_set(true);
+    if (NULL != s_gw_test_lbl) {
+        lv_label_set_text(s_gw_test_lbl, "测连");
+    }
+    if ('\0' != st.err_text[0]) {
+        /* 有错误文案 → 展示失败原因（err_text 优先） */
+        snprintf(buf, sizeof(buf), "网关连接失败（%s）", st.err_text);
+        msg_set(buf, UI_COL_ERR_TEXT);
+    } else if (GW_DONE == st.state) {
+        snprintf(buf, sizeof(buf), "网关在线，耗时 %u ms", (unsigned)st.elapsed_ms);
+        msg_set(buf, UI_COL_OK);
+    } else {
+        snprintf(buf, sizeof(buf), "网关连接失败");
+        msg_set(buf, UI_COL_ERR_TEXT);
+    }
+}
+
+/* 可用状态行刷新（随 status_refresh 调）：在线绿/离线灰/未配置中灰 */
+static void gw_avail_refresh(void)
+{
+    if (NULL == s_gw_avail_lbl) {
+        return;
+    }
+    if (s_gw_testing) {
+        lv_label_set_text(s_gw_avail_lbl, "网关：检测中");
+        lv_obj_set_style_text_color(s_gw_avail_lbl, lv_color_hex(UI_COL_WARN), 0);
+        return;
+    }
+    if (gw_available()) {
+        lv_label_set_text(s_gw_avail_lbl, "网关：在线");
+        lv_obj_set_style_text_color(s_gw_avail_lbl, lv_color_hex(UI_COL_OK), 0);
+    } else {
+        lv_label_set_text(s_gw_avail_lbl, "网关：未连接");
+        lv_obj_set_style_text_color(s_gw_avail_lbl, lv_color_hex(UI_COL_TEXT_MID), 0);
+    }
+}
+
+static void gw_test_cb(lv_event_t *e)
+{
+    (void)e;
+    gw_test_apply();
+}
+
+/* 保存网关配置（host + 可选 token），即时生效 */
+static void gw_save_cb(lv_event_t *e)
+{
+    char host[GW_HOST_MAX + 1];
+    char token[GW_TOKEN_MAX + 1];
+
+    (void)e;
+    if (!gw_inputs(host, sizeof(host), token, sizeof(token))) {
+        msg_set("请先填网关地址", UI_COL_WARN);
+        return;
+    }
+    if (0 != gw_cfg_save(host, ('\0' != token[0]) ? token : NULL)) {
+        msg_set("网关保存失败：存储出错", UI_COL_ERR_TEXT);
+        PR_ERR("SET gw save failed");
+        return;
+    }
+    msg_set("网关配置已保存，即时生效", UI_COL_OK);
+    PR_NOTICE("SET gw saved: host=%s token=%s", host, ('\0' != token[0]) ? "set" : "kept");
+    gw_avail_refresh();
+}
+
+/* 指纹重置执行体：confirm 确认后清 gw_pin */
+static void gw_forget_pin_apply(void)
+{
+    gw_forget_pin();
+    msg_set("网关指纹已清除，下次连接重新固定", UI_COL_WARN);
+}
+
+static void gw_reset_pin_cb(lv_event_t *e)
+{
+    (void)e;
+    confirm_show("清除网关证书指纹？下次连接将重新固定新证书指纹。", "确认清除",
+                 gw_forget_pin_apply);
+}
+
+/* 从 KV 回填网关 HOST/TOKEN（token 不显示明文：仅显示掩码占位） */
+static void load_gw_cfg(void)
+{
+    char host[GW_HOST_MAX + 1];
+    char token[GW_TOKEN_MAX + 1];
+
+    if (0 != gw_cfg_load(host, sizeof(host), token, sizeof(token))) {
+        return;
+    }
+    if (NULL != s_gw_host_ta && '\0' != host[0]) {
+        lv_textarea_set_text(s_gw_host_ta, host);
+    }
+    if (NULL != s_gw_token_ta && '\0' != token[0]) {
+        /* 掩码显示：不回显明文，只放占位提示"已保存，长按可改" */
+        lv_textarea_set_text(s_gw_token_ta, "********");
+    }
+}
+
 /* ---------- 息屏策略 ---------- */
 
 static void power_labels_refresh(void)
@@ -800,44 +989,109 @@ lv_obj_t *ui_settings_create(lv_obj_t *page)
     lv_obj_t *lbl = NULL;
     static const char *row_names[6] = {"SSID", "Wi-Fi密码", "HOST", "端口", "用户", "密码"};
     lv_obj_t **row_tas[6] = {&s_ssid_ta, &s_wpass_ta, &s_host_ta, &s_port_ta, &s_user_ta, &s_pass_ta};
+    int y = 2; /* 布局游标（P0-5）：分组依次累加，不再硬编码绝对 y；页高 412
+                * 装不下的尾部随页滚动可达（总内容高 554，行程 142） */
 
-    lv_obj_remove_flag(page, LV_OBJ_FLAG_SCROLLABLE);
+    /* P0-5：页改可滚动（仅竖向 + 常显滚动条）。v0.13 按 480 页高排布而内容区
+     * 实际 412 且不可滚动，row2/row3/提示行被整行裁剪——蓝牙/AI 对话/Wi-Fi
+     * 扫描入口功能级消失、row2 成"有色无字"假按钮条。现配置区压在 0..410
+     * 不滚动即可用，三行操作钮与提示行滚动可达 */
+    lv_obj_add_flag(page, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scroll_dir(page, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(page, LV_SCROLLBAR_MODE_ON);
 
     /* 状态行置顶（波 2b：底部腾给操作区，wifi / key 两行只读） */
     s_wifi_lbl = label_new(page, "Wi-Fi：未连接 -", &lv_font_cjk_16, UI_COL_TEXT_MID);
-    lv_obj_set_pos(s_wifi_lbl, 6, 2);
+    lv_obj_set_pos(s_wifi_lbl, 6, y);
     lv_obj_set_width(s_wifi_lbl, SET_W - 12);
     lv_label_set_long_mode(s_wifi_lbl, LV_LABEL_LONG_DOT);
+    y += SET_LINE_H + 2; /* → 20 */
 
     s_key_lbl = label_new(page, "密钥：-", &lv_font_cjk_16, UI_COL_ACCENT);
-    lv_obj_set_pos(s_key_lbl, 6, 20);
+    lv_obj_set_pos(s_key_lbl, 6, y);
     lv_obj_set_width(s_key_lbl, SET_W - 12);
     lv_label_set_long_mode(s_key_lbl, LV_LABEL_LONG_DOT);
+    y += SET_LINE_H + 6; /* → 42：输入区起点（原 SET_INPUT_Y0） */
 
-    /* 6 个输入行：左标签 + 右文本框，点文本框弹软键盘（波 2b：行高 36→30，
-     * 给亮度行与 40 高按钮区腾位） */
+    /* 6 个输入行：左标签 + 右文本框，点文本框弹软键盘（行高 28，同波 2b） */
     for (int i = 0; i < 6; i++) {
-        int y = SET_INPUT_Y0 + i * SET_ROW_H;
+        int ry = y + i * SET_ROW_H;
 
         lbl = label_new(page, row_names[i], &lv_font_cjk_16, UI_COL_TEXT_MID);
-        lv_obj_set_pos(lbl, 6, y + 6);
+        lv_obj_set_pos(lbl, 6, ry + 6);
         lv_obj_set_width(lbl, SET_LABEL_W);
 
-        *row_tas[i] = ta_new(page, 6 + SET_LABEL_W + 4, y, SET_W - (6 + SET_LABEL_W + 4) - 6, SET_TA_H);
+        *row_tas[i] = ta_new(page, 6 + SET_LABEL_W + 4, ry, SET_W - (6 + SET_LABEL_W + 4) - 6, SET_TA_H);
         lv_obj_add_event_cb(*row_tas[i], ta_focus_cb, LV_EVENT_FOCUSED, NULL);
     }
     lv_textarea_set_text(s_port_ta, "22");
+    y += 6 * SET_ROW_H; /* → 210：网关组起点 */
+
+    /* v0.13 ECS 服务网关组：HOST / TOKEN 两行输入（沿用 SSH 输入行风格）。
+     * TOKEN 走 password 掩码，只进 KV 不回显明文；保存即时生效。可用状态行
+     * （在线/未连接/检测中）占独立一行——复核 19：旧版压在令牌框下半部叠字；
+     * 测连结果复用底部 msg 行 + 500ms 定时器轮询。
+     * 字表：网关地址令牌测连指纹重置已核对（font_audit 通过）。 */
+    {
+        int gw_w = SET_W - (6 + SET_LABEL_W + 4) - 6;
+
+        lbl = label_new(page, "网关地址", &lv_font_cjk_16, UI_COL_ACCENT);
+        lv_obj_set_pos(lbl, 6, y + 6);
+        lv_obj_set_width(lbl, SET_LABEL_W);
+        s_gw_host_ta = ta_new(page, 6 + SET_LABEL_W + 4, y, gw_w, SET_TA_H);
+        lv_textarea_set_max_length(s_gw_host_ta, GW_HOST_MAX);
+        lv_obj_add_event_cb(s_gw_host_ta, ta_focus_cb, LV_EVENT_FOCUSED, NULL);
+        y += SET_ROW_H; /* → 238 */
+
+        lbl = label_new(page, "令牌", &lv_font_cjk_16, UI_COL_ACCENT);
+        lv_obj_set_pos(lbl, 6, y + 6);
+        lv_obj_set_width(lbl, SET_LABEL_W);
+        s_gw_token_ta = ta_new(page, 6 + SET_LABEL_W + 4, y, gw_w, SET_TA_H);
+        lv_textarea_set_password_mode(s_gw_token_ta, true);
+        lv_textarea_set_max_length(s_gw_token_ta, GW_TOKEN_MAX);
+        lv_obj_add_event_cb(s_gw_token_ta, ta_focus_cb, LV_EVENT_FOCUSED, NULL);
+        y += SET_ROW_H; /* → 266 */
+
+        s_gw_avail_lbl = label_new(page, "网关：未连接", &lv_font_cjk_16, UI_COL_TEXT_MID);
+        lv_obj_set_pos(s_gw_avail_lbl, 6, y + 2);
+        lv_obj_set_width(s_gw_avail_lbl, 200);
+        lv_label_set_long_mode(s_gw_avail_lbl, LV_LABEL_LONG_DOT);
+        y += SET_LINE_H + 4; /* → 286 */
+
+        s_gw_test_btn = btn_new(page, 6, y, 84, UI_TOUCH_MIN, "测连", UI_COL_TEAL, gw_test_cb);
+        s_gw_test_lbl = lv_obj_get_child(s_gw_test_btn, 0);
+        btn_new(page, 96, y, 96, UI_TOUCH_MIN, "保存网关", UI_COL_PRIMARY, gw_save_cb);
+        btn_new(page, 198, y, 116, UI_TOUCH_MIN, "指纹重置", UI_COL_AMBER, gw_reset_pin_cb);
+        y += SET_BTN_STEP; /* → 328 */
+    }
+
+    /* 铃声音量行（v0.12.1 惊艳包 B）：左标签动态显示当前档 + 点按循环切换钮
+     * （与息屏钮同交互）。消费点为 kitchen/pomo 到点铃与留言提示音
+     * （audio_app_play_extern_vol 统一缩放）；白噪音（sleepbox 自有三档）
+     * 与备忘录回放不受影响。复核 19：旧版硬编码 y302 压住亮度滑条（仅余
+     * 8px 可拖），游标累加后随组推进，不再叠压 */
+    {
+        s_bellvol_btn = btn_new(page, 88, y, 132, UI_TOUCH_MIN, "点按切换", UI_COL_TEAL,
+                                bellvol_cb);
+        s_bellvol_lbl = label_new(page, "铃声音量：标准", &lv_font_cjk_16, UI_COL_TEXT_MID);
+        lv_obj_set_pos(s_bellvol_lbl, 6, y + 12);
+        lv_obj_set_width(s_bellvol_lbl, 78);
+        lv_label_set_long_mode(s_bellvol_lbl, LV_LABEL_LONG_DOT);
+        ui_settings_bell_gain_pct(); /* lazy 读 KV 初始化档位缓存 */
+        bellvol_lbl_refresh();
+        y += SET_BTN_STEP; /* → 370 */
+    }
 
     /* 亮度行（波 2b 新增）：滑条 40~100%，拖动实时生效；0=息屏不在范围。
      * 免息屏开关同排收纳（屏显功耗三控件：亮度/息屏/免息屏 分两行）。
      * 左标签动态显示当前百分比："亮度 100%"（%为 ASCII，字表 0x20-0x7E 已含） */
     s_bright_lbl = label_new(page, "亮度 100%", &lv_font_cjk_16, UI_COL_TEXT_MID);
-    lv_obj_set_pos(s_bright_lbl, 6, SET_BRIGHT_Y + 12);
+    lv_obj_set_pos(s_bright_lbl, 6, y + 12);
     lv_obj_set_width(s_bright_lbl, 78);
     lv_label_set_long_mode(s_bright_lbl, LV_LABEL_LONG_DOT);
 
     s_bright_slider = lv_slider_create(page);
-    lv_obj_set_pos(s_bright_slider, 88, SET_BRIGHT_Y);
+    lv_obj_set_pos(s_bright_slider, 88, y);
     lv_obj_set_size(s_bright_slider, 132, UI_TOUCH_MIN);
     lv_slider_set_range(s_bright_slider, 40, 100);
     {
@@ -851,59 +1105,51 @@ lv_obj_t *ui_settings_create(lv_obj_t *page)
     }
     lv_obj_add_event_cb(s_bright_slider, bright_slider_cb, LV_EVENT_VALUE_CHANGED, NULL);
 
-    s_exempt_btn = btn_new(page, 224, SET_BRIGHT_Y, 90, UI_TOUCH_MIN, "免息屏：开", UI_COL_BORDER,
+    s_exempt_btn = btn_new(page, 224, y, 90, UI_TOUCH_MIN, "免息屏：开", UI_COL_BORDER,
                            exempt_cb);
     s_exempt_lbl = lv_obj_get_child(s_exempt_btn, 0);
-
-    /* 铃声音量行（v0.12.1 惊艳包 B，放 y302：重置密钥行与跳转行之间的空隙）：
-     * 左标签动态显示当前档 + 点按循环切换钮（与息屏钮同交互）。消费点为
-     * kitchen/pomo 到点铃与留言提示音（audio_app_play_extern_vol 统一缩放）；
-     * 白噪音（sleepbox 自有三档）与备忘录回放不受影响 */
-    {
-        s_bellvol_btn = btn_new(page, 88, 302, 132, UI_TOUCH_MIN, "点按切换", UI_COL_TEAL,
-                                bellvol_cb);
-        s_bellvol_lbl = label_new(page, "铃声音量：标准", &lv_font_cjk_16, UI_COL_TEXT_MID);
-        lv_obj_set_pos(s_bellvol_lbl, 6, 302 + 12);
-        lv_obj_set_width(s_bellvol_lbl, 78);
-        lv_label_set_long_mode(s_bellvol_lbl, LV_LABEL_LONG_DOT);
-        ui_settings_bell_gain_pct(); /* lazy 读 KV 初始化档位缓存 */
-        bellvol_lbl_refresh();
-    }
+    y += SET_BTN_STEP; /* → 412：折叠线，以下滚动可达 */
 
     /* 动作行：保存 / Wi-Fi / SSH / 忘记（忘记与 Wi-Fi 间隔 64px+ 且隔 SSH，
      * 另加二次确认，见 forget_cb） */
-    btn_new(page, 6, SET_ROW1_Y, 84, UI_TOUCH_MIN, "保存", UI_COL_PRIMARY, save_cb);
-    btn_new(page, 94, SET_ROW1_Y, 80, UI_TOUCH_MIN, "Wi-Fi", UI_COL_TEAL, wifi_cb);
-    btn_new(page, 178, SET_ROW1_Y, 62, UI_TOUCH_MIN, "SSH", UI_COL_PURPLE, ssh_cb);
-    btn_new(page, 244, SET_ROW1_Y, 70, UI_TOUCH_MIN, "忘记", UI_COL_AMBER, forget_cb);
+    btn_new(page, 6, y, 84, UI_TOUCH_MIN, "保存", UI_COL_PRIMARY, save_cb);
+    btn_new(page, 94, y, 80, UI_TOUCH_MIN, "Wi-Fi", UI_COL_TEAL, wifi_cb);
+    btn_new(page, 178, y, 62, UI_TOUCH_MIN, "SSH", UI_COL_PURPLE, ssh_cb);
+    btn_new(page, 244, y, 70, UI_TOUCH_MIN, "忘记", UI_COL_AMBER, forget_cb);
+    y += SET_BTN_STEP; /* → 454 */
 
     /* 认证切换 / 息屏循环 / 重置密钥（危险钮：二次确认弹窗，说明随弹窗展示） */
-    s_auth_btn = btn_new(page, 6, SET_ROW2_Y, 100, UI_TOUCH_MIN, "认证：密码", UI_COL_BORDER, auth_cb);
+    s_auth_btn = btn_new(page, 6, y, 100, UI_TOUCH_MIN, "认证：密码", UI_COL_BORDER, auth_cb);
     s_auth_lbl = lv_obj_get_child(s_auth_btn, 0);
-    s_idle_btn = btn_new(page, 110, SET_ROW2_Y, 96, UI_TOUCH_MIN, "息屏：5分", UI_COL_BORDER, idle_cb);
+    s_idle_btn = btn_new(page, 110, y, 96, UI_TOUCH_MIN, "息屏：5分", UI_COL_BORDER, idle_cb);
     s_idle_lbl = lv_obj_get_child(s_idle_btn, 0);
-    btn_new(page, 210, SET_ROW2_Y, 104, UI_TOUCH_MIN, "重置密钥", UI_COL_DANGER, reset_key_cb);
+    btn_new(page, 210, y, 104, UI_TOUCH_MIN, "重置密钥", UI_COL_DANGER, reset_key_cb);
+    y += SET_BTN_STEP; /* → 496 */
 
-    /* 跳转行：AI 对话 / AI 配置 / 蓝牙 / Wi-Fi 扫描（都走全屏覆盖层，不新增页签） */
-    btn_new(page, 6, SET_ROW3_Y, 74, UI_TOUCH_MIN, "AI 对话", UI_COL_PRIMARY, ai_chat_cb);
-    btn_new(page, 84, SET_ROW3_Y, 74, UI_TOUCH_MIN, "AI 配置", UI_COL_PURPLE, ai_cfg_cb);
-    btn_new(page, 162, SET_ROW3_Y, 52, UI_TOUCH_MIN, "蓝牙", 0x0e7490, bt_cb);
-    btn_new(page, 218, SET_ROW3_Y, 96, UI_TOUCH_MIN, "Wi-Fi 扫描", UI_COL_TEAL, wifi_scan_cb);
+    /* 跳转行：AI 对话 / AI 配置 / 蓝牙 / Wi-Fi 扫描（都走全屏覆盖层，不新增页签）。
+     * P0-5：此行旧版 y434 整颗在 412 容器外（蓝牙面板全仓唯一入口随之消失），
+     * 游标重排后滚动可达（滚到 s=142 时窗口 142..554 覆盖本行 496..536） */
+    btn_new(page, 6, y, 74, UI_TOUCH_MIN, "AI 对话", UI_COL_PRIMARY, ai_chat_cb);
+    btn_new(page, 84, y, 74, UI_TOUCH_MIN, "AI 配置", UI_COL_PURPLE, ai_cfg_cb);
+    btn_new(page, 162, y, 52, UI_TOUCH_MIN, "蓝牙", 0x0e7490, bt_cb);
+    btn_new(page, 218, y, 96, UI_TOUCH_MIN, "Wi-Fi 扫描", UI_COL_TEAL, wifi_scan_cb);
+    y += SET_BTN_STEP; /* → 538 */
 
     /* 底部一行：左=最近一次操作结果，右=内存只读（波 1 迁入文案，零新增字） */
     s_msg_lbl = label_new(page, "点输入框即可输入", &lv_font_cjk_16, UI_COL_TEXT_LO);
-    lv_obj_set_pos(s_msg_lbl, 6, SET_ROW3_Y + UI_TOUCH_MIN + 4);
+    lv_obj_set_pos(s_msg_lbl, 6, y);
     lv_obj_set_width(s_msg_lbl, 196);
     lv_label_set_long_mode(s_msg_lbl, LV_LABEL_LONG_DOT);
 
     s_mem_lbl = label_new(page, "内存 0k/0k", &lv_font_cjk_16, UI_COL_TEXT_LO);
-    lv_obj_set_pos(s_mem_lbl, 206, SET_ROW3_Y + UI_TOUCH_MIN + 4);
+    lv_obj_set_pos(s_mem_lbl, 206, y);
     lv_obj_set_width(s_mem_lbl, 108);
     lv_label_set_long_mode(s_mem_lbl, LV_LABEL_LONG_DOT);
     lv_obj_set_style_text_align(s_mem_lbl, LV_TEXT_ALIGN_RIGHT, 0);
 
     load_wifi_cfg();
     load_ssh_cfg();
+    load_gw_cfg();
     power_labels_refresh();
     status_refresh();
     lv_timer_create(status_timer_cb, 500, NULL);

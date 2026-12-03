@@ -8,8 +8,10 @@
  * - 纪律内置：按下态/禁用态/触控 >=40/DOT 截断/弹窗遮罩/键盘避让/字表核对
  *   全部做在组件里，应用侧无法绕开；
  * - 结构体生命周期：pg/list/modal 结构体随各自根对象的 LV_EVENT_DELETE
- *   释放（LVGL 删除次序=先子后父，子件清理时父结构仍存活），应用 destroy
- *   只需删根，无悬垂；
+ *   释放。LVGL 9 删除次序是「先给被删对象自身派发 DELETE，再递归删子」
+ *   （lv_obj_tree.c obj_delete_core），即父结构先于子件清理释放——因此
+ *   删页前必须先摘掉弹窗的 pg 反向引用（见 ui_ds_page_delete / 
+ *   page_detach_modal），否则 scrim 的 DELETE 回调会写已释放的 pg；
  * - 弹窗挂 pg->root（M1"按需页弹层只挂自身 page"组件化）；"挂 screen"特例废除；
  * - prompt 弹窗键盘避让几何写死：软键盘 320x196 贴底（ui_kbd.c KBD_H），
  *   屏幕顶 284（480-196）- 状态栏 28 = 页内 y 256；prompt 面板挂顶部 y=8 高
@@ -350,8 +352,10 @@ struct ui_ds_page {
 
 static void shell_back_cb(void *user_data);
 static void modal_cancel_exec(ui_ds_modal_t *m);
+static void page_detach_modal(ui_ds_page_t *pg);
 
-/** pg 结构随 root 的 DELETE 释放（LVGL 先子后父：弹窗等子件清理时 pg 仍存活） */
+/** pg 结构随 root 的 DELETE 释放（LVGL 9 先给 root 自身派发 DELETE 再递归
+ * 删子件；删页前 page_detach_modal 已摘掉弹窗对 pg 的反向引用） */
 static void shell_root_delete_cb(lv_event_t *e)
 {
     ui_ds_page_t *pg = (ui_ds_page_t *)lv_event_get_user_data(e);
@@ -504,6 +508,13 @@ void ui_ds_page_delete(ui_ds_page_t *pg)
     if (NULL == pg) {
         return;
     }
+    /* P0 前置（19 号复核 §2.2）：LVGL 9 删除次序是「先给 root 自身派发
+     * DELETE（shell_root_delete_cb 里 lv_free(pg)），再递归删子件」。页上
+     * 挂着弹窗时，scrim 的 DELETE 回调（modal_scrim_delete_cb）会读
+     * m->pg->modal——此时 pg 已释放 → 悬垂写。删页前先摘掉弹窗的反向
+     * 引用（m 结构本身随 scrim 在 root 递归删除中一并释放），删页路径才
+     * 能安全接通（ON_DEMAND 退出即销毁，弹窗开着按返回是常见路径）。 */
+    page_detach_modal(pg);
     lv_obj_delete(pg->root); /* DELETE 回调里 lv_free(pg)，调用后 pg 不可再用 */
 }
 
@@ -525,8 +536,17 @@ static void shell_back_cb(void *user_data)
     }
     switch (pg->cfg.back) {
     case UI_DS_BACK_LAUNCHER:
+        /* 按需页返回 = 真正退出（P1 生命周期修复）：先请求关闭当前前台应用
+         * （BACK_LAUNCHER 只被 7 个 ON_DEMAND 页使用），再回启动器。拆页由
+         * ui_app_launch → __app_switch_to 统一执行（离开即销毁），业务状态
+         * 归属业务模块（28 号报告枚举表）；RESIDENT 误用时 close 为 no-op，
+         * 行为退回原"只切页"，安全。 */
+        (void)ui_app_close(ui_app_current_app());
+        ui_app_launch(UI_APP_ID_LAUNCHER);
+        break;
     case UI_DS_BACK_CLOSE:
-        ui_app_launch(UI_APP_ID_LAUNCHER); /* RESIDENT 常驻对象不受影响 */
+        /* 常驻页（media/files）"关闭"：对象不销毁，只切回启动器 */
+        ui_app_launch(UI_APP_ID_LAUNCHER);
         break;
     case UI_DS_BACK_CB:
         if (NULL != pg->cfg.on_back) {
@@ -550,6 +570,18 @@ struct ui_ds_modal {
     lv_obj_t *content;     /* content 型内容用户区，其余 NULL */
     bool closing;          /* 淡出删除中（惊艳包 B）：close 幂等 + 回调不重入 */
 };
+
+/** 删页前置：摘掉本页弹窗对 pg 的反向引用（ui_ds_page_delete 调用）。
+ * 置空后 modal_scrim_delete_cb 只走「判 NULL → lv_free(m)」分支，
+ * 不再触碰已释放的 pg。m 本身随 scrim 挂在页根下，root 删除时连带回收。 */
+static void page_detach_modal(ui_ds_page_t *pg)
+{
+    if (NULL == pg || NULL == pg->modal) {
+        return;
+    }
+    pg->modal->pg = NULL;
+    pg->modal = NULL;
+}
 
 /* ---------- 弹窗动效（惊艳包 B，全部 modal 动画 exec 集中此处） ---------- */
 

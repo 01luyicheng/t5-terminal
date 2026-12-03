@@ -19,8 +19,9 @@
 #include "kitchen.h"
 #include "audio_app.h"
 #include "sleepbox.h"
-#include "ui_notify.h" /* 波 1：到点全局事件（事件区 + 亮屏弹回计时页） */
-#include "ui_app.h"    /* UI_APP_ID_KITCHEN（弹回目标） */
+#include "ui_notify.h"   /* 波 1：到点全局事件（事件区 + 亮屏弹回计时页） */
+#include "ui_app.h"      /* UI_APP_ID_KITCHEN（弹回目标） */
+#include "ui_settings.h" /* v0.12.1：铃声音量三档（到点铃统一缩放入口） */
 
 #include "tal_api.h"
 #include "tal_kv.h"
@@ -162,8 +163,9 @@ static void __ring_once(void)
         return;
     }
 
-    /* COM_ERROR：stop→play 竞态小窗口，5s 后的下一拍自然重试 */
-    (void)audio_app_play_extern(s_bell, KTC_BELL_BYTES);
+    /* COM_ERROR：stop→play 竞态小窗口，5s 后的下一拍自然重试。
+     * 铃声音量三档（惊艳包 B）：gain<100 时 audio_app 锁内统一缩放 PCM */
+    (void)audio_app_play_extern_vol(s_bell, KTC_BELL_BYTES, ui_settings_bell_gain_pct());
 }
 
 /* ---------- 计时状态（全部仅 LVGL 线程访问：tick 与 UI 回调同线程，零锁） ---------- */

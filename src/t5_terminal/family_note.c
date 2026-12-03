@@ -24,6 +24,7 @@
 #include "family_note.h"
 #include "voice_memo.h"
 #include "audio_app.h"
+#include "ui_settings.h" /* v0.12.1：铃声音量三档（录完提示音统一缩放入口） */
 
 #include "tal_kv.h"
 
@@ -133,7 +134,8 @@ static void __chime_play(void)
     if (AUDIO_APP_RECORDING == st || AUDIO_APP_PLAYING == st) {
         return; /* 用户已再次按下录音 / 上一声未完：放弃，不抢占 */
     }
-    (void)audio_app_play_extern(s_chime, CHIME_BYTES);
+    /* 铃声音量三档（惊艳包 B）：gain<100 时 audio_app 锁内统一缩放 PCM */
+    (void)audio_app_play_extern_vol(s_chime, CHIME_BYTES, ui_settings_bell_gain_pct());
 }
 
 /* ---------- 目录上下文 ---------- */

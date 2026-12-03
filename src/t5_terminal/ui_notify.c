@@ -82,6 +82,10 @@ static uint32_t __ev_color(uint8_t type)
         return UI_COL_OK;        /* 完成：成功色 */
     case UI_NOTIFY_ERROR:
         return UI_COL_ERR_TEXT;  /* 错误：错误文本色 */
+    case UI_NOTIFY_GW_DONE:
+        return UI_COL_OK;        /* 网关完成：成功色 */
+    case UI_NOTIFY_GW_ERROR:
+        return UI_COL_ERR_TEXT;  /* 网关失败：错误文本色 */
     default:
         return UI_COL_ACCENT;    /* INFO：浅蓝 */
     }
@@ -97,6 +101,10 @@ static const char *__ev_icon(uint8_t type)
         return LV_SYMBOL_OK;
     case UI_NOTIFY_ERROR:
         return LV_SYMBOL_WARNING;
+    case UI_NOTIFY_GW_DONE:
+        return LV_SYMBOL_OK;
+    case UI_NOTIFY_GW_ERROR:
+        return LV_SYMBOL_WARNING;
     default:
         return LV_SYMBOL_BULLET; /* INFO：小圆点 */
     }
@@ -111,7 +119,7 @@ int ui_notify_post(ui_notify_type_t type, const char *text, int app_id)
     uint32_t now;
     int i;
 
-    if (type < UI_NOTIFY_RING || type > UI_NOTIFY_INFO || NULL == text || '\0' == text[0]) {
+    if (type < UI_NOTIFY_RING || type > UI_NOTIFY_GW_ERROR || NULL == text || '\0' == text[0]) {
         return -1;
     }
     if (NULL == s_lock) {

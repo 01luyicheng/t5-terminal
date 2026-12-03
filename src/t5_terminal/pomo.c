@@ -17,8 +17,9 @@
 #include "pomo.h"
 #include "audio_app.h"
 #include "sleepbox.h"
-#include "ui_notify.h" /* 波 1：段完成全局事件（事件区 + 亮屏弹回专注页） */
-#include "ui_app.h"    /* UI_APP_ID_POMO（弹回目标） */
+#include "ui_notify.h"   /* 波 1：段完成全局事件（事件区 + 亮屏弹回专注页） */
+#include "ui_app.h"      /* UI_APP_ID_POMO（弹回目标） */
+#include "ui_settings.h" /* v0.12.1：铃声音量三档（结束铃统一缩放入口） */
 
 #include "cJSON.h"
 #include "fs_posix_shim.h"
@@ -391,7 +392,9 @@ static void __ring_once(void)
          * bytes 不再影响铃声 */
         return;
     }
-    (void)audio_app_play_extern(s_bell, BELL_BYTES);
+    /* 铃声音量三档（惊艳包 B）：gain<100 时 audio_app 锁内统一缩放 PCM。
+     * 本函数在工作线程（pomo 线程）调用：getter lazy 读 KV 后只读内存 */
+    (void)audio_app_play_extern_vol(s_bell, BELL_BYTES, ui_settings_bell_gain_pct());
 }
 
 /* ---------- 状态机 ---------- */

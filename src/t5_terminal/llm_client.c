@@ -9,20 +9,13 @@
 #include "tal_kv.h"
 
 #include "tls_lock.h" /* 跨模块 TLS 握手串行化锁（与 weather_client 共用） */
+#include "t5_http.h" /* 公共 HTTP/TLS 传输层（阶段2-A：收敛连接/TLS/收发/头解析/TOFU） */
 
 #include "cJSON.h"
-#include "mbedtls/ctr_drbg.h"
-#include "mbedtls/entropy.h"
-#include "mbedtls/error.h"
-#include "mbedtls/net_sockets.h"
-#include "mbedtls/sha256.h"
-#include "mbedtls/ssl.h"
-#include "mbedtls/x509_crt.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 
 #define LLM_KV_KEY     "llm_key"
 #define LLM_KV_HOST    "llm_host"
@@ -53,13 +46,12 @@ typedef struct {
     char path[96];
 } LLM_EP_T;
 
+/* 连接对象：fd/tls/chunked 由本层 SSE 状态机维护，传输底层走 t5_http。
+ * hc 是真正的 t5_http 连接（阶段2-A 收敛），不再自持 mbedtls 上下文。 */
 typedef struct {
-    int fd;
-    bool tls;
+    t5_http_conn_t hc;    /* t5_http 连接：open 后 hc.fd/hc.tls 有效 */
     bool chunked;
     uint32_t chunk_left;
-    mbedtls_ssl_context ssl;
-    mbedtls_ssl_config conf;
 } LLM_CONN_T;
 
 /* ---------- 状态 ---------- */
@@ -67,7 +59,6 @@ typedef struct {
 static volatile LLM_STATE_E s_state = LLM_IDLE;
 static char s_reply[LLM_REPLY_MAX + 1];
 static char s_error[LLM_ERR_MAX + 1];
-static char s_note[LLM_NOTE_MAX + 1];
 
 static MUTEX_HANDLE s_lock = NULL;
 static SEM_HANDLE s_sem = NULL;
@@ -83,27 +74,8 @@ static char s_job_text[LLM_TEXT_MAX + 1];
 static char s_hist[LLM_HIST_TURNS * 2][LLM_TURN_MAX + 1];
 static uint8_t s_hist_n = 0;
 
-/* TLS 指纹（TOFU） */
-static char s_pin_host[64];
-static char s_pin_hex[80];
-static char s_pinned_now[80];
-static bool s_pin_mismatch = false;
-
-/* mbedTLS 运行环境，只在工作线程里用 */
-static mbedtls_entropy_context s_entropy;
-static mbedtls_ctr_drbg_context s_drbg;
-static bool s_rng_ok = false;
-
-/* 哑 CA 链（永不 parse 任何证书）。why 必须存在：mbedtls 3.1.0 的
- * ssl_parse_certificate_verify（library/ssl_tls.c）在 authmode==VERIFY_REQUIRED
- * 且 conf->ca_chain==NULL 时无条件返回 MBEDTLS_ERR_SSL_CA_CHAIN_REQUIRED
- * （-0x7680，注意它不是 fatal alert，-0x7780 才是）——本模块信任判断完全由
- * __verify_cb 的 TOFU 指纹承担，链上 flags 由回调清空后 x509 验证返回 0，
- * 该检查却仍以"没有 CA 链"报错，所有握手都倒在这一行。挂一个空链仅满足
- * 引擎的前置检查：空链构建结果为 NOT_TRUSTED，__verify_cb 清 flags 后整体
- * 返回 0，行为与原 TOFU 语义一致。s_rng_ok 守卫下只 init 一次，重连/abort
- * 不重复触碰 */
-static mbedtls_x509_crt s_dummy_ca;
+/* TLS/TOFU 运行环境（熵源/哑 CA/指纹状态）已收敛到 t5_http（阶段2-A），本模块
+ * 不再自持 mbedtls 上下文。指纹显示走 t5_http_tofu_pinned_text。 */
 
 /* ---------- 小工具 ---------- */
 
@@ -229,17 +201,17 @@ bool llm_has_key(void)
 
 const char *llm_pin_text(void)
 {
-    if ('\0' != s_note[0]) {
-        return s_note;
-    }
+    /* 阶段2-A：指纹显示收敛到 t5_http（返回最近一次新固定的指纹短文本）。
+     * 用模块内静态缓冲承接（调用方只读、取到即用，勿长期持有）。 */
+    static char buf[LLM_NOTE_MAX + 1];
 
-    return "";
+    t5_http_tofu_pinned_text(LLM_KV_PIN, buf, sizeof(buf), NULL);
+    return buf;
 }
 
 void llm_forget_pin(void)
 {
-    (void)tal_kv_del(LLM_KV_PIN);
-    snprintf(s_note, sizeof(s_note), "%s", "指纹未设置");
+    t5_http_tofu_forget(LLM_KV_PIN);
     PR_NOTICE("llm pin cleared");
 }
 
@@ -291,259 +263,93 @@ static bool __ep_parse(const char *cfg, LLM_EP_T *ep)
     return true;
 }
 
-/* ---------- TLS ---------- */
+/* ---------- 传输（收敛到 t5_http，阶段2-A） ----------
+ * 底层 TLS 握手、BIO 收发、明文 select 门控、TOFU 指纹固定、连接超时全部由
+ * t5_http 承担；本层只保留 SSE 流式的 chunked 状态机与 HTTP 头解析的调用包装。 */
 
-static int __bio_send(void *ctx, const unsigned char *buf, size_t len)
+/* 读响应头：状态码 / chunked（底层字节流走 t5_http_recv）。成功 true，失败 false。
+ * 头超长（t5_http 返回 -4）沿用旧行为按"读取响应头失败"处理。 */
+static bool __read_headers(LLM_CONN_T *c, int *status, uint32_t deadline)
 {
-    LLM_CONN_T *c = (LLM_CONN_T *)ctx;
-    int n = tal_net_send(c->fd, (const void *)buf, (uint32_t)len);
-
-    return (n < 0) ? MBEDTLS_ERR_NET_SEND_FAILED : n;
-}
-
-static int __bio_recv(void *ctx, unsigned char *buf, size_t len)
-{
-    LLM_CONN_T *c = (LLM_CONN_T *)ctx;
-    int n = tal_net_recv(c->fd, (void *)buf, (uint32_t)len);
-
-    if (n < 0) {
-        return MBEDTLS_ERR_NET_RECV_FAILED;
-    }
-    /* 0 多为读超时（设置了 SO_RCVTIMEO），交给上层按截止时间重试 */
-    return (0 == n) ? MBEDTLS_ERR_SSL_WANT_READ : n;
-}
-
-static void __sha256_hex(const uint8_t *buf, size_t len, char *out)
-{
-    uint8_t hash[32];
-    size_t i = 0;
-
-    (void)mbedtls_sha256(buf, len, hash, 0);
-    for (i = 0; i < sizeof(hash); i++) {
-        snprintf(out + i * 2, 3, "%02x", hash[i]);
-    }
-    out[64] = '\0';
-}
-
-/**
- * @brief TOFU 证书校验：首次记录指纹，之后只接受同一指纹
- *
- * 不做 CA 链校验（设备无根证书包），安全模型与 SSH known_hosts 一致。
- */
-static int __verify_cb(void *data, mbedtls_x509_crt *crt, int depth, uint32_t *flags)
-{
-    char hex[65];
-
-    (void)data;
-    *flags = 0; /* 清掉链校验失败位，信任判断只靠下面的指纹 */
-
-    if (depth != 0 || NULL == crt || 0 == crt->raw.len) {
-        return 0;
-    }
-
-    __sha256_hex(crt->raw.p, crt->raw.len, hex);
-
-    if (s_pin_mismatch) {
-        return 0;
-    }
-
-    if ('\0' != s_pin_hex[0]) {
-        if (0 == strcmp(s_pin_hex, hex)) {
-            return 0;
-        }
-        s_pin_mismatch = true;
-        PR_ERR("llm tls: fingerprint mismatch, handshake rejected");
-        return MBEDTLS_ERR_X509_CERT_VERIFY_FAILED;
-    }
-
-    /* 首次：记录 host|指纹 */
-    snprintf(s_pin_hex, sizeof(s_pin_hex), "%s", hex);
-    snprintf(s_pinned_now, sizeof(s_pinned_now), "%.24s", hex);
-    {
-        char val[128];
-
-        snprintf(val, sizeof(val), "%s|%s", s_pin_host, hex);
-        (void)tal_kv_set(LLM_KV_PIN, (const uint8_t *)val, strlen(val));
-    }
-    PR_NOTICE("llm tls: pinned new certificate %.16s", hex);
-
-    return 0;
-}
-
-static void __pin_load(const char *host)
-{
-    char val[160];
-
-    s_pin_hex[0] = '\0';
-    s_pin_mismatch = false;
-    snprintf(s_pin_host, sizeof(s_pin_host), "%s", host);
-    snprintf(s_note, sizeof(s_note), "指纹未设置");
-
-    if (!__kv_str(LLM_KV_PIN, val, sizeof(val))) {
-        return;
-    }
-
-    {
-        char *bar = strchr(val, '|');
-
-        if (NULL != bar) {
-            *bar = '\0';
-            /* 同一主机才沿用指纹；换主机按首次处理 */
-            if (0 == strcmp(val, host)) {
-                snprintf(s_pin_hex, sizeof(s_pin_hex), "%s", bar + 1);
-                snprintf(s_note, sizeof(s_note), "指纹 %.16s…", s_pin_hex);
-            }
-        }
-    }
-}
-
-static bool __tls_handshake(LLM_CONN_T *c, const char *host, uint32_t deadline)
-{
-    int rt = 0;
-
-    mbedtls_ssl_init(&c->ssl);
-    mbedtls_ssl_config_init(&c->conf);
-
-    if (0 != mbedtls_ssl_config_defaults(&c->conf, MBEDTLS_SSL_IS_CLIENT,
-                                         MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT)) {
-        return false;
-    }
-    mbedtls_ssl_conf_authmode(&c->conf, MBEDTLS_SSL_VERIFY_REQUIRED);
-    /* fix(-0x7680)：VERIFY_REQUIRED 必须挂 CA 链——mbedtls 3.1.0
-     * ssl_parse_certificate_verify 在 ca_chain==NULL 时返回
-     * MBEDTLS_ERR_SSL_CA_CHAIN_REQUIRED，证书处理得再对也过不去。
-     * 挂空链后 x509 结果为 NOT_TRUSTED，由 __verify_cb 清 flags 放行（TOFU）；
-     * 指纹不符时回调返回 X509_CERT_VERIFY_FAILED，REQUIRED 下握手照样失败，
-     * 安全语义与修复前设计完全一致 */
-    mbedtls_ssl_conf_ca_chain(&c->conf, &s_dummy_ca, NULL);
-    mbedtls_ssl_conf_verify(&c->conf, __verify_cb, NULL);
-    mbedtls_ssl_conf_rng(&c->conf, mbedtls_ctr_drbg_random, &s_drbg);
-
-    if (0 != mbedtls_ssl_setup(&c->ssl, &c->conf)) {
-        return false;
-    }
-    mbedtls_ssl_set_hostname(&c->ssl, host);
-    mbedtls_ssl_set_bio(&c->ssl, c, __bio_send, __bio_recv, NULL);
-
-    /* 跨模块握手串行化：与 weather_client 共用 tls_lock，杜绝并发握手踩踏
-     * mbedtls 全局 RNG/entropy 与 SSL context。只锁本段（conf 设置完、即将
-     * mbedtls_ssl_handshake），握手结束即释放，后续读写各用独立 connection
-     * context 不共享。锁失败降级为不加锁直接握手，不阻断对话 */
-    bool locked = (OPRT_OK == tls_handshake_lock());
+    char hdr[1280];
+    int hn = 0;
+    t5_http_conn_t *hc = &c->hc;
 
     for (;;) {
-        if (s_abort) {
-            if (locked) {
-                tls_handshake_unlock();
-            }
+        int r = t5_http_recv(hc, hdr + hn, 1, deadline);
+
+        if (r < 0) {
             return false;
         }
-        if ((int32_t)(deadline - __now_ms()) <= 0) {
-            PR_ERR("llm tls: handshake timeout");
-            if (locked) {
-                tls_handshake_unlock();
-            }
+        if (0 == r) {
             return false;
         }
-        rt = mbedtls_ssl_handshake(&c->ssl);
-        if (0 == rt) {
-            if (locked) {
-                tls_handshake_unlock();
-            }
-            return true;
+        hn++;
+        if (hn >= 4 && 0 == memcmp(hdr + hn - 4, "\r\n\r\n", 4)) {
+            break;
         }
-        if (MBEDTLS_ERR_SSL_WANT_READ == rt || MBEDTLS_ERR_SSL_WANT_WRITE == rt) {
-            tal_system_sleep(10);
-            continue;
+        if (hn >= (int)sizeof(hdr) - 1) {
+            return false;
         }
-        PR_ERR("llm tls: handshake failed: -0x%04x", (unsigned)(-rt));
-        if (locked) {
-            tls_handshake_unlock();
-        }
-        return false;
     }
+    hdr[hn] = '\0';
+
+    *status = 0;
+    {
+        const char *sp = strchr(hdr, ' ');
+
+        if (NULL != sp) {
+            *status = atoi(sp + 1);
+        }
+    }
+
+    {
+        const char *p = hdr;
+        const char *body = strstr(hdr, "\r\n\r\n");
+        char lower[24];
+
+        while (NULL != p && NULL != body && p < body) {
+            const char *line_end = strstr(p, "\r\n");
+
+            if (NULL == line_end || line_end > body) {
+                break;
+            }
+            if (0 == strncasecmp(p, "Transfer-Encoding:", 18)) {
+                const char *v = p + 18;
+                size_t i = 0;
+
+                /* newlib 无 strcasestr，手工小写后包含判断 */
+                for (i = 0; i < sizeof(lower) - 1 && '\0' != v[i] && '\r' != v[i]; i++) {
+                    lower[i] = (char)((v[i] >= 'A' && v[i] <= 'Z') ? (v[i] + 32) : v[i]);
+                }
+                lower[i] = '\0';
+                if (NULL != strstr(lower, "chunked")) {
+                    c->chunked = true;
+                }
+            }
+            p = line_end + 2;
+        }
+    }
+
+    return true;
 }
 
-/* ---------- 读 ---------- */
-
-/* 返回 >0 数据，0 EOF，-1 连接错误，-2 取消，-3 超时 */
+/* 分块编码解码（SSE 用）：chunk 大小状态机保留本层，底层读字节走 t5_http_recv。
+ * 返回：>0 数据 / 0 EOF / -1 错 / -2 取消 / -3 超时 / -4 分块错 */
 static int __net_read(LLM_CONN_T *c, char *buf, int len, uint32_t deadline)
 {
-    for (;;) {
-        if (s_abort) {
-            return -2;
-        }
-        if ((int32_t)(deadline - __now_ms()) <= 0) {
-            return -3;
-        }
-        if (c->tls) {
-            int r = mbedtls_ssl_read(&c->ssl, (unsigned char *)buf, (size_t)len);
+    t5_http_conn_t *hc = &c->hc;
 
-            if (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE) {
-                tal_system_sleep(10);
-                continue;
-            }
-            if (r == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) {
-                return 0;
-            }
-            if (r < 0) {
-                return -1;
-            }
-            return r;
-        }
-
-        {
-            /* 明文分支修复：tkl_net_recv 对阻塞 socket 先 select(timeout=NULL)
-             * 无限等可读，SO_RCVTIMEO 只作用于 recv 本身管不到那一步——服务器
-             * 挂起不发数据时会永远卡在 recv 里，循环头的 s_abort 与 deadline
-             * 检查都轮不到执行。加 200ms select 门控：没数据就回循环头重查
-             * abort/deadline；TLS 分支走 mbedtls 自身的超时语义，不动 */
-            TUYA_FD_SET_T rf;
-            int sel;
-
-            tal_net_fd_zero(&rf);
-            tal_net_fd_set(c->fd, &rf);
-            sel = tal_net_select(c->fd + 1, &rf, NULL, NULL, 200);
-            if (sel < 0) {
-                tal_system_sleep(10); /* select 出错（fd 异常）：让路，交回循环头按 deadline/abort 收敛 */
-                continue;
-            }
-            if (0 == sel) {
-                continue; /* 门控到点没数据：回循环头重查 abort/deadline */
-            }
-
-            {
-                int r = tal_net_recv(c->fd, buf, (uint32_t)len);
-
-                if (r < 0) {
-                    return -1;
-                }
-                if (0 == r) {
-                    /* 走到这里说明 select 已报可读：0 是对端优雅关闭（EOF）。
-                     * 维持既有"按超时重试"策略不动，由 deadline 兜底收敛 */
-                    tal_system_sleep(10);
-                    continue;
-                }
-                return r;
-            }
-        }
-    }
-}
-
-/* 分块编码解码；返回同 __net_read，另：-4 分块格式错误 */
-static int __body_read(LLM_CONN_T *c, char *buf, int len, uint32_t deadline)
-{
     if (!c->chunked) {
-        return __net_read(c, buf, len, deadline);
+        return t5_http_recv(hc, buf, (size_t)len, deadline);
     }
-
     if (0 == c->chunk_left) {
         char line[24];
         int n = 0;
 
         /* 分块之间可能有 CRLF，先跳过空行 */
         for (;;) {
-            int r = __net_read(c, &line[n], 1, deadline);
+            int r = t5_http_recv(hc, &line[n], 1, deadline);
 
             if (r < 0) {
                 return r;
@@ -564,7 +370,6 @@ static int __body_read(LLM_CONN_T *c, char *buf, int len, uint32_t deadline)
             }
             n++;
         }
-
         {
             unsigned long v = strtoul(line, NULL, 16);
 
@@ -574,18 +379,22 @@ static int __body_read(LLM_CONN_T *c, char *buf, int len, uint32_t deadline)
             c->chunk_left = (uint32_t)v;
         }
     }
-
     if (len > (int)c->chunk_left) {
         len = (int)c->chunk_left;
     }
     {
-        int r = __net_read(c, buf, len, deadline);
+        int r = t5_http_recv(hc, buf, (size_t)len, deadline);
 
         if (r > 0) {
             c->chunk_left -= (uint32_t)r;
         }
         return r;
     }
+}
+
+static int __body_read(LLM_CONN_T *c, char *buf, int len, uint32_t deadline)
+{
+    return __net_read(c, buf, len, deadline);
 }
 
 /* ---------- JSON / SSE ---------- */
@@ -782,102 +591,10 @@ static int __build_body(const LLM_CFG_T *cfg, const char *user, char *body, size
     return (int)o;
 }
 
+/* 发送全部：底层走 t5_http_send（含 s_abort 取消与发送超时）。成功 true */
 static bool __send_all(LLM_CONN_T *c, const char *buf, int len, uint32_t deadline)
 {
-    int sent = 0;
-
-    while (sent < len) {
-        if (s_abort || (int32_t)(deadline - __now_ms()) <= 0) {
-            return false;
-        }
-        if (c->tls) {
-            int r = mbedtls_ssl_write(&c->ssl, (const unsigned char *)buf + sent,
-                                      (size_t)(len - sent));
-
-            if (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE) {
-                tal_system_sleep(10);
-                continue;
-            }
-            if (r < 0) {
-                return false;
-            }
-            sent += r;
-        } else {
-            int r = tal_net_send(c->fd, buf + sent, (uint32_t)(len - sent));
-
-            if (r <= 0) {
-                return false;
-            }
-            sent += r;
-        }
-    }
-
-    return true;
-}
-
-/* 解析响应头：状态码 / chunked / content-length */
-static bool __read_headers(LLM_CONN_T *c, int *status, uint32_t deadline)
-{
-    char hdr[1280];
-    int hn = 0;
-
-    for (;;) {
-        int r = __net_read(c, hdr + hn, 1, deadline);
-
-        if (r < 0) {
-            return false;
-        }
-        if (0 == r) {
-            return false;
-        }
-        hn++;
-        if (hn >= 4 && 0 == memcmp(hdr + hn - 4, "\r\n\r\n", 4)) {
-            break;
-        }
-        if (hn >= (int)sizeof(hdr) - 1) {
-            return false;
-        }
-    }
-    hdr[hn] = '\0';
-
-    *status = 0;
-    {
-        const char *sp = strchr(hdr, ' ');
-
-        if (NULL != sp) {
-            *status = atoi(sp + 1);
-        }
-    }
-
-    {
-        const char *p = hdr;
-        const char *body = strstr(hdr, "\r\n\r\n");
-        char lower[24];
-
-        while (NULL != p && p < body) {
-            const char *line_end = strstr(p, "\r\n");
-
-            if (NULL == line_end || line_end > body) {
-                break;
-            }
-            if (0 == strncasecmp(p, "Transfer-Encoding:", 18)) {
-                const char *v = p + 18;
-                size_t i = 0;
-
-                /* newlib 没有 strcasestr，手工小写后包含判断 */
-                for (i = 0; i < sizeof(lower) - 1 && '\0' != v[i] && '\r' != v[i]; i++) {
-                    lower[i] = (char)((v[i] >= 'A' && v[i] <= 'Z') ? (v[i] + 32) : v[i]);
-                }
-                lower[i] = '\0';
-                if (NULL != strstr(lower, "chunked")) {
-                    c->chunked = true;
-                }
-            }
-            p = line_end + 2;
-        }
-    }
-
-    return true;
+    return (0 == t5_http_send(&c->hc, buf, (size_t)len, deadline));
 }
 
 static void __job_run(void)
@@ -885,7 +602,6 @@ static void __job_run(void)
     LLM_CFG_T cfg;
     LLM_EP_T ep;
     LLM_CONN_T c;
-    TUYA_IP_ADDR_T addr;
     LLM_STATE_E final_state = LLM_ERROR;
     char *body = NULL;
     char hdr[512];
@@ -898,8 +614,7 @@ static void __job_run(void)
     bool body_ok = false;
 
     memset(&c, 0, sizeof(c));
-    c.fd = -1;
-    s_pin_mismatch = false;
+    c.hc.fd = -1;
     s_truncated = false;
 
     if (0 != __cfg_load(&cfg)) {
@@ -921,53 +636,30 @@ static void __job_run(void)
         return;
     }
 
-    __pin_load(ep.host);
+    /* 阶段2-A：连接 + TLS 握手 + TOFU 全部收敛到 t5_http（取消钩子挂 s_abort） */
+    {
+        t5_http_open_cfg_t open_cfg;
+        char oerr[64];
 
-    if (!s_rng_ok) {
-        mbedtls_entropy_init(&s_entropy);
-        mbedtls_ctr_drbg_init(&s_drbg);
-        if (0 != mbedtls_ctr_drbg_seed(&s_drbg, mbedtls_entropy_func, &s_entropy, NULL, 0)) {
-            __set_error("随机源初始化失败");
-            tal_psram_free(body);
-            s_state = LLM_ERROR;
-            return;
-        }
-        mbedtls_x509_crt_init(&s_dummy_ca); /* 哑 CA 链：见其声明处注释 */
-        s_rng_ok = true;
-    }
+        oerr[0] = '\0';
+        memset(&open_cfg, 0, sizeof(open_cfg));
+        open_cfg.tls = ep.tls;
+        open_cfg.host = ep.host;
+        open_cfg.port = ep.port;
+        open_cfg.pin_kv_key = LLM_KV_PIN;
+        open_cfg.connect_deadline = __now_ms() + T5_HTTP_CONNECT_TIMEOUT_MS;
+        open_cfg.abort = &s_abort; /* 握手期即可被 llm_cancel 取消 */
+        open_cfg.log_tag = "llm";
+        if (0 != t5_http_open(&c.hc, &open_cfg, oerr, sizeof(oerr))) {
+            bool mm = false;
 
-    if (OPRT_OK != tal_net_gethostbyname(ep.host, &addr)) {
-        __set_error("域名解析失败（检查 Wi-Fi）");
-        tal_psram_free(body);
-        s_state = LLM_ERROR;
-        return;
-    }
-
-    c.fd = tal_net_socket_create(PROTOCOL_TCP);
-    if (c.fd < 0) {
-        __set_error("创建 socket 失败");
-        tal_psram_free(body);
-        s_state = LLM_ERROR;
-        return;
-    }
-    (void)tal_net_set_timeout(c.fd, LLM_READ_TIMEOUT_MS, TRANS_RECV);
-    (void)tal_net_set_timeout(c.fd, 5000, TRANS_SEND);
-
-    deadline = __now_ms() + LLM_CONNECT_TIMEOUT_MS;
-    if (0 != tal_net_connect(c.fd, addr, ep.port)) {
-        __set_error("连接服务端失败");
-        goto __cleanup;
-    }
-
-    c.tls = ep.tls;
-    if (ep.tls) {
-        if (!__tls_handshake(&c, ep.host, deadline)) {
-            if (s_pin_mismatch) {
+            (void)t5_http_tofu_snapshot(LLM_KV_PIN, NULL, 0, &mm);
+            if (mm) {
                 __set_error("证书指纹与已记录不一致，已拒绝（换服务端请在配置页重置指纹）");
-            } else if (s_abort) {
-                __set_error("已取消");
+            } else if ('\0' != oerr[0] && 0 == strncmp(oerr, "连接", 2)) {
+                __set_error("域名解析失败（检查 Wi-Fi）");
             } else {
-                __set_error("TLS 握手失败");
+                __set_error(oerr[0] ? oerr : "TLS 握手失败");
             }
             goto __cleanup;
         }
@@ -982,6 +674,9 @@ static void __job_run(void)
             __set_error("请求内容过长");
             goto __cleanup;
         }
+        /* 发送 + 读头共用一个截止时刻（连接已在 t5_http_open 内按 connect_deadline
+         * 完成，这里给发送/读头留出读者超时窗口） */
+        deadline = __now_ms() + T5_HTTP_TOTAL_TIMEOUT_MS;
         if ((ep.tls && 443 == ep.port) || (!ep.tls && 80 == ep.port)) {
             snprintf(host_hdr, sizeof(host_hdr), "%s", ep.host);
         } else {
@@ -1109,27 +804,27 @@ __cleanup:
     if (NULL != body) {
         tal_psram_free(body);
     }
-    if (c.fd >= 0) {
-        if (c.tls) {
-            (void)mbedtls_ssl_close_notify(&c.ssl);
+    if (c.hc.fd >= 0) {
+        /* 阶段2-A：关连接（close_notify + 关 fd + 释放 SSL）收敛到 t5_http_close */
+        t5_http_close(&c.hc);
+        c.hc.fd = -1;
+    }
+    {
+        bool mm = false;
+
+        (void)t5_http_tofu_snapshot(LLM_KV_PIN, NULL, 0, &mm);
+        if (mm) {
+            final_state = LLM_ERROR;
+        } else if (s_abort) {
+            final_state = LLM_ERROR;
+        } else if (body_ok && '\0' != s_reply[0]) {
+            final_state = LLM_DONE;
+        } else if ('\0' != s_error[0]) {
+            final_state = LLM_ERROR;
+        } else {
+            __set_error("空回复（服务端未返回内容）");
+            final_state = LLM_ERROR;
         }
-        (void)tal_net_close(c.fd);
-    }
-    if (c.tls) {
-        mbedtls_ssl_free(&c.ssl);
-        mbedtls_ssl_config_free(&c.conf);
-    }
-    if (s_pin_mismatch) {
-        final_state = LLM_ERROR;
-    } else if (s_abort) {
-        final_state = LLM_ERROR;
-    } else if (body_ok && '\0' != s_reply[0]) {
-        final_state = LLM_DONE;
-    } else if ('\0' != s_error[0]) {
-        final_state = LLM_ERROR;
-    } else {
-        __set_error("空回复（服务端未返回内容）");
-        final_state = LLM_ERROR;
     }
 
     if (LLM_DONE == final_state) {
@@ -1184,7 +879,6 @@ static bool __ensure_inited(void)
 
     s_thread_ok = true;
     s_inited = true;
-    snprintf(s_note, sizeof(s_note), "指纹未设置");
 
     return true;
 }

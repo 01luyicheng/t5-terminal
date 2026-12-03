@@ -812,12 +812,21 @@ static int __vnc_server_init(void)
 /******************************************************************************
  *                              协议：画面更新
  ******************************************************************************/
+/* 统一 rect 边界口径（raw / hextile / copyrect 共用）：
+ * rx/ry 是协议读出的 int32，负值经 (uint32_t) 会变成巨型偏移把目标行写飞；
+ * rw/rh 无上限会让循环失控。bpp 另由各函数单独校验（copyrect 不用 bpp）。 */
+static inline bool __vnc_rect_ok(int32_t rx, int32_t ry, uint32_t rw, uint32_t rh)
+{
+    return rx >= 0 && ry >= 0 && rw <= VNC_MAX_DIM && rh <= VNC_MAX_DIM;
+}
+
 static int __vnc_draw_raw(int32_t rx, int32_t ry, uint32_t rw, uint32_t rh)
 {
     uint32_t bpp = s_pf.bpp / 8;
     uint32_t sy;
 
-    if (0 == bpp || rw > VNC_MAX_DIM) {
+    /* bpp>4 时 rw*bpp 会超过 16KB 行缓冲（恶意服务器可在 ServerInit 把 bpp 设成 64） */
+    if (0 == bpp || bpp > 4 || !__vnc_rect_ok(rx, ry, rw, rh)) {
         __vnc_set_err("bad raw rect %ux%u bpp=%u", rw, rh, s_pf.bpp);
         return OPRT_COM_ERROR;
     }
@@ -898,6 +907,10 @@ static int __vnc_copy_rect(int32_t rx, int32_t ry, uint32_t rw, uint32_t rh)
     uint8_t buf[4];
     uint16_t src_x0, src_y0;
 
+    if (!__vnc_rect_ok(rx, ry, rw, rh)) {
+        __vnc_set_err("bad copyrect %dx%d %ux%u", (int)rx, (int)ry, rw, rh);
+        return OPRT_COM_ERROR;
+    }
     if (0 != __vnc_read_exact(buf, 4, VNC_IDLE_TIMEOUT_MS)) {
         __vnc_set_err("read copyrect src failed");
         return OPRT_COM_ERROR;
@@ -1032,7 +1045,7 @@ static int __vnc_draw_hextile(int32_t rx, int32_t ry, uint32_t rw, uint32_t rh)
     uint16_t bg = 0;
     uint16_t fg = 0;
 
-    if (0 == bpp || bpp > 4 || rw > VNC_MAX_DIM || rh > VNC_MAX_DIM) {
+    if (0 == bpp || bpp > 4 || !__vnc_rect_ok(rx, ry, rw, rh)) {
         __vnc_set_err("bad hextile rect %ux%u bpp=%u", rw, rh, s_pf.bpp);
         return OPRT_COM_ERROR;
     }

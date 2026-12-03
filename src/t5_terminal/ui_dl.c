@@ -75,6 +75,7 @@ static lv_obj_t *s_lbl_file = NULL;   /* 目标文件名行 */
 static lv_obj_t *s_bar = NULL;        /* 进度条 */
 static lv_obj_t *s_lbl_prog = NULL;   /* 已收/总量 + 速率 */
 static bool s_refresh_files_on_done = false; /* 完成后自动刷新文件页，只刷一次 */
+static bool s_visible = false;        /* 页前台可见（红点口径：隐藏态 tick 不得清"完成未看"） */
 static lv_timer_t *s_timer = NULL;    /* G8：进度定时器句柄，destroy 时删除 */
 static HTTP_DL_STATE_E s_prev_state = HTTP_DL_IDLE; /* notify 只在状态翻转沿 post */
 
@@ -378,10 +379,13 @@ static void timer_cb(lv_timer_t *t)
         ui_ds_page_status(s_pg, "下载中…", UI_DS_ST_OK);
         break;
     case HTTP_DL_DONE:
-        /* 红点"完成未看"清除（M3.4 总审 dl 源）：用户在页（页存活 tick 才跑，
-         * 含挂后台期）观察到 DONE 即视为已看，幂等清除；挂后台完成则 tick
-         * 不在（页已 close 销毁），标志留存 → 启动器红点亮（口径见 http_dl.h） */
-        http_dl_mark_done_seen();
+        /* 红点"完成未看"清除（M3.4 总审 dl 源）：必须加"页前台可见"条件——
+         * 页隐藏（被通知弹回/1s 关闭窗口内）时 tick 仍会跑，无条件清除会让
+         * 启动器红点永不亮（19 号复核 §7-5）。只有用户在本页亲眼看到 DONE
+         * 才算已看；页已销毁则 tick 停，标志留存 → 红点亮（口径见 http_dl.h） */
+        if (s_visible) {
+            http_dl_mark_done_seen();
+        }
         ui_ds_page_status(s_pg, "完成", UI_DS_ST_OK);
         /* 无论用户当前停在哪页都刷文件列表：页面对象开机已全建，
          * ui_files_refresh 与本定时器同在 LVGL 线程，跨页调用安全 */
@@ -490,11 +494,13 @@ void ui_dl_on_show(void)
     /* shell 生命周期：状态行复位为引导语（模板收敛项，见文件头差异说明） */
     ui_ds_page_on_show(s_pg);
     s_refresh_files_on_done = true; /* 回到本页时若刚好完成过，补一次文件页刷新 */
+    s_visible = true;
 }
 
 void ui_dl_on_hide(void)
 {
     /* 下载继续后台跑（这是本页价值：收文件不占前台）；只收起键盘 */
+    s_visible = false; /* 红点口径：离开本页即"未看"，隐藏态 tick 不得清标志 */
     ui_kbd_set_raw_cb(NULL);
     ui_kbd_hide();
 
@@ -532,5 +538,6 @@ void ui_dl_destroy(void)
     s_btn_busy = false;
     s_prev_state = HTTP_DL_IDLE; /* 重建后沿检测重新起步 */
     s_refresh_files_on_done = false;
+    s_visible = false;
     PR_NOTICE("DL page destroyed (ui_ds)");
 }

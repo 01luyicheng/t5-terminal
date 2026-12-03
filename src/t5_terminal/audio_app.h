@@ -13,7 +13,11 @@ extern "C" {
 #endif
 
 #define AUDIO_APP_RATE      16000
-#define AUDIO_APP_MAX_SEC   10
+/* v0.13：上限从 10s 提到 20s（640KB）。录音逻辑自身限 10s 不受影响；
+ * 放宽是为容纳 TTS 60 字约 15s PCM（约 480KB，设计 §6），原 320KB 会导致
+ * play_extern 直接失败（audio_app.c bytes > MAX_BYTES 拒绝）。PSRAM 空闲
+ * ~6.4MB，640KB 单缓冲（录音/播放互斥）无压力。 */
+#define AUDIO_APP_MAX_SEC   20
 #define AUDIO_APP_MAX_BYTES (AUDIO_APP_RATE * 2 * AUDIO_APP_MAX_SEC)
 
 typedef enum {

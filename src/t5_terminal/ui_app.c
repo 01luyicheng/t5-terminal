@@ -361,12 +361,49 @@ static bool __obj_is_descendant(lv_obj_t *obj, lv_obj_t *root)
     return false;
 }
 
+/* 按需页拆解（UI 部分，幂等）：解键盘绑定 → destroy → 删页根 → 复位簿记。
+ * 状态归属（28 号修复报告枚举表）：会话/下载/进度等跨页状态都在业务模块
+ * （http_dl/pomo/voice_memo/ebook/sleepbox/kitchen/family_note），destroy 只拆
+ * UI——离开即销毁不丢业务状态。由 __app_switch_to（离开即销毁）与
+ * __app_close_exec（心跳消费 close 请求）两条路径共用，不得另有第二份拆解逻辑。 */
+static void __app_teardown_on_demand(int id)
+{
+    if (id < 0 || id >= UI_APP_ID_COUNT) {
+        return;
+    }
+    if (!(s_apps[id].flags & APP_FLAGS_ON_DEMAND) || !s_built[id]) {
+        return;
+    }
+    {
+        lv_obj_t *page = s_app_page[id];
+        lv_obj_t *bound = ui_kbd_active_ta();
+
+        /* 键盘绑定若指向本页对象，先解绑防悬垂（M2 键盘规矩）。
+         * raw 回调模式（TERM/VNC 式，s_ta==NULL）也要按属主清理：
+         * 审查一般项 2——raw_cb 指向按需页回调时销毁页即悬垂 */
+        if (bound != NULL && page != NULL && __obj_is_descendant(bound, page)) {
+            ui_kbd_unbind();
+        } else if (bound == NULL && page != NULL && ui_kbd_raw_owner_in(page)) {
+            ui_kbd_unbind(); /* raw 模式归属本页：一并解绑 */
+        }
+        if (s_apps[id].destroy != NULL) {
+            s_apps[id].destroy(); /* 幂等；static 指针由应用自己置 NULL */
+        }
+        if (s_app_page[id] != NULL) {
+            lv_obj_delete(s_app_page[id]);
+            s_app_page[id] = NULL;
+        }
+        s_built[id] = false;
+    }
+}
+
 /* 切前台核心：先 on_hide 旧应用，再显隐容器/tab 高亮，最后 on_show 新应用
  * （顺序与 M1 一致：先 hide、再显隐、后 show）。id 为注册表 id：
  * tab 应用显 s_pages[tab] 并点亮对应 tab；无 tab 应用显独立容器、全 tab 熄灭。 */
 static void __app_switch_to(int id)
 {
     const ui_app_desc_t *out = (s_cur >= 0 && s_cur < UI_APP_ID_COUNT) ? &s_apps[s_cur] : NULL;
+    int prev = s_cur; /* 拆解用：离开即销毁发生在 s_cur 改写之前 */
 
     /* 离开 MEDIA 时停相机/录音，离开时钟页时恢复息屏覆盖，避免后台耗电 */
     if (out != NULL && out->on_hide != NULL) {
@@ -383,6 +420,13 @@ static void __app_switch_to(int id)
     /* 旧前台若是无 tab 应用，藏它的独立容器 */
     if (out != NULL && out->legacy_page < 0 && s_app_page[s_cur] != NULL) {
         lv_obj_add_flag(s_app_page[s_cur], LV_OBJ_FLAG_HIDDEN);
+    }
+
+    /* 按需页离开即销毁（P1 生命周期修复）：返回键/通知弹回/浸泡切页等一切
+     * 前台切换都会经过本函数，此处统一收口，不再有"只 HIDDEN 不销毁"的
+     * 按需页。跨页状态归属见 __app_teardown_on_demand 注释与 28 号报告枚举表。 */
+    if (out != NULL && (out->flags & APP_FLAGS_ON_DEMAND)) {
+        __app_teardown_on_demand(prev);
     }
 
     /* 显目标应用 */
@@ -447,27 +491,14 @@ static void __app_close_exec(void)
     if (s_apps[id].flags & APP_FLAGS_ON_DEMAND) {
         if (s_built[id]) {
             if (s_cur == id) {
-                __app_switch_to(UI_APP_ID_CLOCK); /* 内部已调本应用 on_hide */
-            } else if (s_apps[id].on_hide != NULL) {
-                s_apps[id].on_hide(); /* 隐藏态关闭：补一次 on_hide 停业务 */
+                __app_switch_to(UI_APP_ID_CLOCK); /* 内部 on_hide + 统一拆页 */
+            } else {
+                /* 隐藏态关闭：补一次 on_hide 停业务，再走统一拆解 */
+                if (s_apps[id].on_hide != NULL) {
+                    s_apps[id].on_hide();
+                }
+                __app_teardown_on_demand(id);
             }
-            /* 键盘绑定若指向本页对象，先解绑防悬垂（M2 键盘规矩）。
-             * raw 回调模式（TERM/VNC 式，s_ta==NULL）也要按属主清理：
-             * 审查一般项 2——raw_cb 指向按需页回调时销毁页即悬垂 */
-            lv_obj_t *bound = ui_kbd_active_ta();
-            if (bound != NULL && s_app_page[id] != NULL && __obj_is_descendant(bound, s_app_page[id])) {
-                ui_kbd_unbind();
-            } else if (bound == NULL && ui_kbd_raw_owner_in(s_app_page[id])) {
-                ui_kbd_unbind(); /* raw 模式归属本页：一并解绑 */
-            }
-            if (s_apps[id].destroy != NULL) {
-                s_apps[id].destroy(); /* 幂等；static 指针由应用自己置 NULL */
-            }
-            if (s_app_page[id] != NULL) {
-                lv_obj_delete(s_app_page[id]);
-                s_app_page[id] = NULL;
-            }
-            s_built[id] = false;
         }
     } else {
         /* RESIDENT：close 不走 destroy，页面保持原状，只确认链路存活 */

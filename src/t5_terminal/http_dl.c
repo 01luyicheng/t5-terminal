@@ -15,6 +15,7 @@
 #include "fs_app.h" /* G5：fs_app_storage() 区分拔卡/未挂载与卡满，给不同文案 */
 #include "fs_posix_shim.h"
 #include "tkl_fs.h" /* tkl_fs_mkdir_r：一次建 /sdcard/t5_term/dl 整条路径 */
+#include "t5_http.h" /* 公共 HTTP/TLS 传输层（阶段2-A：收敛连接/socket/select/recv） */
 
 #include <ctype.h>
 #include <stdio.h>
@@ -26,7 +27,6 @@
 #define DL_BUF_SIZE        (8 * 1024)
 #define DL_HDR_MAX         1536    /* 响应头上限，防异常服务器拖垮内存 */
 #define DL_RECV_TIMEOUT_MS 1500    /* SO_RCVTIMEO 兜底：select 门控已保证 recv 不空等 */
-#define DL_SELECT_MS       200     /* F1：recv 前 select 门控的单次等待时长 */
 #define DL_STALL_MS        15000   /* 连续 15 s 无字节判断流 */
 #define DL_NAME_MAX        48      /* 派生文件名上限（UTF-8 字节，48 ≈ 16 个汉字） */
 #define DL_PATH_MAX        280
@@ -322,31 +322,17 @@ typedef struct {
     uint32_t last_ms;
 } DL_SRC_T;
 
-/**
- * @brief 收一口数据：select 门控 + 停止/断流检测（F1 重写）
+/* 收一口数据：停止/断流检测 + 复用 t5_http 的 select 门控/EOF/取消语义。
  *
- * 为什么必须 select 门控：tkl_net_recv 对阻塞 socket 是"先 select(timeout=NULL)
- * 无限等可读，再 recv"——SO_RCVTIMEO 只作用于 recv 本身，管不到那一步 select。
- * 原实现直接调 tal_net_recv，服务器不发数据（或半开连接）时会永远卡死在
- * tkl_net_recv 内部的 select 里，s_stop 与 15s 断流判定都轮不到执行。
+ * 阶段2-A：底层 select 门控与 recv 已收敛到 t5_http（t5_http_recv：EOF 即返回 0、
+ * 取消返回 -2、门控超时返回 -3）。本层只保留 http_dl 自有的两项业务判定：
+ *   - s_stop 用户停止 → -2（t5_http 无 s_stop 钩子时由本层兜底轮询）
+ *   - 15 s 断流 → -3
  *
- * 新控制流：
- *   1. 查 s_stop          → -2（用户停止，≤200ms 内响应）
- *   2. 查断流计时          → -3（15s 无任何字节）
- *   3. tal_net_select(200ms 门控)
- *        <0 → -1（链路异常）
- *        =0 → 回循环头重查 1/2（这一步让停止/断流真正生效）
- *        >0 → 有数据可读
- *   4. recv（此时不会空等）：>0 刷新 last_ms 返回；0 = 对端优雅关闭；
- *      <0 = 链路错误
- *
- * 返回：>0 字节数；0 对端优雅关闭（EOF）；-1 链路错误；-2 用户停止；-3 断流超时
- */
-static int __src_read(DL_SRC_T *s, uint8_t *buf, int want)
+ * 返回：>0 字节数；0 对端优雅关闭（EOF）；-1 链路错误；-2 用户停止；-3 断流超时 */
+static int __src_read(DL_SRC_T *s, uint8_t *buf, int want, t5_http_conn_t *hc)
 {
     while (1) {
-        TUYA_FD_SET_T rf;
-        int sel;
         int r;
 
         if (s_stop) {
@@ -355,18 +341,11 @@ static int __src_read(DL_SRC_T *s, uint8_t *buf, int want)
         if ((uint32_t)tal_system_get_millisecond() - s->last_ms > DL_STALL_MS) {
             return -3;
         }
-
-        tal_net_fd_zero(&rf);
-        tal_net_fd_set(s->fd, &rf);
-        sel = tal_net_select(s->fd + 1, &rf, NULL, NULL, DL_SELECT_MS);
-        if (sel < 0) {
-            return -1; /* select 出错（fd 异常等）：按链路错误退出 */
-        }
-        if (0 == sel) {
-            continue; /* 门控到点没数据：回循环头重查停止/断流 */
-        }
-
-        r = tal_net_recv(s->fd, buf, (uint32_t)want);
+        /* deadline 给 1.5s：只约束"填充一次 want 最多等多久"，无数据时由 t5_http
+         * 内部 200ms select 门控先返回 -3，本层随即回循环头重查 s_stop/断流。
+         * 注意不能传 0——t5_http 的 deadline 语义是"绝对时刻"，0 会被立即判超时。 */
+        r = t5_http_recv(hc, buf, (size_t)want,
+                         (uint32_t)tal_system_get_millisecond() + DL_RECV_TIMEOUT_MS);
         if (r > 0) {
             s->last_ms = (uint32_t)tal_system_get_millisecond();
             return r;
@@ -374,7 +353,10 @@ static int __src_read(DL_SRC_T *s, uint8_t *buf, int want)
         if (0 == r) {
             return 0; /* 对端优雅关闭（EOF）：完成判定交给调用方按模式区分 */
         }
-        return -1;
+        if (-2 == r) {
+            return -2; /* 取消（t5_http 无 abort 钩子时不会出，防御性透传） */
+        }
+        /* -1 链路错误 / -3 门控超时：回循环头重查停止/断流（门控超时非致命） */
     }
 }
 
@@ -396,7 +378,7 @@ typedef struct {
  *
  * @return 0 成功；-1 链路断开/错误；-2 用户停止；-3 断流；-4 头超长；-5 状态行非法
  */
-static int __hdr_read(DL_SRC_T *s, char *hdr, int cap, DL_HDR_T *info)
+static int __hdr_read(DL_SRC_T *s, char *hdr, int cap, DL_HDR_T *info, t5_http_conn_t *hc)
 {
     int hn = 0;
 
@@ -404,7 +386,7 @@ static int __hdr_read(DL_SRC_T *s, char *hdr, int cap, DL_HDR_T *info)
 
     while (1) {
         uint8_t ch = 0;
-        int r = __src_read(s, &ch, 1);
+        int r = __src_read(s, &ch, 1, hc);
 
         if (r < 0) {
             return r; /* -1/-2/-3 原样透传（G1） */
@@ -519,11 +501,13 @@ static int __url_parse(const char *url, char *host, int host_len, uint16_t *port
         size_t pn = 0;
 
         host_n = (size_t)(colon - p);
-        pn = strlen(colon + 1);
+        /* 端口只截到路径斜杠为止，否则 "8000/file" 会被整体当端口（python -m http.server 默认 8000 场景） */
+        pn = (NULL != slash) ? (size_t)(slash - (colon + 1)) : strlen(colon + 1);
         if (pn >= sizeof(port_buf)) {
             return -5;
         }
-        snprintf(port_buf, sizeof(port_buf), "%s", colon + 1);
+        memcpy(port_buf, colon + 1, pn);
+        port_buf[pn] = '\0';
     }
     if (0 == host_n || host_n >= (size_t)host_len) {
         return -6;
@@ -556,17 +540,15 @@ static int __url_parse(const char *url, char *host, int host_len, uint16_t *port
 
 /* ---------- 单次下载任务（在 worker 线程里跑） ---------- */
 
-static void __do_job(void)
+static void __do_job(uint8_t *buf)
 {
     char host[96];
     char path[HTTP_DL_URL_MAX + 1];
     char hdr[DL_HDR_MAX];
     char final_path[DL_PATH_MAX];
     char part_path[DL_PATH_MAX];
-    uint8_t *buf = NULL;
     int fd = -1;
     uint16_t port = 80;
-    TUYA_IP_ADDR_T addr = 0;
     DL_HDR_T info;
     DL_SRC_T src;
     TUYA_FILE file = NULL;
@@ -574,6 +556,9 @@ static void __do_job(void)
     const char *name_shown = "";
     /* 体收发结果码：0 成功 1 用户停止 2 断流超时 3 连接中断 4 写卡失败（错误已报） */
     int body_ret = 3;
+    /* 阶段2-A：传输骨架收敛到 t5_http（连接/发送/收头/select 门控/EOF） */
+    t5_http_conn_t hc;
+    t5_http_open_cfg_t open_cfg;
 
     if (0 != __url_parse(s_url, host, sizeof(host), &port, path, sizeof(path))) {
         __st(HTTP_DL_ERROR, NULL, "URL 不合法（只收 http://）", NULL, 0);
@@ -582,60 +567,56 @@ static void __do_job(void)
 
     __st(HTTP_DL_CONNECT, NULL, NULL, NULL, 0);
 
-    if (OPRT_OK != tal_net_gethostbyname(host, &addr)) {
-        __st(HTTP_DL_ERROR, NULL, "域名解析失败", NULL, 0);
-        return;
-    }
-    fd = tal_net_socket_create(PROTOCOL_TCP);
-    if (fd < 0) {
-        __st(HTTP_DL_ERROR, NULL, "建 socket 失败", NULL, 0);
-        return;
-    }
-    /* F1：recv 的"不空等"由 __src_read 里的 select 门控保证（SO_RCVTIMEO 管不到
-     * tkl_net_recv 内部 timeout=NULL 的 select）；这里的 SO_RCVTIMEO 保留作兜底，
-     * 发送仍 5 s */
-    (void)tal_net_set_timeout(fd, DL_RECV_TIMEOUT_MS, TRANS_RECV);
-    (void)tal_net_set_timeout(fd, 5000, TRANS_SEND);
-    if (0 != tal_net_connect(fd, addr, port)) {
-        __st(HTTP_DL_ERROR, NULL, "连接失败（服务器没开？）", NULL, 0);
-        goto __cleanup;
-    }
+    /* 打开明文 HTTP 连接（DNS + socket + connect 由 t5_http 统一完成） */
+    memset(&hc, 0, sizeof(hc));
+    hc.fd = -1;
+    memset(&open_cfg, 0, sizeof(open_cfg));
+    open_cfg.tls = false;
+    open_cfg.host = host;
+    open_cfg.port = port;
+    open_cfg.pin_kv_key = NULL; /* 明文无 TOFU */
+    open_cfg.connect_deadline = (uint32_t)tal_system_get_millisecond() + T5_HTTP_CONNECT_TIMEOUT_MS;
+    open_cfg.log_tag = "dl";
+    {
+        char oerr[64];
 
-    /* 发 GET。Connection: close 简化生命周期，python http.server 正常配合 */
+        oerr[0] = '\0';
+        if (0 != t5_http_open(&hc, &open_cfg, oerr, sizeof(oerr))) {
+            __st(HTTP_DL_ERROR, NULL, "连接失败（服务器没开？）", NULL, 0);
+            goto __cleanup;
+        }
+    }
+    fd = hc.fd;
+
+    /* 发 GET。Connection: close 简化生命周期，python http.server 正常配合。
+     * 发送收敛到 t5_http_send（含 s_stop 轮询与 5s 发送超时） */
     {
         char req[512];
         int rn = snprintf(req, sizeof(req),
                           "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: t5-dl/1.0\r\n"
                           "Accept: */*\r\nConnection: close\r\n\r\n",
                           path, host);
-        int sent = 0;
+        uint32_t sdeadline;
 
         if (rn <= 0 || rn >= (int)sizeof(req)) {
             __st(HTTP_DL_ERROR, NULL, "URL 过长", NULL, 0);
             goto __cleanup;
         }
-        while (sent < rn) {
-            if (s_stop) {
-                /* 停止要显式置状态：__cleanup 不负责报状态，否则 UI 停在"连接中" */
-                __st(HTTP_DL_ABORTED, NULL, "已停止", NULL, 0);
-                goto __cleanup;
-            }
-            int w = tal_net_send(fd, req + sent, (uint32_t)(rn - sent));
-
-            if (w <= 0) {
-                __st(HTTP_DL_ERROR, NULL, "发送请求失败", NULL, 0);
-                goto __cleanup;
-            }
-            sent += w;
+        sdeadline = (uint32_t)tal_system_get_millisecond() + 5000;
+        if (0 != t5_http_send(&hc, req, (size_t)rn, sdeadline)) {
+            __st(HTTP_DL_ERROR, NULL, "发送请求失败", NULL, 0);
+            goto __cleanup;
         }
     }
 
-    /* 收响应头：G1 按错误码区分停止/断流/错误，不再笼统报"接收失败" */
+    /* 收响应头：G1 按错误码区分停止/断流/错误，不再笼统报"接收失败"。
+     * 头解析（状态码/Content-Length/chunked/Content-Disposition）保留本层，
+     * 仅底层读字节走 t5_http_recv */
     memset(&src, 0, sizeof(src));
     src.fd = fd;
     src.last_ms = (uint32_t)tal_system_get_millisecond();
     {
-        int hr = __hdr_read(&src, hdr, sizeof(hdr), &info);
+        int hr = __hdr_read(&src, hdr, sizeof(hdr), &info, &hc);
 
         if (0 != hr) {
             if (-2 == hr) {
@@ -716,7 +697,7 @@ static void __do_job(void)
 
                 while (1) {
                     uint8_t ch = 0;
-                    int c = __src_read(&src, &ch, 1);
+                    int c = __src_read(&src, &ch, 1, &hc);
 
                     if (c < 0) {
                         body_ret = (-3 == c) ? 2 : ((-2 == c) ? 1 : 3);
@@ -765,7 +746,7 @@ static void __do_job(void)
                 want = (int)chunk_left;
             }
 
-            r = __src_read(&src, buf, want);
+            r = __src_read(&src, buf, want, &hc);
             if (r < 0) {
                 body_ret = (-3 == r) ? 2 : ((-2 == r) ? 1 : 3);
                 goto __body_end;
@@ -853,7 +834,8 @@ __cleanup:
         tal_fclose(file);
     }
     if (fd >= 0) {
-        tal_net_close(fd);
+        /* 阶段2-A：关 fd 收敛到 t5_http_close（明文连接 close_notify 为 no-op） */
+        t5_http_close(&hc);
         fd = -1;
     }
 }
@@ -882,7 +864,7 @@ static void __dl_thread(void *arg)
             continue;
         }
 
-        __do_job();
+        __do_job(buf);
 
         tal_psram_free(buf);
         buf = NULL;

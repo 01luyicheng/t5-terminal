@@ -31,6 +31,22 @@
  * - 空态文案由列表组件居中托管（原为列表内左上角标签）；
  * - 容量头由列表副头行托管（左对齐，原为标题行右侧右对齐）；
  * - on_show 状态行复位为"空闲  最长 10 秒"（shell 统一行为）。
+ *
+ * v0.13 网关交互（ECS 服务网关：G1 TTS 朗读 + G2 ASR 转文字，设计 §5.3/§6/§7）：
+ * - 交互形态取舍：行内右端已有"删"钮，再塞"转/读"两个 32+px 钮会挤爆 320px
+ *   （行副文本"时长"需保留）。故采用【底部动作行】方案——在既有 3 键行
+ *   （录音/停止/刷新）下方新增第 2 行 4 键（播放/转写/朗读/停止），每键 72x40
+ *   达 M1/M3 触控下限；列表行本体、行内删钮、播放/删除/录音挽留/假边沿守卫
+ *   逻辑一律不动。播放/删除在动作行复用 row_click_cb/row_del_cb 通路（按当前
+ *   选中行名走同一确认与状态分支），避免双份逻辑漂移。
+ * - 事件/轮询模型：沿用 ui_chat/ui_dl 惯例，本页 lv_timer（200ms）轮询
+ *   gw_status() 快照取状态——不做跨页订阅回调（ui_notify 无页面订阅 API）。
+ *   页面提交后本地记 g_task（kind/name/gen），poll 里比对 gw_status().type/
+ *   state 过滤上一轮残留；DONE 时 gw_asr_text()/gw_tts_pcm_take() 取数，
+ *   gw_ack() 收尾。ASR 文本存 TF 同目录 <同名>.txt（UTF-8 纯文本），列表行
+ *   副文本扩为"时长 · 已转写"。
+ * - 降级：gw_available()==false（10min 内无成功 ping）时转写/朗读/播放钮灰置；
+ *   TTS/ASR 失败显示 gw_status().err_text（人话）。录音文件不受转写失败影响。
  */
 
 #include "ui_memo.h"
@@ -42,8 +58,10 @@
 #include "ui_notify.h" /* 波 2c：切 tab 自动保存的全局事件知会 */
 #include "ui_ds.h"     /* M3.0：设计系统组件库 */
 #include "fs_app.h"
+#include "gateway_client.h" /* v0.13：ECS 服务网关（TTS 朗读 / ASR 转文字） */
 
 #include "tal_api.h"
+#include "fs_posix_shim.h" /* tal_fopen/tal_fread/tal_fwrite：TF 明文读写 */
 
 #include <stdio.h>
 #include <string.h>
@@ -54,6 +72,13 @@
 static void del_ok_cb(void *ud);
 static void del_cancel_cb(void *ud);
 
+/* v0.13 网关前向声明 */
+static void row_play_cb(void *ud);   /* 动作行"播放"：复用 row_click 通路 */
+static void row_asr_cb(void *ud);    /* 动作行"转写"：ASR 提交 */
+static void row_tts_cb(void *ud);    /* 动作行"朗读"：TTS 提交 */
+static void row_stop2_cb(void *ud);  /* 动作行"停止"：停回放/停 TTS */
+static void gw_release_inflight(void); /* 页面不可见/销毁：停轮询+释放 PCM */
+
 /* ---------- 页对象（全部由 ui_ds 组件拥有，destroy 删页根即可） ---------- */
 
 static ui_ds_page_t *s_pg = NULL;    /* 页骨架（shell） */
@@ -61,6 +86,12 @@ static ui_ds_list_t *s_list = NULL;  /* 列表组件 */
 static lv_obj_t *s_bar = NULL;       /* 回放进度条（body 内自摆） */
 static lv_obj_t *s_stop_btn = NULL;  /* 停止按钮（禁用态翻转沿用） */
 static bool s_stop_disabled = true;  /* 停止按钮禁用态缓存（沿触发刷组件态） */
+
+/* v0.13 网关动作行：播放/转写/朗读/停止（灰置态由 timer 按 gw_available 切） */
+static lv_obj_t *s_btn_play = NULL;
+static lv_obj_t *s_btn_asr = NULL;
+static lv_obj_t *s_btn_tts = NULL;
+static lv_obj_t *s_btn_stop2 = NULL;
 
 /* ---------- 数据 ---------- */
 
@@ -74,6 +105,8 @@ static int s_count = 0;
 static char s_playing_name[32] = {0}; /* 正在回放的文件名（按名跟踪，重建列表后
                                        * 按名找回 item 再 set_active——列表组件
                                        * 的 item 指针在重建后失效，禁跨帧持有） */
+static char s_sel_name[32] = {0};     /* 动作行选中行名：点行即记（与回放解耦，
+                                       * 未回放也可对选中行转写/朗读/删除），空=未选 */
 static char s_del_name[32] = {0};     /* 待删文件名快照：确认时按名字删。不能用
                                        * 行指针/索引——弹窗期间 timer 的录满自动
                                        * 保存会重建列表（G2 教训，组件化后依然
@@ -85,6 +118,29 @@ static lv_timer_t *s_timer = NULL;
 static bool s_visible = false;
 static bool s_exempt_ok = false; /* 豁免注册成功与否（注销时对应） */
 static AUDIO_APP_STATE_E s_rec_prev = AUDIO_APP_IDLE; /* 检测录满自动停 */
+
+/* ---------- v0.13 网关状态（G2 ASR 转文字 + G1 TTS 朗读） ----------
+ * 单任务状态机：一次只允许一个 ASR 或 TTS（核心是单队列，提交返回 -1 即"忙"）。
+ * g_busy 为页面本地提交门闩（在 gw_status 反映 BUSY 之前就拦重复提交）；
+ * g_kind 记当前在途任务类型，poll 里按 gw_status().type 过滤上一轮残留。 */
+typedef enum {
+    GM_IDLE = 0,
+    GM_KIND_ASR, /* 转写在途：poll DONE 后取 gw_asr_text 存 .txt */
+    GM_KIND_TTS, /* 朗读在途：poll DONE 后取 gw_tts_pcm_take 播放 */
+} gm_kind_t;
+
+static gm_kind_t g_kind = GM_IDLE;
+static char g_name[32] = {0}; /* 在途任务对应的录音文件名（按名取结果/存盘） */
+static uint32_t g_gen = 0;    /* TTS 提交回填的代数（过滤残留 PCM） */
+static uint32_t g_asr_gen = 0; /* ASR 提交回填的代数（过滤残留转写文本） */
+static uint8_t *g_pcm = NULL; /* TTS 取到的 PSRAM PCM 所有权（播完/停/销毁释放） */
+static bool g_avail = false;  /* gw_available 缓存（动作行按钮灰置依据） */
+
+/* 转写/朗读硬上限（与 gateway_client.h 对齐）：WAV ≤360KB、TTS ≤60 字 */
+#define GW_WAV_MAX (360 * 1024)
+#define GW_TTS_TEXT_MAX 60
+#define GW_TXT_CAP 576        /* ASR 文本存盘缓冲（≥GW_ASR_TEXT_MAX，留余量） */
+#define GW_POLL_MS 300        /* gw_status 轮询节流（200ms timer 内每 300ms 查一次） */
 
 /* ---------- 小工具 ---------- */
 
@@ -122,6 +178,151 @@ static void playing_highlight_sync(void)
     ui_ds_list_set_active(s_list, NULL);
 }
 
+/* ---------- v0.13 网关小工具 ---------- */
+
+/** 由录音名推导同名 .txt 转写文件路径（去 .wav 换 .txt），写入 out */
+static void txt_path_of(const char *wav_name, char *out, size_t n)
+{
+    char base[32];
+
+    snprintf(base, sizeof(base), "%s", (NULL != wav_name) ? wav_name : "");
+    {
+        size_t l = strlen(base);
+
+        if (l > 4 && 0 == strcmp(base + l - 4, ".wav")) {
+            base[l - 4] = '\0'; /* 去扩展名 */
+        }
+    }
+    snprintf(out, n, "%s/%s.txt", VOICE_MEMO_DIR, base);
+}
+
+/** 该录音是否已有转写（.txt 存在且非空）——朗读按钮可用性的判据 */
+static bool transcribed(const char *wav_name)
+{
+    char path[128];
+    TUYA_FILE f = NULL;
+    bool ok = false;
+    int sz = 0;
+
+    txt_path_of(wav_name, path, sizeof(path));
+    f = tal_fopen(path, "r");
+    if (NULL == f) {
+        return false;
+    }
+    sz = tal_fgetsize(f);
+    tal_fclose(f);
+    ok = (sz > 0);
+    return ok;
+}
+
+/** 读 WAV 到 PSRAM（≤GW_WAV_MAX）；返回缓冲（调用方 tal_psram_free）与字节数。
+ *  文件过大或读失败返回 NULL（不分配/已释放）。录音 ≤10s=320KB 恒在上限内。 */
+static uint8_t *wav_read(const char *wav_name, size_t *out_len)
+{
+    char path[128];
+    TUYA_FILE f = NULL;
+    int fsz = 0;
+    uint8_t *buf = NULL;
+    int got = 0;
+
+    *out_len = 0;
+    snprintf(path, sizeof(path), "%s/%s", VOICE_MEMO_DIR, wav_name);
+    f = tal_fopen(path, "r");
+    if (NULL == f) {
+        return NULL;
+    }
+    fsz = tal_fgetsize(f);
+    if (fsz <= 44 || fsz > (int)GW_WAV_MAX) { /* 至少 44B 头 + 有 PCM，且不超上限 */
+        tal_fclose(f);
+        return NULL;
+    }
+    buf = (uint8_t *)tal_psram_malloc((uint32_t)fsz);
+    if (NULL == buf) {
+        tal_fclose(f);
+        return NULL;
+    }
+    got = tal_fread(buf, fsz, f);
+    tal_fclose(f);
+    if (got != fsz) { /* 半截文件：以实读为准，太短则放弃 */
+        if (got <= 44) {
+            tal_psram_free(buf);
+            return NULL;
+        }
+    }
+    *out_len = (size_t)got;
+    return buf;
+}
+
+/** 写转写文本到 <同名>.txt（UTF-8 纯文本）。失败返回 false */
+static bool txt_write(const char *wav_name, const char *text)
+{
+    char path[128];
+    TUYA_FILE f = NULL;
+    size_t w = 0;
+
+    txt_path_of(wav_name, path, sizeof(path));
+    f = tal_fopen(path, "w");
+    if (NULL == f) {
+        return false;
+    }
+    w = tal_fwrite((void *)text, (int)strlen(text), f);
+    tal_fclose(f);
+    return (w == strlen(text));
+}
+
+/** 读 <同名>.txt 前 GW_TTS_TEXT_MAX 字用于朗读；返回实读字节数（0=失败/空） */
+static size_t txt_read_head(const char *wav_name, char *out, size_t cap)
+{
+    char path[128];
+    TUYA_FILE f = NULL;
+    size_t got = 0;
+
+    out[0] = '\0';
+    txt_path_of(wav_name, path, sizeof(path));
+    f = tal_fopen(path, "r");
+    if (NULL == f) {
+        return 0;
+    }
+    got = tal_fread(out, (int)cap, f);
+    tal_fclose(f);
+    /* 截掉尾部 NUL/换行：TTS 文本不含控制符 */
+    while (got > 0 && (out[got - 1] == '\0' || out[got - 1] == '\n' || out[got - 1] == '\r')) {
+        got--;
+    }
+    out[got] = '\0';
+    return got;
+}
+
+/** 释放在途/在播的 TTS PCM 所有权（停轮询+页面销毁统一出口） */
+static void gw_release_inflight(void)
+{
+    if (NULL != g_pcm) {
+        /* PCM 可能正被 audio_app 播放（同步 memcpy 已拷走，此处释放安全）；
+         * 先停播放防后台线程仍在读，再还 PSRAM */
+        audio_app_stop_play();
+        tal_psram_free(g_pcm);
+        g_pcm = NULL;
+    }
+    g_kind = GM_IDLE;
+    g_name[0] = '\0';
+    g_gen = 0;
+    g_asr_gen = 0;
+}
+
+/** 动作行按钮灰置同步：网关不可用 或 有在途任务 时转写/朗读禁用 */
+static void action_btns_sync(void)
+{
+    bool busy = (GM_IDLE != g_kind);
+    bool en = g_avail && !busy;
+
+    if (NULL != s_btn_asr) {
+        ui_ds_btn_set_enabled(s_btn_asr, en);
+    }
+    if (NULL != s_btn_tts) {
+        ui_ds_btn_set_enabled(s_btn_tts, en);
+    }
+}
+
 /** 播放高亮恢复：按名在列表组件里找回 item（重建后指针失效，禁按旧指针高亮） */
 static void playing_highlight_by_name(const char *name)
 {
@@ -139,6 +340,144 @@ static void playing_highlight_by_name(const char *name)
         }
     }
     s_playing_name[0] = '\0'; /* 条目已不在（被删/刷新丢失）：清跟踪 */
+}
+
+/* ---------- 动作行回调（播放/转写/朗读/停止） ---------- */
+
+static void row_play_cb(void *ud)
+{
+    (void)ud;
+    if ('\0' == s_sel_name[0]) {
+        ui_ds_page_status(s_pg, "先点一条录音再操作", UI_DS_ST_WARN);
+        return;
+    }
+    /* 复用 row_click 的播放分支：直接按名打开（不再经组件 item 指针，避免跨帧悬垂） */
+    {
+        int rt = voice_memo_play_open(s_sel_name);
+
+        if (0 == rt) {
+            snprintf(s_playing_name, sizeof(s_playing_name), "%s", s_sel_name);
+            playing_highlight_by_name(s_sel_name);
+            ui_ds_page_status(s_pg, "回放中…", UI_DS_ST_ACCENT);
+        } else if (OPRT_NOT_SUPPORTED == rt) {
+            ui_ds_page_status(s_pg, "文件不支持（非本机录音格式）", UI_DS_ST_WARN);
+        } else if (OPRT_MALLOC_FAILED == rt) {
+            ui_ds_page_status(s_pg, "内存不足，无法回放", UI_DS_ST_ERR);
+        } else if (voice_memo_recording()) {
+            ui_ds_page_status(s_pg, "录音中，先点「停止」再播放", UI_DS_ST_WARN);
+        } else {
+            ui_ds_page_status(s_pg, "读取失败，文件或卡异常", UI_DS_ST_ERR);
+        }
+    }
+}
+
+/* G2 ASR 转文字：读 WAV 到 PSRAM → 校验头 → gw_asr → poll 取文本存 .txt */
+static void row_asr_cb(void *ud)
+{
+    (void)ud;
+    if (GM_IDLE != g_kind) {
+        ui_ds_page_status(s_pg, "网关忙，稍后再试", UI_DS_ST_WARN);
+        return;
+    }
+    if (!g_avail) {
+        ui_ds_page_status(s_pg, "网关不可用，请先到配置页测连", UI_DS_ST_WARN);
+        return;
+    }
+    if (voice_memo_recording()) {
+        ui_ds_page_status(s_pg, "录音中，先停止再转写", UI_DS_ST_WARN);
+        return;
+    }
+    if ('\0' == s_sel_name[0]) {
+        ui_ds_page_status(s_pg, "先点一条录音再转写", UI_DS_ST_WARN);
+        return;
+    }
+    {
+        uint8_t *wav = NULL;
+        size_t wlen = 0;
+        int rt = 0;
+        uint32_t gen = 0;
+
+        wav = wav_read(s_sel_name, &wlen);
+        if (NULL == wav) {
+            ui_ds_page_status(s_pg, "读取录音失败或文件过大", UI_DS_ST_ERR);
+            return;
+        }
+        rt = gw_asr(wav, wlen, &gen);
+        /* gw_asr 已在提交时把 WAV 拷进模块自有 PSRAM，本缓冲可还（契约 §3） */
+        tal_psram_free(wav);
+        if (0 == rt) {
+            g_kind = GM_KIND_ASR;
+            snprintf(g_name, sizeof(g_name), "%s", s_sel_name);
+            g_asr_gen = gen;
+            ui_ds_page_status(s_pg, "转写中…", UI_DS_ST_ACCENT);
+            action_btns_sync();
+        } else if (-2 == rt) {
+            ui_ds_page_status(s_pg, "请先在配置页填网关地址", UI_DS_ST_WARN);
+        } else { /* -1：忙（并发兜底，理论已被 g_kind 拦住） */
+            ui_ds_page_status(s_pg, "网关忙，稍后再试", UI_DS_ST_WARN);
+        }
+    }
+}
+
+/* G1 TTS 朗读：读 <同名>.txt 前 60 字 → gw_tts → poll 取 PCM 播放 */
+static void row_tts_cb(void *ud)
+{
+    (void)ud;
+    if (GM_IDLE != g_kind) {
+        ui_ds_page_status(s_pg, "网关忙，稍后再试", UI_DS_ST_WARN);
+        return;
+    }
+    if (!g_avail) {
+        ui_ds_page_status(s_pg, "网关不可用，请先到配置页测连", UI_DS_ST_WARN);
+        return;
+    }
+    if ('\0' == s_sel_name[0]) {
+        ui_ds_page_status(s_pg, "先点一条录音再朗读", UI_DS_ST_WARN);
+        return;
+    }
+    if (!transcribed(s_sel_name)) {
+        ui_ds_page_status(s_pg, "先转文字再朗读", UI_DS_ST_WARN);
+        return;
+    }
+    {
+        char text[GW_TTS_TEXT_MAX + 1];
+        size_t tn = 0;
+        int rt = 0;
+        uint32_t gen = 0;
+
+        tn = txt_read_head(s_sel_name, text, sizeof(text) - 1);
+        if (0 == tn) {
+            ui_ds_page_status(s_pg, "转写文本为空，无法朗读", UI_DS_ST_WARN);
+            return;
+        }
+        rt = gw_tts(text, &gen);
+        if (0 == rt) {
+            g_kind = GM_KIND_TTS;
+            snprintf(g_name, sizeof(g_name), "%s", s_sel_name);
+            g_gen = gen;
+            ui_ds_page_status(s_pg, "生成语音中…", UI_DS_ST_ACCENT);
+            action_btns_sync();
+        } else if (-2 == rt) {
+            ui_ds_page_status(s_pg, "请先在配置页填网关地址", UI_DS_ST_WARN);
+        } else { /* -1：文本过长/忙 */
+            ui_ds_page_status(s_pg, "文本过长或网关忙", UI_DS_ST_WARN);
+        }
+    }
+}
+
+/* 动作行"停止"：停备忘录回放 + 停 TTS 在播 PCM（两路都停） */
+static void row_stop2_cb(void *ud)
+{
+    (void)ud;
+    voice_memo_play_stop();
+    if ('\0' != s_playing_name[0]) {
+        playing_highlight_sync();
+    }
+    if (NULL != g_pcm) {
+        gw_release_inflight();
+    }
+    ui_ds_page_status(s_pg, "已停止", UI_DS_ST_DIM);
+    lv_bar_set_value(s_bar, 0, LV_ANIM_OFF);
 }
 
 /* ---------- 列表 ---------- */
@@ -180,6 +519,14 @@ static void refresh_list(void)
     for (int i = 0; i < s_count && i < MEMO_LIST_MAX; i++) {
         item_when(&s_items[i], s_when[i], sizeof(s_when[i]));
         item_dur(&s_items[i], s_dur[i], sizeof(s_dur[i]));
+        /* v0.13：已转写的行副文本扩为"时长 · 已转写"（宽度 320 取舍：主文本保
+         * 时刻、副文本标状态；首行摘要在打开/转写后由状态行呈现，副文本不再塞） */
+        if (transcribed(s_items[i].name)) {
+            char dur[16];
+
+            item_dur(&s_items[i], dur, sizeof(dur));
+            snprintf(s_dur[i], sizeof(s_dur[i]), "%s · 已转写", dur);
+        }
         s_rows_ui[i].text = s_when[i];
         s_rows_ui[i].right = s_dur[i];
         s_rows_ui[i].danger_del = true;
@@ -215,6 +562,10 @@ static void del_ok_cb(void *ud)
                 playing_highlight_sync();
             }
         }
+    }
+    /* 删掉的正是选中行：清选中名，动作行按钮回灰置态（在清 s_del_name 前比对） */
+    if ('\0' != s_sel_name[0] && 0 == strcmp(s_sel_name, s_del_name)) {
+        s_sel_name[0] = '\0';
     }
     s_del_name[0] = '\0';
     refresh_list();
@@ -282,6 +633,8 @@ static void row_click_cb(const ui_ds_list_item_t *it)
     if (NULL == m) {
         return;
     }
+    /* 记录选中行名（动作行转写/朗读/删除的作用对象；与是否开始回放无关） */
+    snprintf(s_sel_name, sizeof(s_sel_name), "%s", m->name);
     if (0 == strcmp(m->name, s_playing_name) && voice_memo_play_active()) {
         voice_memo_play_stop(); /* 再点同一条 = 停止 */
         playing_highlight_sync();
@@ -408,6 +761,118 @@ static void refresh_btn_cb(void *user_data)
 
 /* ---------- 周期任务 ---------- */
 
+/* v0.13 网关轮询（LVGL 线程，memo_timer 节流调用）：取 gw_available 灰置 +
+ * 在途任务 DONE/ERROR 收尾。DONE 取数据（ASR 存 txt / TTS 取 PCM 播放），
+ * 播完由本函数检测 audio_app 离开 PLAYING 再释放 PSRAM（不碰工作线程）。 */
+static void gw_poll(void)
+{
+    static uint32_t s_last_poll = 0;
+    uint32_t now = (uint32_t)tal_system_get_millisecond();
+    gw_status_t st;
+
+    if (NULL == s_pg) {
+        return;
+    }
+    /* 节流：200ms timer 内每 GW_POLL_MS 查一次快照（省锁） */
+    if ((int32_t)(now - s_last_poll) < GW_POLL_MS && GM_IDLE == g_kind) {
+        return;
+    }
+    s_last_poll = now;
+
+    /* 在途任务：先查状态机（DONE/ERROR 才收尾，BUSY 每拍只刷按钮态） */
+    if (GM_IDLE != g_kind) {
+        gw_status(&st);
+        if (GW_BUSY == st.state) {
+            return; /* 仍在跑 */
+        }
+        /* 任务已定：分类取数 */
+        if (GW_ERROR == st.state) {
+            const char *e = ('\0' != st.err_text[0]) ? st.err_text : "网关出错";
+
+            ui_ds_page_status(s_pg, e, UI_DS_ST_ERR);
+            if (GM_KIND_TTS == g_kind && NULL != g_pcm) {
+                /* 理论不会走到（PCM 只在 DONE 后 take），防御释放 */
+                audio_app_stop_play();
+                tal_psram_free(g_pcm);
+                g_pcm = NULL;
+            }
+            gw_ack();
+            g_kind = GM_IDLE;
+            g_name[0] = '\0';
+            action_btns_sync();
+            refresh_list();
+            return;
+        }
+        /* DONE：按类型过滤取数 */
+        if (GM_KIND_ASR == g_kind && GW_TASK_ASR == st.type) {
+            char txt[GW_TXT_CAP];
+
+            if (gw_asr_text(txt, sizeof(txt), g_asr_gen)) {
+                if (txt_write(g_name, txt)) {
+                    ui_ds_page_status(s_pg, "转写完成，已保存", UI_DS_ST_OK);
+                } else {
+                    ui_ds_page_status(s_pg, "转写成功，存文件失败", UI_DS_ST_ERR);
+                }
+            } else {
+                ui_ds_page_status(s_pg, "取转写结果失败", UI_DS_ST_ERR);
+            }
+            gw_ack();
+            g_kind = GM_IDLE;
+            g_name[0] = '\0';
+            action_btns_sync();
+            refresh_list(); /* 行副文本刷新为"时长 · 已转写" */
+            return;
+        }
+        if (GM_KIND_TTS == g_kind && GW_TASK_TTS == st.type) {
+            uint8_t *pcm = NULL;
+            size_t plen = 0;
+
+            if (gw_tts_pcm_take(&pcm, &plen, g_gen) && NULL != pcm && plen > 0) {
+                int prt = audio_app_play_extern(pcm, (uint32_t)plen);
+
+                if (OPRT_OK == prt) {
+                    g_pcm = pcm; /* 所有权移交：播完由 poll 检测停止后释放 */
+                    ui_ds_page_status(s_pg, "朗读中…", UI_DS_ST_ACCENT);
+                } else {
+                    tal_psram_free(pcm); /* 提交失败立即还，不留所有权 */
+                    ui_ds_page_status(s_pg, "播放语音失败", UI_DS_ST_ERR);
+                }
+            } else {
+                ui_ds_page_status(s_pg, "取语音失败", UI_DS_ST_ERR);
+            }
+            gw_ack();
+            /* 注意：g_kind 保持 GM_KIND_TTS 直到 PCM 播完才清（下方在播检测） */
+            return;
+        }
+        /* 类型不匹配（残留/异常）：直接收尾 */
+        gw_ack();
+        g_kind = GM_IDLE;
+        g_name[0] = '\0';
+        action_btns_sync();
+        return;
+    }
+
+    /* 空闲：检测 TTS 在播 PCM 是否已结束（audio_app 离开 PLAYING → 释放） */
+    if (NULL != g_pcm && AUDIO_APP_PLAYING != audio_app_state()) {
+        tal_psram_free(g_pcm);
+        g_pcm = NULL;
+        g_kind = GM_IDLE;
+        g_name[0] = '\0';
+        ui_ds_page_status(s_pg, "朗读结束", UI_DS_ST_DIM);
+        lv_bar_set_value(s_bar, 0, LV_ANIM_OFF);
+    }
+
+    /* 刷新可用缓存 + 动作行按钮灰置 */
+    {
+        bool av = gw_available();
+
+        if (av != g_avail) {
+            g_avail = av;
+            action_btns_sync();
+        }
+    }
+}
+
 static void memo_timer_cb(lv_timer_t *t)
 {
     (void)t;
@@ -419,6 +884,9 @@ static void memo_timer_cb(lv_timer_t *t)
     if (!s_visible || NULL == s_pg) {
         return;
     }
+
+    /* v0.13：网关轮询（在途任务收尾 + TTS PCM 释放 + 可用态灰置），最先跑 */
+    gw_poll();
 
     /* 录满自动停（audio_app 回调里置 READY）：捕获翻转沿自动落盘，
      * 用户不需要再点一次停止 */
@@ -509,14 +977,16 @@ void ui_memo_create(lv_obj_t *parent)
      * 几何按列表型模板：body(320x332) 内 (8,0,304,236)，可见约 6 行 */
     list_cfg.empty_text = "暂无录音，点「录音」开始";
     list_cfg.head_text = "共 0 条 · 0K";
+    /* 列表几何按列表型模板（body 320x332）：v0.13 为给动作行腾位，列表高从
+     * 236 收到 188（可见约 5 行），进度条与动作行依次下移，仍不越界 */
     list_cfg.on_click = row_click_cb;
     list_cfg.on_del = row_del_cb;
-    s_list = ui_ds_list(s_pg, body, 8, 0, 304, 236, &list_cfg);
+    s_list = ui_ds_list(s_pg, body, 8, 0, 304, 188, &list_cfg);
 
     /* 回放进度条（body 内自摆，只读） */
     s_bar = lv_bar_create(body);
-    lv_obj_set_pos(s_bar, 8, 244);
-    lv_obj_set_size(s_bar, 304, 14);
+    lv_obj_set_pos(s_bar, 8, 196);
+    lv_obj_set_size(s_bar, 304, 12);
     lv_bar_set_range(s_bar, 0, 100);
     lv_bar_set_value(s_bar, 0, LV_ANIM_OFF);
     lv_obj_set_style_bg_color(s_bar, lv_color_hex(UI_COL_CARD), 0);
@@ -529,6 +999,17 @@ void ui_memo_create(lv_obj_t *parent)
     s_stop_btn = ui_ds_btn_at(body, 112, 268, 96, "停止", UI_DS_BTN_SECONDARY, stop_rec_cb);
     ui_ds_btn_set_enabled(s_stop_btn, false);
     (void)ui_ds_btn_at(body, 216, 268, 96, "刷新", UI_DS_BTN_SECONDARY, refresh_btn_cb);
+
+    /* v0.13 网关动作行 4 键（y=312，body 内第 2 行；72x40 达触控下限）：
+     * 播放 / 转写 / 朗读 / 停止——对选中行(s_sel_name)操作。转写/朗读按
+     * gw_available + 在途任务灰置（action_btns_sync，timer 维护）；播放/停止
+     * 恒可用（本地播放不依赖网关） */
+    s_btn_play = ui_ds_btn_at(body, 8, 312, 72, "播放", UI_DS_BTN_SECONDARY, row_play_cb);
+    s_btn_asr = ui_ds_btn_at(body, 84, 312, 72, "转写", UI_DS_BTN_SECONDARY, row_asr_cb);
+    ui_ds_btn_set_enabled(s_btn_asr, false); /* 初始网关未探测：灰置 */
+    s_btn_tts = ui_ds_btn_at(body, 160, 312, 72, "朗读", UI_DS_BTN_SECONDARY, row_tts_cb);
+    ui_ds_btn_set_enabled(s_btn_tts, false);
+    s_btn_stop2 = ui_ds_btn_at(body, 236, 312, 76, "停止", UI_DS_BTN_WARN, row_stop2_cb);
 
     s_timer = lv_timer_create(memo_timer_cb, 200, NULL);
 
@@ -589,6 +1070,12 @@ void ui_memo_on_hide(void)
     }
     voice_memo_play_stop();
 
+    /* v0.13：切走即停网关轮询的副作用——释放在途/在播 TTS PCM（PSRAM 所有权
+     * 清晰，所有失败路径都经 gw_release_inflight 释放），停 TTS 播放。不做
+     * gw_ack（任务可能仍在服务端跑，回来时状态由下次 on_show 的 poll 收尾，
+     * 且 g_kind 已清、按钮已灰置，不会误消费上一轮 gen） */
+    gw_release_inflight();
+
     /* shell 生命周期：收键盘（本页无输入框，no-op 防御）+ 关本页弹窗（挽留/
      * 删除确认）+ 清状态行——切走后弹窗/状态不应残留到下次回页 */
     ui_ds_page_on_hide(s_pg);
@@ -622,8 +1109,18 @@ void ui_memo_destroy(void)
     memset(s_rows_ui, 0, sizeof(s_rows_ui));
     s_count = 0;
     s_playing_name[0] = '\0';
+    s_sel_name[0] = '\0';
     s_del_name[0] = '\0';
     s_del_msg[0] = '\0';
+    g_kind = GM_IDLE;
+    g_name[0] = '\0';
+    g_gen = 0;
+    g_pcm = NULL;
+    g_avail = false;
+    s_btn_play = NULL;
+    s_btn_asr = NULL;
+    s_btn_tts = NULL;
+    s_btn_stop2 = NULL;
 
     voice_memo_deinit(); /* 停播 + 释放回放 PCM 缓冲 */
 

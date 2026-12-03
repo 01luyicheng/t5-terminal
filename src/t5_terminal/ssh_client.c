@@ -244,7 +244,8 @@ static void __wr_cstr(SSH_WR_T *w, const char *s)
 
 static int __rd_u32(SSH_RD_T *r, uint32_t *v)
 {
-    if (r->off + 4 > r->len) {
+    /* 减法比较：off+4 可能回绕，改用 n > len - off 形式防 32 位溢出 */
+    if (4 > r->len - r->off) {
         return -1;
     }
     *v = __ssh_rd32(r->p + r->off);
@@ -259,7 +260,8 @@ static int __rd_str(SSH_RD_T *r, const uint8_t **data, uint32_t *len)
     if (0 != __rd_u32(r, &n)) {
         return -1;
     }
-    if (r->off + n > r->len) {
+    /* off + n 会被恶意 n 回绕绕过上界检查，改用减法比较防越界读/DoS */
+    if (n > r->len - r->off) {
         return -1;
     }
     *data = r->p + r->off;
@@ -627,7 +629,8 @@ static int __ssh_recv_packet(uint8_t **payload, uint32_t *plen, uint32_t timeout
     s_rx_seq++;
 
     pad = p[4];
-    if (pad + 2 > pklen) {
+    /* pklen>=5 保证 pklen-2 不下溢；padding_length 自身 +1 字节 payload 必须放得下 */
+    if (pad > pklen - 2) {
         __ssh_set_err("bad padding length %u", (unsigned int)pad);
         return OPRT_COM_ERROR;
     }

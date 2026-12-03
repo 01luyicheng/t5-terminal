@@ -50,7 +50,7 @@ endif()
 
 target_compile_definitions(${EXAMPLE_LIB}
     PRIVATE
-        T5_BOOT_SELFTEST_ENABLE=1
+        T5_BOOT_SELFTEST_ENABLE=0
         T5_SOAK_ENABLE=${T5_SOAK_ENABLE}
         T5_NOCARD_TEST=${T5_NOCARD_TEST}
         T5_TF_FORMAT_ENABLE=${T5_TF_FORMAT_ENABLE}

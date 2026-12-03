@@ -66,6 +66,24 @@ bool ui_kbd_raw_owner_in(const lv_obj_t *page);
 /* 执行一次按键动作（自测也走这里） */
 void ui_kbd_action(UI_KBD_KEY_T key, const char *ch);
 
+/* ---------- 云输入法（IME）拼音流模式（G3，默认关闭，页面显式开启） ----------
+ * 仅在小写字母态（s_mode==0）生效；大写/符号态按原行为。
+ * 降级：IME 失败 1 次（1.5s 超时/token 错/网关不可达）→ 本会话自动直通英文；
+ * 恢复由下次 gw_available() 成功或用户重新开启 IME 触发。
+ * 线程：全部接口在 LVGL 线程调用（创建/开启在页面 on_show，关闭在 on_hide）。 */
+
+/** 开启 IME 拼音流模式（页面显式调用，默认关闭） */
+void ui_kbd_ime_enable(void);
+/** 关闭 IME 拼音流模式（页面 on_hide 调用，清缓冲/候选/定时器） */
+void ui_kbd_ime_disable(void);
+/** 查询 IME 模式是否开启 */
+bool ui_kbd_ime_is_enabled(void);
+/** 候选词点击回调（由 ui_ime 候选按钮触发，idx 为候选序号 0..8） */
+void ui_ime_cand_pick(int idx);
+
+/** IME 轮询：检查 gw_status 快照，有候选则刷新候选栏（由页面 timer 调用） */
+void ui_kbd_ime_poll(void);
+
 #ifdef __cplusplus
 }
 #endif

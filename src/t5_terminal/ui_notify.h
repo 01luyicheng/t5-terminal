@@ -45,6 +45,11 @@ typedef enum {
     UI_NOTIFY_DONE,      /* 完成类（下载完成等，波 2 接入）：只显示事件区 */
     UI_NOTIFY_ERROR,     /* 错误类：只显示事件区 */
     UI_NOTIFY_INFO,      /* 一般提示：只显示事件区 */
+    /* v0.13 ECS 服务网关事件：事件区短提示 + arg 携带 gw_result_t 类别，
+     * 供订阅页（备忘录/键盘）判断该消费哪类结果并取快照（数据经 gw_*_snapshot
+     * 取，事件只传 id/整型，防悬垂）。app_id 恒 -1（网关事件不弹回页面）。 */
+    UI_NOTIFY_GW_DONE,   /* 网关任务完成：arg=gw_result_t */
+    UI_NOTIFY_GW_ERROR,  /* 网关任务失败：arg=err_code */
 } ui_notify_type_t;
 
 /* 事件文本上限（字节，UTF-8）：事件区可视宽 68px ≈ 4 个 16px 汉字，

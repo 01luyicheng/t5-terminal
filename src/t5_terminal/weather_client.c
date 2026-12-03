@@ -17,20 +17,15 @@
 #include "tal_time_service.h"
 #include "net_app.h"
 #include "tls_lock.h" /* 跨模块 TLS 握手串行化锁（与 llm_client 共用） */
+#include "t5_http.h"  /* 公共 HTTP/TLS 传输层（阶段2-A：收敛连接/TLS/收发/头解析/TOFU） */
 
 #include "cJSON.h"
-#include "mbedtls/ctr_drbg.h"
-#include "mbedtls/debug.h"
-#include "mbedtls/entropy.h"
-#include "mbedtls/net_sockets.h"
-#include "mbedtls/sha256.h"
-#include "mbedtls/ssl.h"
-#include "mbedtls/x509_crt.h"
+#include "mbedtls/debug.h" /* 仅 T5_HTTP_TLS_DEBUG 下用到；保留 include 兼容旧注释 */
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h> /* strncasecmp（逐头行匹配 Transfer-Encoding 用，同 llm_client） */
+#include <strings.h> /* strncasecmp（逐头行匹配 Transfer-Encoding 用） */
 
 #define WEATHER_HOST     "api.open-meteo.com"
 #define WEATHER_NTP_HOST "ntp.aliyun.com"
@@ -59,14 +54,13 @@
 #define WEATHER_NTP_1900_1970 2208988800U /* NTP 秒（1900 起）到 Unix 秒（1970 起）的差 */
 #define WEATHER_EPOCH_MIN     1700000000U /* 2023-11：小于它的 NTP 秒视为脏数据 */
 
-/* ---------- 连接与 TLS 状态 ---------- */
+/* ---------- 连接与 TLS 状态（阶段2-A：传输骨架收敛到 t5_http） ---------- */
 
+/* 本模块只用 HTTPS，连接对象即 t5_http 连接（不再自持 mbedtls 上下文）。 */
 typedef struct {
-    int fd;
+    t5_http_conn_t hc;
     bool chunked;
     uint32_t chunk_left;
-    mbedtls_ssl_context ssl;
-    mbedtls_ssl_config conf;
 } WEATHER_CONN_T;
 
 /* ---------- 模块状态 ---------- */
@@ -92,25 +86,6 @@ static bool s_fetch_ok_last = false;      /* 最近一次拉取结果：失败�
 
 static bool s_tried_fetch = false;        /* 开机以来是否发起过拉取（控制首刷退避） */
 static bool s_net_seen = false;           /* Wi-Fi 是否在线过（状态行显示用） */
-
-/* TLS 指纹（TOFU），语义同 llm_client 的 llm_pin */
-static char s_pin_hex[80];
-static bool s_pin_mismatch = false;
-
-/* mbedTLS 运行环境，只在工作线程里初始化一次 */
-static mbedtls_entropy_context s_entropy;
-static mbedtls_ctr_drbg_context s_drbg;
-static bool s_rng_ok = false;
-
-/* 哑 CA 链（永不 parse 任何证书）。why 必须存在：mbedtls 3.1.0 的
- * ssl_parse_certificate_verify（library/ssl_tls.c）在 authmode==VERIFY_REQUIRED
- * 且 conf->ca_chain==NULL 时无条件返回 MBEDTLS_ERR_SSL_CA_CHAIN_REQUIRED
- * （-0x7680，注意它不是 fatal alert，-0x7780 才是）——本模块信任判断完全由
- * __verify_cb 的 TOFU 指纹承担，链上 flags 由回调清空后 x509 验证返回 0，
- * 该检查却仍以"没有 CA 链"报错，此前所有握手（2048/4096/16K 缓冲）都倒在这
- * 一行。挂一个空链仅满足引擎的前置检查：空链构建结果为 NOT_TRUSTED，
- * __verify_cb 清 flags 后整体返回 0，行为与原 TOFU 语义一致 */
-static mbedtls_x509_crt s_dummy_ca;
 
 /* ---------- 小工具 ---------- */
 
@@ -392,220 +367,26 @@ __out:
     return rt;
 }
 
-/* ---------- TLS（TOFU），与 llm_client.c 同构 ---------- */
+/* ---------- 传输（收敛到 t5_http，阶段2-A） ----------
+ * 本模块恒用 HTTPS：TLS 握手、TOFU 指纹固定、BIO 收发、连接超时全部由 t5_http
+ * 承担；本层只保留 chunked 状态机与 HTTP 头解析的调用包装。 */
 
-static int __bio_send(void *ctx, const unsigned char *buf, size_t len)
-{
-    WEATHER_CONN_T *c = (WEATHER_CONN_T *)ctx;
-    int n = tal_net_send(c->fd, (const void *)buf, (uint32_t)len);
-
-    return (n < 0) ? MBEDTLS_ERR_NET_SEND_FAILED : n;
-}
-
-static int __bio_recv(void *ctx, unsigned char *buf, size_t len)
-{
-    WEATHER_CONN_T *c = (WEATHER_CONN_T *)ctx;
-    int n = tal_net_recv(c->fd, (void *)buf, (uint32_t)len);
-
-    if (n < 0) {
-        return MBEDTLS_ERR_NET_RECV_FAILED;
-    }
-    /* 0 多为读超时（设置了 SO_RCVTIMEO），交给上层按截止时间重试 */
-    return (0 == n) ? MBEDTLS_ERR_SSL_WANT_READ : n;
-}
-
-static void __sha256_hex(const uint8_t *buf, size_t len, char *out)
-{
-    uint8_t hash[32];
-    size_t i = 0;
-
-    (void)mbedtls_sha256(buf, len, hash, 0);
-    for (i = 0; i < sizeof(hash); i++) {
-        snprintf(out + i * 2, 3, "%02x", hash[i]);
-    }
-    out[64] = '\0';
-}
-
-/* mbedtls 内部调试输出（threshold 3）：直接透传到日志，仅握手期产生几十行。
- * debug.h 在 MBEDTLS_DEBUG_C（ENABLE_MBEDTLS_DEBUG=1，tuya_kconfig.h:215 经
- * tuya_tls_config.h 合成生效）下才有函数声明，勿删 include */
-static void __mbedtls_dbg(void *ctx, int level, const char *file, int line, const char *str)
-{
-    (void)ctx;
-    (void)level;
-    PR_DEBUG_RAW("%s:%04d: %s", file, line, str);
-}
-
-/**
- * @brief TOFU 证书校验：首次记录指纹（KV weather_pin），之后只接受同一指纹
- *
- * 与 llm_client 相同的安全模型：不做 CA 链校验（设备无根证书包），
- * 等价于 SSH 的 known_hosts。open-meteo 换证书后需调 weather_forget_pin()。
- */
-static int __verify_cb(void *data, mbedtls_x509_crt *crt, int depth, uint32_t *flags)
-{
-    char hex[65];
-
-    (void)data;
-    *flags = 0; /* 清掉链校验失败位，信任判断只靠指纹 */
-
-    if (depth != 0 || NULL == crt || 0 == crt->raw.len) {
-        return 0;
-    }
-
-    __sha256_hex(crt->raw.p, crt->raw.len, hex);
-
-    if (s_pin_mismatch) {
-        return 0;
-    }
-
-    if ('\0' != s_pin_hex[0]) {
-        if (0 == strcmp(s_pin_hex, hex)) {
-            return 0;
-        }
-        s_pin_mismatch = true;
-        PR_ERR("weather tls: fingerprint mismatch, handshake rejected");
-        return MBEDTLS_ERR_X509_CERT_VERIFY_FAILED;
-    }
-
-    /* 首次：记录指纹到 KV（固定 host，不再存 host 前缀） */
-    snprintf(s_pin_hex, sizeof(s_pin_hex), "%s", hex);
-    {
-        (void)tal_kv_set(WEATHER_KV_PIN, (const uint8_t *)hex, strlen(hex));
-    }
-    PR_NOTICE("weather tls: pinned new certificate %.16s", hex);
-
-    return 0;
-}
-
-static void __pin_load(void)
-{
-    char val[80];
-
-    s_pin_hex[0] = '\0';
-    s_pin_mismatch = false;
-
-    if (!__kv_str(WEATHER_KV_PIN, val, sizeof(val))) {
-        return;
-    }
-    /* 只存 64 位十六进制指纹；长度不符视为脏数据按未设置处理 */
-    if (64 == strlen(val)) {
-        snprintf(s_pin_hex, sizeof(s_pin_hex), "%s", val);
-    }
-}
-
-static bool __tls_handshake(WEATHER_CONN_T *c, uint32_t deadline)
-{
-    int rt = 0;
-
-    mbedtls_ssl_init(&c->ssl);
-    mbedtls_ssl_config_init(&c->conf);
-
-    if (0 != mbedtls_ssl_config_defaults(&c->conf, MBEDTLS_SSL_IS_CLIENT,
-                                         MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT)) {
-        return false;
-    }
-    mbedtls_ssl_conf_authmode(&c->conf, MBEDTLS_SSL_VERIFY_REQUIRED);
-    /* fix(-0x7680)：VERIFY_REQUIRED 必须挂 CA 链——mbedtls 3.1.0
-     * ssl_parse_certificate_verify 在 ca_chain==NULL 时返回
-     * MBEDTLS_ERR_SSL_CA_CHAIN_REQUIRED，证书处理得再对也过不去。
-     * 挂空链后 x509 结果为 NOT_TRUSTED，由 __verify_cb 清 flags 放行（TOFU）；
-     * 指纹不符时回调返回 X509_CERT_VERIFY_FAILED，REQUIRED 下握手照样失败，
-     * 安全语义与修复前设计完全一致 */
-    mbedtls_ssl_conf_ca_chain(&c->conf, &s_dummy_ca, NULL);
-    mbedtls_ssl_conf_verify(&c->conf, __verify_cb, NULL);
-    mbedtls_ssl_conf_rng(&c->conf, mbedtls_ctr_drbg_random, &s_drbg);
-    mbedtls_ssl_conf_dbg(&c->conf, __mbedtls_dbg, NULL);
-    mbedtls_debug_set_threshold(3); /* 仅握手期输出，例行刷新 30min 一次可忽略 */
-
-    if (0 != mbedtls_ssl_setup(&c->ssl, &c->conf)) {
-        return false;
-    }
-    mbedtls_ssl_set_hostname(&c->ssl, WEATHER_HOST);
-    mbedtls_ssl_set_bio(&c->ssl, c, __bio_send, __bio_recv, NULL);
-
-    /* 跨模块握手串行化：mbedtls 全局 RNG/entropy 与 SSL context 非并发安全，
-     * 与 llm_client 的握手共用 tls_lock。只锁本段（conf 已设置完、即将进入
-     * mbedtls_ssl_handshake），握手结束即释放——后续读写各用独立 connection
-     * context，不共享，无需持锁。锁失败（极端 boot 兜底）降级为不加锁直接握手，
-     * 与原行为一致，不阻断天气拉取 */
-    bool locked = (OPRT_OK == tls_handshake_lock());
-
-    for (;;) {
-        if (s_quit) {
-            if (locked) {
-                tls_handshake_unlock();
-            }
-            return false;
-        }
-        if ((int32_t)(deadline - __now_ms()) <= 0) {
-            PR_ERR("weather tls: handshake timeout");
-            if (locked) {
-                tls_handshake_unlock();
-            }
-            return false;
-        }
-        rt = mbedtls_ssl_handshake(&c->ssl);
-        if (0 == rt) {
-            if (locked) {
-                tls_handshake_unlock();
-            }
-            return true;
-        }
-        if (MBEDTLS_ERR_SSL_WANT_READ == rt || MBEDTLS_ERR_SSL_WANT_WRITE == rt) {
-            tal_system_sleep(10);
-            continue;
-        }
-        PR_ERR("weather tls: handshake failed: -0x%04x", (unsigned)(-rt));
-        if (locked) {
-            tls_handshake_unlock();
-        }
-        return false;
-    }
-}
-
-/* ---------- 读 ---------- */
-
-/* 返回 >0 数据，0 EOF，-1 连接错误，-3 超时 */
+/* 把 t5_http 读结果码映射到旧 __net_read 口径：>0 / 0 EOF / 负值=错误/超时 */
 static int __net_read(WEATHER_CONN_T *c, char *buf, int len, uint32_t deadline)
 {
-    for (;;) {
-        if (s_quit) {
-            return -1;
-        }
-        if ((int32_t)(deadline - __now_ms()) <= 0) {
-            return -3;
-        }
-        {
-            int r = mbedtls_ssl_read(&c->ssl, (unsigned char *)buf, (size_t)len);
-
-            if (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE) {
-                tal_system_sleep(10);
-                continue;
-            }
-            if (r == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) {
-                return 0;
-            }
-            if (r < 0) {
-                return -1;
-            }
-            return r;
-        }
-    }
+    return t5_http_recv(&c->hc, buf, (size_t)len, deadline);
 }
 
-/* 分块编码解码；返回同 __net_read，另：-4 分块格式错误 */
+/* 分块编码解码（本层状态机），底层字节流走 t5_http_recv */
 static int __body_read(WEATHER_CONN_T *c, char *buf, int len, uint32_t deadline)
 {
     if (!c->chunked) {
         return __net_read(c, buf, len, deadline);
     }
-
     if (0 == c->chunk_left) {
         char line[24];
         int n = 0;
 
-        /* 分块之间可能有 CRLF，先跳过空行 */
         for (;;) {
             int r = __net_read(c, &line[n], 1, deadline);
 
@@ -628,7 +409,6 @@ static int __body_read(WEATHER_CONN_T *c, char *buf, int len, uint32_t deadline)
             }
             n++;
         }
-
         {
             unsigned long v = strtoul(line, NULL, 16);
 
@@ -638,7 +418,6 @@ static int __body_read(WEATHER_CONN_T *c, char *buf, int len, uint32_t deadline)
             c->chunk_left = (uint32_t)v;
         }
     }
-
     if (len > (int)c->chunk_left) {
         len = (int)c->chunk_left;
     }
@@ -652,33 +431,13 @@ static int __body_read(WEATHER_CONN_T *c, char *buf, int len, uint32_t deadline)
     }
 }
 
+/* 发送全部：底层走 t5_http_send。成功 true */
 static bool __send_all(WEATHER_CONN_T *c, const char *buf, int len, uint32_t deadline)
 {
-    int sent = 0;
-
-    while (sent < len) {
-        if (s_quit || (int32_t)(deadline - __now_ms()) <= 0) {
-            return false;
-        }
-        {
-            int r = mbedtls_ssl_write(&c->ssl, (const unsigned char *)buf + sent,
-                                      (size_t)(len - sent));
-
-            if (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE) {
-                tal_system_sleep(10);
-                continue;
-            }
-            if (r < 0) {
-                return false;
-            }
-            sent += r;
-        }
-    }
-
-    return true;
+    return (0 == t5_http_send(&c->hc, buf, (size_t)len, deadline));
 }
 
-/* 解析响应头：状态码 / chunked（逐字节找 \r\n\r\n，与 llm_client 相同的保守写法） */
+/* 读响应头：状态码 / chunked（底层字节流走 t5_http_recv） */
 static bool __read_headers(WEATHER_CONN_T *c, int *status, uint32_t deadline)
 {
     char hdr[1280];
@@ -713,11 +472,6 @@ static bool __read_headers(WEATHER_CONN_T *c, int *status, uint32_t deadline)
     }
 
     {
-        /* 逐头行匹配 Transfer-Encoding（与 llm_client __read_headers 同写法），
-         * 替换旧"前 512 字节整体小写搜索"方案——旧法在 TE 头位于前段之外时漏判，
-         * chunked 被当长度不明流读会拖满 20s 总超时才靠 EOF 收尾。
-         * newlib 没有 strcasestr：命中候选头后只把值段（≤23 字节）手工小写再 strstr，
-         * 每行 24B 栈开销比整头小写小，且全头无遗漏 */
         const char *p = hdr;
         const char *body = strstr(hdr, "\r\n\r\n");
         char lower[24];
@@ -889,14 +643,11 @@ __out:
 static void __fetch_once(char *note, int note_len)
 {
     WEATHER_CONN_T c;
-    TUYA_IP_ADDR_T addr;
     char *body = NULL;
     char path[WEATHER_PATH_MAX];
     char lat[24];
     char lon[24];
     char req[512];
-    bool tls_up = false; /* 只有握手成功过才允许 close_notify（连接没建立时发关包无意义）。
-                          * ssl_free/config_free 不用它门控，见 __cleanup 注释 */
     int status = 0;
     int bn = 0;
     uint32_t deadline = 0;
@@ -904,7 +655,7 @@ static void __fetch_once(char *note, int note_len)
     bool got = false;
 
     memset(&c, 0, sizeof(c));
-    c.fd = -1;
+    c.hc.fd = -1;
 
     /* KV 值不合法（缺失/含非法字符/超长）一律回退默认坐标，防脏数据进 URL */
     if (!__kv_str(WEATHER_KV_LAT, lat, sizeof(lat)) || !__coord_ok(lat)) {
@@ -924,49 +675,36 @@ static void __fetch_once(char *note, int note_len)
         return;
     }
 
-    __pin_load();
+    /* 阶段2-A：HTTPS 连接 + TLS 握手 + TOFU 全部收敛到 t5_http（本模块无 abort） */
+    {
+        t5_http_open_cfg_t open_cfg;
+        char oerr[64];
 
-    if (!s_rng_ok) {
-        mbedtls_entropy_init(&s_entropy);
-        mbedtls_ctr_drbg_init(&s_drbg);
-        if (0 != mbedtls_ctr_drbg_seed(&s_drbg, mbedtls_entropy_func, &s_entropy, NULL, 0)) {
-            snprintf(note, note_len, "随机源失败");
+        oerr[0] = '\0';
+        memset(&open_cfg, 0, sizeof(open_cfg));
+        open_cfg.tls = true;
+        open_cfg.host = WEATHER_HOST;
+        open_cfg.port = 443;
+        open_cfg.pin_kv_key = WEATHER_KV_PIN;
+        open_cfg.connect_deadline = __now_ms() + T5_HTTP_CONNECT_TIMEOUT_MS;
+        open_cfg.abort = NULL; /* 天气无取消能力 */
+        open_cfg.log_tag = "weather";
+        if (0 != t5_http_open(&c.hc, &open_cfg, oerr, sizeof(oerr))) {
+            bool mm = false;
+
+            (void)t5_http_tofu_snapshot(WEATHER_KV_PIN, NULL, 0, &mm);
+            if (mm) {
+                snprintf(note, note_len, "证书指纹不符");
+            } else if (s_quit) {
+                snprintf(note, note_len, "已取消");
+            } else if ('\0' != oerr[0] && 0 == strncmp(oerr, "域名", 2)) {
+                snprintf(note, note_len, "域名解析失败");
+            } else {
+                snprintf(note, note_len, '\0' != oerr[0] ? oerr : "TLS 握手失败", oerr);
+            }
             goto __cleanup;
         }
-        mbedtls_x509_crt_init(&s_dummy_ca); /* 哑 CA 链：见其声明处注释 */
-        s_rng_ok = true;
     }
-
-    if (OPRT_OK != tal_net_gethostbyname(WEATHER_HOST, &addr)) {
-        snprintf(note, note_len, "域名解析失败");
-        goto __cleanup;
-    }
-
-    c.fd = tal_net_socket_create(PROTOCOL_TCP);
-    if (c.fd < 0) {
-        snprintf(note, note_len, "socket 创建失败");
-        goto __cleanup;
-    }
-    (void)tal_net_set_timeout(c.fd, WEATHER_READ_TIMEOUT_MS, TRANS_RECV);
-    (void)tal_net_set_timeout(c.fd, 5000, TRANS_SEND);
-
-    deadline = __now_ms() + WEATHER_CONNECT_TIMEOUT_MS;
-    if (0 != tal_net_connect(c.fd, addr, 443)) {
-        snprintf(note, note_len, "连接失败");
-        goto __cleanup;
-    }
-
-    if (!__tls_handshake(&c, deadline)) {
-        if (s_pin_mismatch) {
-            snprintf(note, note_len, "证书指纹不符");
-        } else if (s_quit) {
-            snprintf(note, note_len, "已取消");
-        } else {
-            snprintf(note, note_len, "TLS 握手失败");
-        }
-        goto __cleanup;
-    }
-    tls_up = true;
 
     /* HTTP/1.1 + Connection: close：读完 body 服务器会关连接，EOF 即完成 */
     snprintf(req, sizeof(req),
@@ -1021,19 +759,11 @@ __cleanup:
     if (NULL != body) {
         tal_psram_free(body);
     }
-    if (c.fd >= 0) {
-        if (tls_up) {
-            (void)mbedtls_ssl_close_notify(&c.ssl);
-        }
-        (void)tal_net_close(c.fd);
+    if (c.hc.fd >= 0) {
+        /* 阶段2-A：关连接（close_notify + 关 fd + 释放 SSL）收敛到 t5_http_close。
+         * 明文/TLS 由 t5_http 内部按 hc.tls 决定 close_notify，天气恒 TLS */
+        t5_http_close(&c.hc);
     }
-    /* ssl_free/config_free 无条件执行（模式同 llm_client 的 c.tls 门控，但本文件
-     * TLS 恒用，门控反而漏）：__tls_handshake 入口必做 ssl_init/config_init，
-     * 握手未进入的早期失败路径上上下文已被 memset 清零、成员全 NULL，
-     * free 未 setup 的上下文是安全空操作；若按 tls_up 门控，"ssl_setup 成功但
-     * 握手失败"的路径会漏掉 ssl_free，泄漏两个 TLS 收发缓冲（各约 10KB 内部堆） */
-    mbedtls_ssl_free(&c.ssl);
-    mbedtls_ssl_config_free(&c.conf);
     /* 失败也把 last_fail 记上（锁内），状态行能显示"上次成功 + 最近失败"。
      * 时刻取 tal_time_get_posix()（失败发生的此刻），不用 s_epoch（对时点），
      * 语义对齐 last_ok（审查项 3） */
@@ -1278,43 +1008,20 @@ int weather_selftest_probe(char *note, int note_len)
     return rt;
 }
 
-/* 下面两个接口给配置页"指纹查看/重置"按钮用（本次 wip 尚未接 UI，见
- * INTEGRATION.md 集成阶段待办）。两处都持 s_work_lock 与工作线程互斥：
- * 工作线程在 __pin_load（fetch 开头重读 KV）/握手 __verify_cb（写 s_pin_hex）
- * 时都在这把锁内。注意：若恰逢一次 fetch 进行中，拿锁最长会阻塞一整次
- * 请求的时间（最坏 ~45s），UI 侧接入时应在空闲时机调用，勿放进 1s 定时器 */
+/* 下面两个接口给配置页"指纹查看/重置"按钮用（尚未接 UI，见 INTEGRATION.md）。
+ * 阶段2-A：指纹状态收敛到 t5_http 分区（WEATHER_KV_PIN），不再持 s_work_lock。
+ * 说明：原实现返回 KV 内裸 64 位 hex，收敛后 t5_http_tofu_snapshot 回填人话短文本
+ * （"指纹 xxxx…"，与 llm 一致）；该接口尚未接 UI，展示口径统一无副作用。 */
 const char *weather_pin_text(void)
 {
-    const char *p = "";
+    static char buf[80];
 
-    /* 返回共享缓冲指针，调用方只读、取到后立即使用，勿长期保存；
-     * 锁只保证"取指针"瞬间与写方互斥，锁外读期间的一致性靠调用时机约定 */
-    if (NULL != s_work_lock && OPRT_OK == tal_mutex_lock(s_work_lock)) {
-        p = ('\0' != s_pin_hex[0]) ? s_pin_hex : "";
-        tal_mutex_unlock(s_work_lock);
-    }
-
-    return p;
+    t5_http_tofu_snapshot(WEATHER_KV_PIN, buf, sizeof(buf), NULL);
+    return buf;
 }
 
 void weather_forget_pin(void)
 {
-    bool locked = (NULL != s_work_lock) && (OPRT_OK == tal_mutex_lock(s_work_lock));
-
-    /* s_work_lock 为 NULL：init 未完成、本就无并发方，无锁直接清；
-     * 拿锁失败则整体放弃——"KV 删了、内存指纹还在"的半清状态会让下次握手
-     * 处于 TOFU 重置态，不如明确失败让调用者重试 */
-    if (NULL != s_work_lock && !locked) {
-        PR_ERR("weather: forget pin aborted, work lock broken");
-        return;
-    }
-
-    (void)tal_kv_del(WEATHER_KV_PIN);
-    s_pin_hex[0] = '\0';
-    s_pin_mismatch = false;
+    t5_http_tofu_forget(WEATHER_KV_PIN);
     PR_NOTICE("weather pin cleared");
-
-    if (locked) {
-        tal_mutex_unlock(s_work_lock);
-    }
 }

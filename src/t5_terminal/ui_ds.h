@@ -243,7 +243,9 @@ typedef struct {
     void      (*on_ok)(void *ud);  /* 点确定（回调返回后弹窗自动关闭） */
     /* prompt 型专用（M3.1 增量）：点确定时组件在关弹窗【前】取输入文本传入
      * （换行→空格，同 ui_ds_textfield_text 口径）——on_ok 在关闭后执行，
-     * 届时输入框已随遮罩销毁，应用无法再取文本。两者都给时 on_ok_text 优先 */
+     * 届时输入框已不可依赖：v0.12.1 起关闭为"100ms 淡出 + 延迟删"，回调
+     * 执行时遮罩对象可能仍在淡出窗口内存活，但应用一律按已销毁对待（不得
+     * 在回调里再访问弹窗内控件）。两者都给时 on_ok_text 优先 */
     void      (*on_ok_text)(const char *text, void *ud);
     void      (*on_cancel)(void *ud); /* 点取消/点遮罩/返回键（可 NULL=只关闭） */
     void       *ud;
@@ -272,9 +274,12 @@ typedef struct ui_ds_modal ui_ds_modal_t;
 /** 打开弹窗（确认型：300 宽面板居中 y=110 高 150，按钮 72x40；prompt 型：
  * 面板挂顶部键盘避让）。防重入：先关本页旧弹窗。遮罩=本页 320x412 黑 60%，
  * 点遮罩/返回键=取消。on_ok/on_cancel 均"先关弹窗再回调"（settings 先例）。
+ * v0.12.1 弹入动效：遮罩 120ms 淡入、面板 150ms 上滑+淡入（纯样式动画）。
  * @note cfg 与其字符串为引用语义（组件拷贝 cfg 结构本身，不拷贝字符串），
  *       栈上 cfg 里的指针必须指向静态存储。 */
 ui_ds_modal_t *ui_ds_modal_open(ui_ds_page_t *pg, const ui_ds_modal_cfg_t *cfg);
+/** 关闭弹窗：v0.12.1 起 100ms 淡出后延迟删（屏蔽淡出窗口内的重复确认/取消
+ * 回调）。幂等（重复关/已随页销毁均安全），调用后不要再用 m。 */
 void ui_ds_modal_close(ui_ds_modal_t *m);    /* 幂等（重复关/已随页销毁均安全） */
 bool ui_ds_modal_active(ui_ds_page_t *pg);   /* 返回键/业务回调先查它 */
 /** prompt 型取输入内容（换行→空格）；非 prompt 弹窗返回 NULL */

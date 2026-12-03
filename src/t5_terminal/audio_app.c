@@ -612,7 +612,7 @@ int audio_app_save_wav(const char *dir, char *out_path, size_t out_len, uint32_t
         goto __EXIT;
     }
 
-    /* 分块写，避免一次性 320 KB 写入卡住文件系统 */
+    /* 分块写，避免一次性 640 KB 写入卡住文件系统 */
     while (offset < data_len) {
         uint32_t chunk = data_len - offset;
         int wrote = 0;
