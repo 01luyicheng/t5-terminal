@@ -10,6 +10,8 @@
 #include "ui_sessions.h"
 #include "ui_font.h"
 #include "ui_kbd.h"
+#include "ui_theme.h" /* 设计令牌（阶段3-B：消除散值） */
+#include "ui_ds.h"    /* 阶段3-B：标签/按钮统一走 ui_ds 工厂 */
 
 #include "tal_api.h"
 
@@ -45,39 +47,28 @@ static int s_pool_n = 0;
 
 /* ---------- 小工具 ---------- */
 
+/* 阶段3-B：标签走 ui_ds 组件（cjk_16/字表核对内建，消除 C4 直引字体）；
+ * w=0 → 不预设几何，位置/宽度/截断由调用方按原样设置。 */
 static lv_obj_t *label_new(lv_obj_t *parent, const char *text, uint32_t color)
 {
-    lv_obj_t *lbl = lv_label_create(parent);
+    lv_obj_t *lbl = ui_ds_status_line(parent, 0, 0, 0, text, UI_DS_ST_INFO);
 
-    lv_label_set_text(lbl, text);
-    lv_obj_set_style_text_font(lbl, &lv_font_cjk_16, 0);
-    lv_obj_set_style_text_color(lbl, lv_color_hex(color), 0);
-
+    if (NULL != lbl) {
+        lv_obj_set_style_text_color(lbl, lv_color_hex(color), 0);
+    }
     return lbl;
 }
 
-static lv_obj_t *btn_new(lv_obj_t *parent, int x, int y, int w, int h, const char *text, uint32_t bg,
-                         lv_event_cb_t cb)
+/* 阶段3-B：按钮走 ui_ds 工厂（按下态/白字/字表核对内建）。保持原
+ * lv_event_cb_t 回调：cb=NULL 建钮后挂原回调；user_data 仍由调用方另行设置。 */
+static lv_obj_t *btn_new(lv_obj_t *parent, int x, int y, int w, int h, const char *text,
+                         ui_ds_btn_style_t style, lv_event_cb_t cb)
 {
-    lv_obj_t *btn = lv_button_create(parent);
-    lv_obj_t *lbl = NULL;
-
-    lv_obj_set_pos(btn, x, y);
-    lv_obj_set_size(btn, w, h);
-    lv_obj_set_style_bg_color(btn, lv_color_hex(bg), 0);
-    lv_obj_set_style_bg_color(btn, lv_color_hex(0x4b5f7d), LV_STATE_PRESSED);
-    lv_obj_set_style_radius(btn, 6, 0);
-    lv_obj_set_style_border_width(btn, 0, 0);
-    lv_obj_set_style_shadow_width(btn, 0, 0);
-    lv_obj_set_style_pad_all(btn, 0, 0);
-
-    lbl = label_new(btn, text, 0xffffff);
-    lv_obj_center(lbl);
+    lv_obj_t *btn = ui_ds_btn_bar_at(parent, x, y, w, h, text, style, NULL);
 
     if (NULL != cb) {
         lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
     }
-
     return btn;
 }
 
@@ -133,7 +124,7 @@ static void refresh(UI_SESS_CTX *c)
             bool act = (NULL != c->cb.is_active) && c->cb.is_active(&s);
 
             lv_label_set_text(c->recent[i], act ? "当前" : "最近");
-            lv_obj_set_style_text_color(c->recent[i], lv_color_hex(act ? 0x4ade80 : 0x7dd3fc), 0);
+            lv_obj_set_style_text_color(c->recent[i], lv_color_hex(act ? UI_COL_OK : UI_COL_ACCENT), 0);
             if (act || (0 == i && n > 1)) {
                 lv_obj_remove_flag(c->recent[i], LV_OBJ_FLAG_HIDDEN);
             } else {
@@ -149,7 +140,7 @@ static void refresh(UI_SESS_CTX *c)
         lv_obj_add_flag(c->empty, LV_OBJ_FLAG_HIDDEN);
     }
 
-    msg_set(c, "长按会话行可删除", 0x64748b);
+    msg_set(c, "长按会话行可删除", UI_COL_TEXT_LO);
 }
 
 /* ---------- 事件 ---------- */
@@ -216,7 +207,7 @@ static void row_long_cb(lv_event_t *e)
         char buf[64];
 
         snprintf(buf, sizeof(buf), "已删除 %s", s.name);
-        msg_set(c, buf, 0xfbbf24);
+        msg_set(c, buf, UI_COL_WARN);
     }
 }
 
@@ -230,11 +221,11 @@ static void save_cb(lv_event_t *e)
     }
     memset(&s, 0, sizeof(s));
     if (NULL == c->cb.on_current || 0 != c->cb.on_current(&s)) {
-        msg_set(c, "本页还没有主机，先填好后重试", 0xfbbf24);
+        msg_set(c, "本页还没有主机，先填好后重试", UI_COL_WARN);
         return;
     }
     if (0 != session_store_add(&s)) {
-        msg_set(c, "保存失败：条目已满或主机为空", 0xf87171);
+        msg_set(c, "保存失败：条目已满或主机为空", UI_COL_ERR_TEXT);
         return;
     }
 
@@ -245,7 +236,7 @@ static void save_cb(lv_event_t *e)
         char buf[64];
 
         snprintf(buf, sizeof(buf), "已保存 %s", s.name);
-        msg_set(c, buf, 0x4ade80);
+        msg_set(c, buf, UI_COL_OK);
     }
 }
 
@@ -276,32 +267,26 @@ static void close_cb(lv_event_t *e)
 static void build_row(UI_SESS_CTX *c, int i)
 {
     int y = ROW_Y + i * (ROW_H + ROW_GAP);
-    lv_obj_t *row = lv_button_create(c->ov);
+    /* 阶段3-B：行走 ui_ds 按钮工厂（CARD 底/UI_COL_PRESSED 按下态/白字/字表
+     * 核对组件内建，消除散值与按下态色字面量）。行高 38 保留（位置不变）。 */
+    lv_obj_t *row = ui_ds_btn_bar_at(c->ov, ROW_X, y, ROW_W, ROW_H, "", UI_DS_BTN_CARD, NULL);
 
-    lv_obj_set_pos(row, ROW_X, y);
-    lv_obj_set_size(row, ROW_W, ROW_H);
-    lv_obj_set_style_bg_color(row, lv_color_hex(0x1e293b), 0);
-    lv_obj_set_style_bg_color(row, lv_color_hex(0x4b5f7d), LV_STATE_PRESSED);
-    lv_obj_set_style_radius(row, 6, 0);
-    lv_obj_set_style_border_width(row, 0, 0);
-    lv_obj_set_style_shadow_width(row, 0, 0);
-    lv_obj_set_style_pad_all(row, 0, 0);
     lv_obj_set_user_data(row, c);
     lv_obj_add_event_cb(row, row_pressed_cb, LV_EVENT_PRESSED, NULL);
     lv_obj_add_event_cb(row, row_click_cb, LV_EVENT_CLICKED, NULL);
     lv_obj_add_event_cb(row, row_long_cb, LV_EVENT_LONG_PRESSED, NULL);
 
-    c->name[i] = label_new(row, "-", 0xe5e7eb);
+    c->name[i] = label_new(row, "-", UI_COL_TEXT_HI);
     lv_obj_set_pos(c->name[i], 10, 2);
     lv_obj_set_width(c->name[i], 226);
     lv_label_set_long_mode(c->name[i], LV_LABEL_LONG_DOT);
 
-    c->sub[i] = label_new(row, "", 0x94a3b8);
+    c->sub[i] = label_new(row, "", UI_COL_TEXT_MID);
     lv_obj_set_pos(c->sub[i], 10, 19);
     lv_obj_set_width(c->sub[i], 250);
     lv_label_set_long_mode(c->sub[i], LV_LABEL_LONG_DOT);
 
-    c->recent[i] = label_new(row, "最近", 0x7dd3fc);
+    c->recent[i] = label_new(row, "最近", UI_COL_ACCENT);
     lv_obj_align(c->recent[i], LV_ALIGN_TOP_RIGHT, -8, 4);
     lv_obj_add_flag(c->recent[i], LV_OBJ_FLAG_HIDDEN);
 
@@ -328,22 +313,22 @@ UI_SESS_CTX *ui_sessions_attach(lv_obj_t *page, const UI_SESS_CB_T *cb)
     lv_obj_remove_style_all(c->ov);
     lv_obj_set_size(c->ov, OV_W, OV_H);
     lv_obj_set_pos(c->ov, 0, 0);
-    lv_obj_set_style_bg_color(c->ov, lv_color_hex(0x0f172a), 0);
+    lv_obj_set_style_bg_color(c->ov, lv_color_hex(UI_COL_BG), 0);
     lv_obj_set_style_bg_opa(c->ov, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_color(c->ov, lv_color_hex(0x2563eb), 0);
+    lv_obj_set_style_border_color(c->ov, lv_color_hex(UI_COL_PRIMARY), 0);
     lv_obj_set_style_border_width(c->ov, 1, 0);
     lv_obj_set_style_pad_all(c->ov, 8, 0);
     lv_obj_remove_flag(c->ov, LV_OBJ_FLAG_SCROLLABLE);
 
-    title = label_new(c->ov, "会话（按最近使用排序）", 0x7dd3fc);
+    title = label_new(c->ov, "会话（按最近使用排序）", UI_COL_ACCENT);
     lv_obj_set_pos(title, 0, 2);
     lv_obj_set_width(title, 220);
     lv_label_set_long_mode(title, LV_LABEL_LONG_DOT);
 
-    c->hint = label_new(c->ov, "长按会话行可删除", 0x64748b);
+    c->hint = label_new(c->ov, "长按会话行可删除", UI_COL_TEXT_LO);
     lv_obj_align(c->hint, LV_ALIGN_TOP_RIGHT, -2, 6);
 
-    c->empty = label_new(c->ov, "暂无会话\n先在配置页填好主机，再点「存当前」", 0x94a3b8);
+    c->empty = label_new(c->ov, "暂无会话\n先在配置页填好主机，再点「存当前」", UI_COL_TEXT_MID);
     lv_obj_set_pos(c->empty, 12, 150);
     lv_obj_set_width(c->empty, 280);
     lv_obj_set_style_text_align(c->empty, LV_TEXT_ALIGN_CENTER, 0);
@@ -355,16 +340,16 @@ UI_SESS_CTX *ui_sessions_attach(lv_obj_t *page, const UI_SESS_CB_T *cb)
     }
 
     if (NULL != cb->on_open_cfg) {
-        lv_obj_t *b1 = btn_new(c->ov, 0, BTN_Y, 96, BTN_H, "存当前", 0x2563eb, save_cb);
-        lv_obj_t *b2 = btn_new(c->ov, 104, BTN_Y, 92, BTN_H, "配置", 0x334155, cfg_cb);
-        lv_obj_t *b3 = btn_new(c->ov, 204, BTN_Y, 100, BTN_H, "关闭", 0x334155, close_cb);
+        lv_obj_t *b1 = btn_new(c->ov, 0, BTN_Y, 96, BTN_H, "存当前", UI_DS_BTN_PRIMARY, save_cb);
+        lv_obj_t *b2 = btn_new(c->ov, 104, BTN_Y, 92, BTN_H, "配置", UI_DS_BTN_SECONDARY, cfg_cb);
+        lv_obj_t *b3 = btn_new(c->ov, 204, BTN_Y, 100, BTN_H, "关闭", UI_DS_BTN_SECONDARY, close_cb);
 
         lv_obj_set_user_data(b1, c);
         lv_obj_set_user_data(b2, c);
         lv_obj_set_user_data(b3, c);
     } else {
-        lv_obj_t *b1 = btn_new(c->ov, 0, BTN_Y, 148, BTN_H, "存当前", 0x2563eb, save_cb);
-        lv_obj_t *b2 = btn_new(c->ov, 156, BTN_Y, 148, BTN_H, "关闭", 0x334155, close_cb);
+        lv_obj_t *b1 = btn_new(c->ov, 0, BTN_Y, 148, BTN_H, "存当前", UI_DS_BTN_PRIMARY, save_cb);
+        lv_obj_t *b2 = btn_new(c->ov, 156, BTN_Y, 148, BTN_H, "关闭", UI_DS_BTN_SECONDARY, close_cb);
 
         lv_obj_set_user_data(b1, c);
         lv_obj_set_user_data(b2, c);

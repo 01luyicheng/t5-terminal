@@ -9,6 +9,7 @@
 #include "ui_font.h"
 #include "bt_app.h"
 #include "ui_theme.h" /* 波 2c：设计令牌（按钮语义色收编） */
+#include "ui_ds.h"    /* 阶段3-B：标签/按钮统一走 ui_ds 工厂 */
 #include "tal_api.h"
 
 #include <stdint.h>
@@ -45,31 +46,27 @@ static void lbl_set(lv_obj_t *obj, const char *text)
     lv_label_set_text(obj, text);
 }
 
-static lv_obj_t *btn_make(lv_obj_t *parent, int x, int y, int w, int h, const char *text,
-                          uint32_t bg, lv_event_cb_t cb, void *ud)
+/* 阶段3-B：通用标签走 ui_ds 组件（cjk_16/字表核对内建，消除 C4 直引字体） */
+static lv_obj_t *mk_label(lv_obj_t *parent, const char *text, uint32_t color)
 {
-    lv_obj_t *btn = lv_button_create(parent);
-    lv_obj_t *lbl = NULL;
+    lv_obj_t *lbl = ui_ds_status_line(parent, 0, 0, 0, text, UI_DS_ST_INFO);
 
-    lv_obj_set_pos(btn, x, y);
-    lv_obj_set_size(btn, w, h);
-    lv_obj_set_style_bg_color(btn, lv_color_hex(bg), 0);
-    lv_obj_set_style_radius(btn, 6, 0);
-    lv_obj_set_style_border_width(btn, 0, 0);
-    lv_obj_set_style_shadow_width(btn, 0, 0);
-    lv_obj_set_style_pad_all(btn, 0, 0);
-    lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
+    if (NULL != lbl) {
+        lv_obj_set_style_text_color(lbl, lv_color_hex(color), 0);
+    }
+    return lbl;
+}
 
-    lbl = lv_label_create(btn);
-    lv_label_set_text(lbl, text);
-    lv_obj_set_style_text_font(lbl, &lv_font_cjk_16, 0);
-    lv_obj_set_style_text_color(lbl, lv_color_hex(0xffffff), 0);
-    lv_obj_center(lbl);
+/* 阶段3-B：按钮走 ui_ds 工厂（按下态/白字/字表核对内建）。保持原
+ * lv_event_cb_t 回调与 ud：cb=NULL 建钮后挂原回调，行为不变。 */
+static lv_obj_t *btn_make(lv_obj_t *parent, int x, int y, int w, int h, const char *text,
+                          ui_ds_btn_style_t style, lv_event_cb_t cb, void *ud)
+{
+    lv_obj_t *btn = ui_ds_btn_bar_at(parent, x, y, w, h, text, style, NULL);
 
     if (cb) {
         lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, ud);
     }
-
     return btn;
 }
 
@@ -138,14 +135,13 @@ static void tick_cb(lv_timer_t *t)
     }
     lbl_set(s_state_lbl, buf);
     lv_obj_set_style_text_color(s_state_lbl,
-                                 lv_color_hex((BT_APP_CONNECTED == st) ? 0x4ade80 : 0x94a3b8), 0);
+                                 lv_color_hex((BT_APP_CONNECTED == st) ? UI_COL_OK : UI_COL_TEXT_MID), 0);
 
     lbl_set(s_power_lbl, bt_app_enabled() ? "关闭蓝牙" : "开启蓝牙");
-    lv_obj_set_style_bg_color(s_power_btn, lv_color_hex(bt_app_enabled() ? 0xdc2626 : 0x2563eb), 0);
+    ui_ds_btn_set_style(s_power_btn, bt_app_enabled() ? UI_DS_BTN_DANGER : UI_DS_BTN_PRIMARY);
 
     lbl_set(s_scan_lbl, (BT_APP_SCANNING == st) ? "停止扫描" : "扫描");
-    lv_obj_set_style_bg_color(s_scan_btn,
-                              lv_color_hex((BT_APP_SCANNING == st) ? UI_COL_AMBER : UI_COL_TEAL), 0);
+    ui_ds_btn_set_style(s_scan_btn, (BT_APP_SCANNING == st) ? UI_DS_BTN_WARN : UI_DS_BTN_TEAL);
     lv_obj_set_style_opa(s_scan_btn, bt_app_enabled() ? LV_OPA_COVER : LV_OPA_40, 0);
 
     lv_obj_set_style_opa(s_disc_btn, (BT_APP_CONNECTED == st) ? LV_OPA_COVER : LV_OPA_40, 0);
@@ -163,7 +159,7 @@ static void tick_cb(lv_timer_t *t)
                  ('\0' != dev.name[0]) ? dev.name : "(未命名)", dev.addr[5], dev.addr[4],
                  dev.addr[3], (int)dev.rssi);
         lbl_set(s_row_lbl[i], buf);
-        lv_obj_set_style_bg_color(s_row[i], lv_color_hex(0x1e293b), 0);
+        lv_obj_set_style_bg_color(s_row[i], lv_color_hex(UI_COL_CARD), 0);
     }
 
     lbl_set(s_msg_lbl, bt_app_msg());
@@ -198,57 +194,40 @@ void ui_bt_open(void)
     lv_obj_remove_style_all(s_ov);
     lv_obj_set_size(s_ov, BT_W, BT_H);
     lv_obj_set_pos(s_ov, 0, 0);
-    lv_obj_set_style_bg_color(s_ov, lv_color_hex(0x0b1220), 0);
+    lv_obj_set_style_bg_color(s_ov, lv_color_hex(UI_COL_BG), 0);
     lv_obj_set_style_bg_opa(s_ov, LV_OPA_COVER, 0);
     lv_obj_add_flag(s_ov, LV_OBJ_FLAG_CLICKABLE);
 
-    lbl = lv_label_create(s_ov);
-    lv_label_set_text(lbl, "蓝牙（BLE）");
-    lv_obj_set_style_text_font(lbl, &lv_font_cjk_16, 0);
-    lv_obj_set_style_text_color(lbl, lv_color_hex(UI_COL_TEXT_HI), 0);
+    lbl = mk_label(s_ov, "蓝牙（BLE）", UI_COL_TEXT_HI);
     lv_obj_set_pos(lbl, 12, 10);
 
     /* 关闭按钮（右侧） */
-    {
-        lv_obj_t *btn = btn_make(s_ov, 244, 6, 64, 28, "关闭", 0x334155, close_cb, NULL);
+    (void)btn_make(s_ov, 244, 6, 64, 28, "关闭", UI_DS_BTN_SECONDARY, close_cb, NULL);
 
-        (void)btn;
-    }
-
-    s_state_lbl = lv_label_create(s_ov);
-    lv_label_set_text(s_state_lbl, "状态：已关闭");
-    lv_obj_set_style_text_font(s_state_lbl, &lv_font_cjk_16, 0);
-    lv_obj_set_style_text_color(s_state_lbl, lv_color_hex(0x94a3b8), 0);
+    s_state_lbl = mk_label(s_ov, "状态：已关闭", UI_COL_TEXT_MID);
     lv_obj_set_pos(s_state_lbl, 12, 40);
     lv_obj_set_width(s_state_lbl, BT_W - 24);
 
-    s_power_btn = btn_make(s_ov, 12, 66, 96, 32, "开启蓝牙", 0x2563eb, power_cb, NULL);
+    s_power_btn = btn_make(s_ov, 12, 66, 96, 32, "开启蓝牙", UI_DS_BTN_PRIMARY, power_cb, NULL);
     s_power_lbl = lv_obj_get_child(s_power_btn, 0);
-    s_scan_btn = btn_make(s_ov, 112, 66, 96, 32, "扫描", UI_COL_TEAL, scan_cb, NULL);
+    s_scan_btn = btn_make(s_ov, 112, 66, 96, 32, "扫描", UI_DS_BTN_TEAL, scan_cb, NULL);
     s_scan_lbl = lv_obj_get_child(s_scan_btn, 0);
-    s_disc_btn = btn_make(s_ov, 212, 66, 96, 32, "断开", 0x334155, disc_cb, NULL);
+    s_disc_btn = btn_make(s_ov, 212, 66, 96, 32, "断开", UI_DS_BTN_SECONDARY, disc_cb, NULL);
 
     for (i = 0; i < BT_ROWS; i++) {
-        s_row[i] = btn_make(s_ov, 12, 108 + i * 30, BT_W - 24, 28, "", 0x1e293b, row_cb,
+        s_row[i] = btn_make(s_ov, 12, 108 + i * 30, BT_W - 24, 28, "", UI_DS_BTN_CARD, row_cb,
                             (void *)(intptr_t)i);
         s_row_lbl[i] = lv_obj_get_child(s_row[i], 0);
-        lv_obj_set_style_text_font(s_row_lbl[i], &lv_font_cjk_16, 0);
-        lv_obj_set_style_text_color(s_row_lbl[i], lv_color_hex(0xcbd5e1), 0);
+        lv_obj_set_style_text_color(s_row_lbl[i], lv_color_hex(UI_COL_TEXT_HI), 0);
         lv_obj_add_flag(s_row[i], LV_OBJ_FLAG_HIDDEN);
     }
 
-    s_msg_lbl = lv_label_create(s_ov);
-    lv_label_set_text(s_msg_lbl, "");
-    lv_obj_set_style_text_font(s_msg_lbl, &lv_font_cjk_16, 0);
-    lv_obj_set_style_text_color(s_msg_lbl, lv_color_hex(0xfbbf24), 0);
+    s_msg_lbl = mk_label(s_ov, "", UI_COL_WARN);
     lv_obj_set_pos(s_msg_lbl, 12, 356);
     lv_obj_set_width(s_msg_lbl, BT_W - 24);
     lv_label_set_long_mode(s_msg_lbl, LV_LABEL_LONG_DOT);
 
-    lbl = lv_label_create(s_ov);
-    lv_label_set_text(lbl, "点设备发起连接；配对确认由对端弹出");
-    lv_obj_set_style_text_font(lbl, &lv_font_cjk_16, 0);
-    lv_obj_set_style_text_color(lbl, lv_color_hex(0x64748b), 0);
+    lbl = mk_label(s_ov, "点设备发起连接；配对确认由对端弹出", UI_COL_TEXT_LO);
     lv_obj_set_pos(lbl, 12, 380);
 
     s_timer = lv_timer_create(tick_cb, 400, NULL);
