@@ -140,6 +140,9 @@ void ui_ds_page_delete(ui_ds_page_t *pg);
  *             vnc 协议切换钮——色板"刷新/扫描/切换/保存类非主操作"承载）
  *   PURPLE    UI_COL_PURPLE 底白字（M3.3 增量，SSH/AI/远程类功能标识钮，
  *             vnc 协议钮 RDP 态专用）
+ *   MUTED     UI_COL_DISABLED 底白字（M3.5 增量，media 迁移：可点的"停止"类
+ *             灰钮——保留点按通道，与 ui_ds_btn_set_enabled(false) 的不可点
+ *             禁用态区分：灰底但事件仍通）
  */
 typedef enum {
     UI_DS_BTN_PRIMARY = 0,
@@ -151,6 +154,7 @@ typedef enum {
     UI_DS_BTN_CARD,   /* M3.3：键帽 */
     UI_DS_BTN_TEAL,   /* M3.3：深青次操作 */
     UI_DS_BTN_PURPLE, /* M3.3：远程协议标识 */
+    UI_DS_BTN_MUTED,  /* M3.5：可点灰钮（停止类，事件仍通） */
 } ui_ds_btn_style_t;
 
 /** 统一回调签名 void(*)(void *user_data)：user_data 取

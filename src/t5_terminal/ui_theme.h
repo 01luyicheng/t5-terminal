@@ -55,6 +55,11 @@
 #define UI_COL_NIGHT 0x9a3412 /* 暗琥珀（orange-800 暗阶）：DIM 态大字/日期/温度；
                                 * 恢复色用既有 TEXT_HI/TEXT_LO，不成对单用 */
 
+/* 画布底（media 相机预览画布首帧前的填充色：既有 0x0d1420 收编成令牌，
+ * 取值与 UI_COL_KBD_BG 同值但语义独立——预览画布不是键盘域，登记为
+ * 画布像素 buffer 唯一例外值，见设计文档 §6.2-B1） */
+#define UI_COL_CANVAS 0x0d1420
+
 /* 交互态 */
 #define UI_COL_PRESSED   0x4b5f7d /* 按下态：所有可点对象 LV_STATE_PRESSED 统一底
                                    * （settings btn_new / ta 聚焦边沿用现值） */

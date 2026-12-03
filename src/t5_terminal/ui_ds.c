@@ -65,6 +65,9 @@ static uint32_t ds_col(ui_ds_st_t st)
     }
 }
 
+static void ds_check_bounds(lv_obj_t *parent, lv_obj_t *obj, int y, int h,
+                            const char *name);
+
 /** 无样式容器：remove_style_all + 定寸 + 不可滚（页根/弹窗遮罩/内容盒共用） */
 static lv_obj_t *ds_deco(lv_obj_t *parent, int x, int y, int w, int h)
 {
@@ -74,7 +77,33 @@ static lv_obj_t *ds_deco(lv_obj_t *parent, int x, int y, int w, int h)
     lv_obj_set_pos(obj, (int32_t)x, (int32_t)y);
     lv_obj_set_size(obj, (int32_t)w, (int32_t)h);
     lv_obj_remove_flag(obj, LV_OBJ_FLAG_SCROLLABLE);
+    ds_check_bounds(parent, obj, y, h, "ds_deco");
     return obj;
+}
+
+/* ---------------- 越界自检（防回潮，审计 10 号 §5.3 建议） ----------------
+ * 组件层边界护栏：settings 页 row3 越界被裁、memo 动作行拦腰截断两次事故的
+ * 共同缺口是组件不验 y+h 是否越过父内容高。工厂建完控件后调用本函数：越界
+ * 只 PR_WARN（组件名/y/parent_h），【不拒绝创建】——正常但紧凑的布局不该被
+ * 告警打断；滚动容器（LV_OBJ_FLAG_SCROLLABLE，如 settings 滚动重排 554>412）
+ * 内 y 越出视口属正常，跳过检查。lv_obj_get_height 在建完后才返回设定值，
+ * 故所有检查必须在对象 set_size 之后调用。 */
+static void ds_check_bounds(lv_obj_t *parent, lv_obj_t *obj, int y, int h,
+                            const char *name)
+{
+    int32_t parent_h;
+
+    if (NULL == parent || NULL == obj) {
+        return;
+    }
+    if (lv_obj_has_flag(parent, LV_OBJ_FLAG_SCROLLABLE)) {
+        return; /* 滚动容器：y 越出视口正常（settings 滚动重排内容 554>412） */
+    }
+    parent_h = lv_obj_get_height(parent);
+    if (parent_h > 0 && (int32_t)y + (int32_t)h > parent_h) {
+        PR_WARN("<ds-overflow> %s y=%d h=%d 越过父高 %d（y+h=%d>parent_h=%d）",
+                name, y, (int)h, (int)parent_h, y + (int)h, (int)parent_h);
+    }
 }
 
 /** 标签：cjk_16 + DOT 截断（w>0 时）+ 不可点 + 字表审计 */
@@ -91,6 +120,12 @@ static lv_obj_t *ds_label(lv_obj_t *parent, int x, int y, int w, const char *tex
         lv_obj_set_pos(lbl, (int32_t)x, (int32_t)y);
         lv_obj_set_width(lbl, (int32_t)w);
         lv_label_set_long_mode(lbl, LV_LABEL_LONG_DOT);
+        /* 行高由字体决定（cjk_16 单行 16）；父高为滚动视口时豁免 */
+        {
+            int32_t lh = lv_obj_get_height(lbl);
+
+            ds_check_bounds(parent, lbl, y, (lh > 0) ? (int)lh : 16, "ds_label");
+        }
     }
     (void)ui_ds_text_ok(text);
     return lbl;
@@ -176,6 +211,7 @@ static void ds_btn_apply_style(lv_obj_t *btn, ui_ds_btn_style_t style)
     case UI_DS_BTN_CARD:      bg = UI_COL_CARD;    fg = UI_COL_BTN_TEXT; break;
     case UI_DS_BTN_TEAL:      bg = UI_COL_TEAL;    fg = UI_COL_BTN_TEXT; break;
     case UI_DS_BTN_PURPLE:    bg = UI_COL_PURPLE;  fg = UI_COL_BTN_TEXT; break;
+    case UI_DS_BTN_MUTED:     bg = UI_COL_DISABLED; fg = UI_COL_BTN_TEXT; break;
     default: break;
     }
 
@@ -246,7 +282,12 @@ lv_obj_t *ui_ds_btn(lv_obj_t *parent, const char *text, ui_ds_btn_style_t style,
 lv_obj_t *ui_ds_btn_at(lv_obj_t *parent, int x, int y, int w, const char *text,
                        ui_ds_btn_style_t style, ui_ds_btn_cb_t cb)
 {
-    return ds_btn_build(parent, x, y, w, text, style, cb);
+    lv_obj_t *btn = ds_btn_build(parent, x, y, w, text, style, cb);
+
+    if (w > 0) {
+        ds_check_bounds(parent, btn, y, UI_DS_BTN_H, "ui_ds_btn_at");
+    }
+    return btn;
 }
 
 lv_obj_t *ui_ds_btn_bar_at(lv_obj_t *parent, int x, int y, int w, int h, const char *text,
@@ -262,6 +303,7 @@ lv_obj_t *ui_ds_btn_bar_at(lv_obj_t *parent, int x, int y, int w, int h, const c
         h = UI_DS_BTN_H;
     }
     lv_obj_set_size(btn, (int32_t)w, (int32_t)h);
+    ds_check_bounds(parent, btn, y, h, "ui_ds_btn_bar_at");
     return btn;
 }
 
@@ -926,6 +968,7 @@ lv_obj_t *ui_ds_textfield(ui_ds_page_t *pg, lv_obj_t *parent, int x, int y, int 
 
     lv_obj_set_pos(ta, (int32_t)x, (int32_t)y);
     lv_obj_set_size(ta, (int32_t)w, (int32_t)h);
+    ds_check_bounds(parent, ta, y, h, "ui_ds_textfield");
     lv_textarea_set_one_line(ta, true);
     lv_textarea_set_max_length(ta, max_len);
     lv_textarea_set_password_mode(ta, password);
