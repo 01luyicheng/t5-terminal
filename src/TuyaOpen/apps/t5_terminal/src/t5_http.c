@@ -236,7 +236,11 @@ static int __verify_cb(void *data, mbedtls_x509_crt *crt, int depth, uint32_t *f
     const char *pin_kv_key = (const char *)data;
     t5_http_pin_slot_t *slot = (NULL != pin_kv_key) ? __slot_of(pin_kv_key) : NULL;
 
-    (void)flags; /* X.509 校验位已在 __tls_config 清空，此处只做 TOFU 指纹判定 */
+    /* X.509 链校验位在此显式清零：authmode=REQUIRED 时，只要 flags 非 0（自签
+     * 证书不在哑 CA 链、有效期等），mbedtls 仍会让握手失败——即使回调返回 0。
+     * 信任判断只由下面的 TOFU 指纹承担（与 ssh known_hosts 同模型）。此行为与
+     * 收敛前 weather/llm/gateway 的 *flags=0 一致，见 36 号复查 P0-1。 */
+    *flags = 0;
 
     if (depth != 0 || NULL == crt || 0 == crt->raw.len) {
         return 0;
