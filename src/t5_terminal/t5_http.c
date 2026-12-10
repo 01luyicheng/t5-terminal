@@ -521,10 +521,24 @@ void t5_http_close(t5_http_conn_t *c)
 
 /* ============================ 收发（明文 + TLS 统一门控） ============================ */
 
-/* 读 1 字节到 *b。返回：
- *   >0 数据；0 EOF；-1 连接错误；-2 取消；-3 门控到点无数据（调用方按 deadline 重试） */
-static int __read_byte(t5_http_conn_t *c, uint8_t *b, uint32_t deadline)
+/* 批量读一次到 *p（最多 len 字节，可返回少于此）。返回约定：
+ *   >0 实际读到字节数（可能 < len）
+ *    0 EOF（明文对端关闭 / TLS 对端 close_notify）
+ *   -1 连接错误；-2 取消；-3 门控到点无数据（调用方按 deadline 重试）
+ *
+ * 修复 P1-2（复查 36）：原实现每次只读 1 字节（明文 recv(fd,b,1)、TLS
+ * ssl_read(...,1)），8KB 块 = 8192 次 select+recv，TLS 记录未凑齐时更糟。
+ * 现改为：明文一次 select 门控后批量 recv 剩余 want（与旧 http_dl
+ * ea4b948:http_dl.c:361/369 的收法一致）；TLS 一次读 want 字节
+ * （mbedtls_ssl_read 内部即缓冲读取，返回 1..want）。WANT_READ/WANT_WRITE
+ * 与 P2-2（复查 36）：不再原样透传 -3，而是 sleep(10) 后在调用方 deadline
+ * 内重试（与旧 llm __net_read 一致），弱网/慢链路不再"读一半报超时"。
+ * 语义与逐字节版完全等价：EOF→0、错误→-1、取消→-2、deadline 外无数据→-3。 */
+static int __recv_once(t5_http_conn_t *c, uint8_t *p, size_t len, uint32_t deadline)
 {
+    if (len == 0) {
+        return 0;
+    }
     if (__aborted(c)) {
         return -2;
     }
@@ -532,21 +546,34 @@ static int __read_byte(t5_http_conn_t *c, uint8_t *b, uint32_t deadline)
         return -3;
     }
     if (c->tls) {
-        int r = mbedtls_ssl_read((mbedtls_ssl_context *)c->ssl, b, 1);
-        if (MBEDTLS_ERR_SSL_WANT_READ == r || MBEDTLS_ERR_SSL_WANT_WRITE == r) {
-            return -3;
+        int r;
+
+        for (;;) {
+            r = mbedtls_ssl_read((mbedtls_ssl_context *)c->ssl, p, (uint32_t)len);
+            if (MBEDTLS_ERR_SSL_WANT_READ == r || MBEDTLS_ERR_SSL_WANT_WRITE == r) {
+                if (__aborted(c)) {
+                    return -2;
+                }
+                if ((int32_t)(deadline - __now_ms()) <= 0) {
+                    return -3;
+                }
+                tal_system_sleep(10); /* P2-2：deadline 内重试，不冒泡给调用方 */
+                continue;
+            }
+            if (MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY == r) {
+                return 0;
+            }
+            return (r < 0) ? -1 : r;
         }
-        if (MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY == r) {
-            return 0;
-        }
-        return (r < 0) ? -1 : r;
     }
 
     /* 明文分支：200ms select 门控（修复"TCP EOF 当超时空转"bug）。select 报可读
-     * 后 recv：>0 数据；0=对端优雅关闭，直接返回 0（EOF 即结束）；<0 链路错误 */
+     * 后批量 recv（一次最多 len，P1-2：不再每字节一次 syscall）：
+     * >0 数据；0=对端优雅关闭，直接返回 0（EOF 即结束）；<0 链路错误 */
     {
         TUYA_FD_SET_T rf;
         int sel;
+        int r;
 
         tal_net_fd_zero(&rf);
         tal_net_fd_set(c->fd, &rf);
@@ -557,16 +584,14 @@ static int __read_byte(t5_http_conn_t *c, uint8_t *b, uint32_t deadline)
         if (0 == sel) {
             return -3; /* 门控到点没数据：交回调用方按 deadline 重试 */
         }
-        {
-            int r = tal_net_recv(c->fd, b, 1);
-            if (r < 0) {
-                return -1;
-            }
-            if (0 == r) {
-                return 0; /* EOF：结束，不空转 */
-            }
-            return r;
+        r = tal_net_recv(c->fd, p, (uint32_t)len);
+        if (r < 0) {
+            return -1;
         }
+        if (0 == r) {
+            return 0; /* EOF：结束，不空转 */
+        }
+        return r;
     }
 }
 
@@ -578,7 +603,7 @@ int t5_http_recv(t5_http_conn_t *c, void *buf, size_t want, uint32_t deadline)
         return 0;
     }
     while (off < want) {
-        int r = __read_byte(c, (uint8_t *)buf + off, deadline);
+        int r = __recv_once(c, (uint8_t *)buf + off, want - off, deadline);
 
         if (r < 0) {
             if (-3 == r && off > 0) {

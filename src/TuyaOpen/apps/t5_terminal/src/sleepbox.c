@@ -1065,7 +1065,9 @@ int sleepbox_init(void)
 
 void sleepbox_deinit_audio(void)
 {
-    /* 只置请求标志，线程下一拍消化（PLAYING 才 stop_play，状态安全）。
+    /* 显式停止钩子（P1-1 后 UI 不再调用）：页面销毁不得改变数据层播放态，
+     * 白噪音跨页续播；停止只走 sleepbox_noise_stop / sleep_end / __goto_ring。
+     * 只置请求标志，线程下一拍消化（PLAYING 才 stop_play，状态安全）。
      * 128KB 噪音 chunk 不 free：线程永不退出，chunk 归属本模块（进程级），
      * 跨线程 free 常驻线程在用的缓冲正是竞态源——见 sleepbox.h 注释与
      * INTEGRATION §4.3 */

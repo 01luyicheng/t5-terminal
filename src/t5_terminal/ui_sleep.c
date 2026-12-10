@@ -694,8 +694,13 @@ void ui_sleep_destroy(void)
     s_visible = false;
     s_tick = 0;
 
-    sleepbox_deinit_audio(); /* 停白噪音（128KB chunk 归属模块进程级、不 free，
-                              * 见 sleepbox.h——线程安全正解）；闹钟照常（无人值守） */
+    /* 不停白噪音（P1-1，复查 36）：声音属于数据层 sleepbox，页面拆解只回收
+     * UI。离开页面（返回启动器/切 tab）后白噪音与睡前倒计时在 sleepbox 工作
+     * 线程继续跑，回页由 sleepbox_status() 快照还原按钮态；停止只发生在三个
+     * 显式停点：用户点"白噪音 关"/"结束"（sleepbox_noise_stop/sleep_end）、
+     * 睡前倒计时自然到点、闹钟到点（__goto_ring 抢占）——它们都经线程侧
+     * __noise_halt() → arb_release(ARB_SRC_NOISE) 精确释放本声源。闹钟调度
+     * 与响铃本来就在数据层常驻线程，页面销毁不影响。 */
 
     PR_NOTICE("SLEEP page destroyed");
 }

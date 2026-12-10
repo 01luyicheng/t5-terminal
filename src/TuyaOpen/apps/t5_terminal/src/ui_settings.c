@@ -5,12 +5,12 @@
  * SSH 配置除写入 KV（host\nport\nuser\npass\nuse_key）外，还供 TERM 页
  * 通过 ui_settings_apply_cfg() 取用，避免 TERM 重复解析。
  *
- * 布局（P0-5 修复）：内容区实际 412 高（480 - 状态栏 28 - 标签栏 40），
- * 页改可滚动（仅竖向 + 常显滚动条）；ui_settings_create 内用游标 y 按
- * 分组累加排布，不再硬编码绝对 y——配置区（状态/输入/网关/铃声/亮度）
- * 压在 0..410 不滚动即可用，操作行/跳转行/提示行滚动可达（总内容高 554，
- * 滚动行程 142）。复核 19 指出的两处叠压（网关可用行压令牌框、铃声行压
- * 亮度滑条）由游标累加自然消除。
+ * 布局（P0-5 修复，P1-3 复查 36 调整）：内容区实际 412 高（480 - 状态栏 28 -
+ * 标签栏 40），页可滚动（仅竖向 + 显式样式可见滚动条）。ui_settings_create
+ * 用游标 y 按分组累加排布：状态 / 6 个输入行 / 动作行（保存/Wi-Fi/SSH/忘记）/
+ * 网关组 / 铃声音量全部压在 0..410 首屏可见；亮度/免息屏、认证/息屏/重置密钥、
+ * 跳转行、提示行随页滚动可达（总内容高 554，行程 142）。复核 19 指出的两处
+ * 叠压（网关可用行压令牌框、铃声行压亮度滑条）由游标累加自然消除。
  */
 
 #include "ui_settings.h"
@@ -469,9 +469,30 @@ static void status_timer_cb(lv_timer_t *t)
 
 /* ---------- 事件 ---------- */
 
+/* P2-1（复查 36）：键盘顶在屏幕 y=284（480 - KBD_H 196，见 ui_kbd.c）。页面
+ * 内容区从 y=68 起，页内 y>216 的输入框弹键盘后会被整块盖住。聚焦时若输入框
+ * 底边在键盘顶之下，把 page 滚到"底边露在键盘上方"——LVGL 只保证对象在页
+ * 视口内可见，不知道软键盘区域，需本层补。滚动量受页面最大行程约束（本页
+ * 内容 554/视口 412 → 142），网关令牌框（页内 280..308）需 92，可达。 */
+#define SET_KBD_TOP_ABS 284 /* 480 - 196（ui_kbd.c KBD_H） */
+
 static void ta_focus_cb(lv_event_t *e)
 {
-    ui_kbd_bind((lv_obj_t *)lv_event_get_target(e));
+    lv_obj_t *ta = (lv_obj_t *)lv_event_get_target(e);
+    lv_obj_t *page = NULL;
+
+    ui_kbd_bind(ta);
+
+    page = (NULL != ta) ? lv_obj_get_parent(ta) : NULL;
+    if (NULL != page) {
+        lv_area_t a;
+
+        lv_obj_get_coords(ta, &a);
+        if (a.y2 > SET_KBD_TOP_ABS) {
+            /* 正值向下滚：内容上移，输入框底边露在键盘上方（留 4px 余量） */
+            lv_obj_scroll_by(page, 0, a.y2 - SET_KBD_TOP_ABS + 4, LV_ANIM_OFF);
+        }
+    }
 }
 
 static void auth_cb(lv_event_t *e)
@@ -968,6 +989,13 @@ lv_obj_t *ui_settings_create(lv_obj_t *page)
     lv_obj_add_flag(page, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_scroll_dir(page, LV_DIR_VER);
     lv_obj_set_scrollbar_mode(page, LV_SCROLLBAR_MODE_ON);
+    /* P1-3 附加（复查 36）：page_new 做了 remove_style_all，主题默认滚动条样式
+     * 一并被剥离，LV_SCROLLBAR_MODE_ON 实际画不出可见条——用户没有"下面还有
+     * 内容"的提示。这里显式给滚动条 part 尺寸/颜色/圆角，保证可发现性。 */
+    lv_obj_set_style_width(page, 4, LV_PART_SCROLLBAR);
+    lv_obj_set_style_radius(page, 2, LV_PART_SCROLLBAR);
+    lv_obj_set_style_bg_color(page, lv_color_hex(UI_COL_TEXT_LO), LV_PART_SCROLLBAR);
+    lv_obj_set_style_bg_opa(page, LV_OPA_60, LV_PART_SCROLLBAR);
 
     /* 状态行置顶（波 2b：底部腾给操作区，wifi / key 两行只读） */
     s_wifi_lbl = label_new(page, "Wi-Fi：未连接 -", UI_COL_TEXT_MID);
@@ -994,7 +1022,23 @@ lv_obj_t *ui_settings_create(lv_obj_t *page)
         lv_obj_add_event_cb(*row_tas[i], ta_focus_cb, LV_EVENT_FOCUSED, NULL);
     }
     lv_textarea_set_text(s_port_ta, "22");
-    y += 6 * SET_ROW_H; /* → 210：网关组起点 */
+    y += 6 * SET_ROW_H; /* → 210 */
+
+    /* P1-3（复查 36）：动作行（保存/Wi-Fi/SSH/忘记）上移到 6 输入行之后——
+     * v0.13 网关组加入后游标在亮度行已到 412 折叠线，动作行整行落在 412
+     * 之下（首屏完全不可见、需盲滑才能看到保存）。现在顺序：
+     * 输入(6行 42..210) → 动作行(210..250) → 网关组(252..368) →
+     * 铃音量(370..410) → 亮度/免息屏(412..452，滚动可达) → row3 → 跳转行。
+     * 首屏不滚动即可见：保存/Wi-Fi/SSH/忘记、网关地址/令牌/可用态与
+     * 测连/保存网关/指纹重置、铃声音量。取舍：亮度/免息屏（低频、可滚动）
+     * 让位给保存与网关入口；总内容高 554 不变，滚动行程仍 142。
+     * 网关输入框随之上移（令牌页内 y=280..308），配合 ta_focus_cb 的
+     * 键盘让位滚动，P2-1（令牌框被键盘遮）一并解决。 */
+    btn_new(page, 6, y, 84, UI_TOUCH_MIN, "保存", UI_DS_BTN_PRIMARY, save_cb);
+    btn_new(page, 94, y, 80, UI_TOUCH_MIN, "Wi-Fi", UI_DS_BTN_TEAL, wifi_cb);
+    btn_new(page, 178, y, 62, UI_TOUCH_MIN, "SSH", UI_DS_BTN_PURPLE, ssh_cb);
+    btn_new(page, 244, y, 70, UI_TOUCH_MIN, "忘记", UI_DS_BTN_WARN, forget_cb);
+    y += SET_BTN_STEP; /* → 252：网关组起点 */
 
     /* v0.13 ECS 服务网关组：HOST / TOKEN 两行输入（沿用 SSH 输入行风格）。
      * TOKEN 走 password 掩码，只进 KV 不回显明文；保存即时生效。可用状态行
@@ -1010,7 +1054,7 @@ lv_obj_t *ui_settings_create(lv_obj_t *page)
         s_gw_host_ta = ta_new(page, 6 + SET_LABEL_W + 4, y, gw_w, SET_TA_H);
         lv_textarea_set_max_length(s_gw_host_ta, GW_HOST_MAX);
         lv_obj_add_event_cb(s_gw_host_ta, ta_focus_cb, LV_EVENT_FOCUSED, NULL);
-        y += SET_ROW_H; /* → 238 */
+        y += SET_ROW_H; /* → 280 */
 
         lbl = label_new(page, "令牌", UI_COL_ACCENT);
         lv_obj_set_pos(lbl, 6, y + 6);
@@ -1019,19 +1063,19 @@ lv_obj_t *ui_settings_create(lv_obj_t *page)
         lv_textarea_set_password_mode(s_gw_token_ta, true);
         lv_textarea_set_max_length(s_gw_token_ta, GW_TOKEN_MAX);
         lv_obj_add_event_cb(s_gw_token_ta, ta_focus_cb, LV_EVENT_FOCUSED, NULL);
-        y += SET_ROW_H; /* → 266 */
+        y += SET_ROW_H; /* → 308 */
 
         s_gw_avail_lbl = label_new(page, "网关：未连接", UI_COL_TEXT_MID);
         lv_obj_set_pos(s_gw_avail_lbl, 6, y + 2);
         lv_obj_set_width(s_gw_avail_lbl, 200);
         lv_label_set_long_mode(s_gw_avail_lbl, LV_LABEL_LONG_DOT);
-        y += SET_LINE_H + 4; /* → 286 */
+        y += SET_LINE_H + 4; /* → 328 */
 
         s_gw_test_btn = btn_new(page, 6, y, 84, UI_TOUCH_MIN, "测连", UI_DS_BTN_TEAL, gw_test_cb);
         s_gw_test_lbl = lv_obj_get_child(s_gw_test_btn, 0);
         btn_new(page, 96, y, 96, UI_TOUCH_MIN, "保存网关", UI_DS_BTN_PRIMARY, gw_save_cb);
         btn_new(page, 198, y, 116, UI_TOUCH_MIN, "指纹重置", UI_DS_BTN_WARN, gw_reset_pin_cb);
-        y += SET_BTN_STEP; /* → 328 */
+        y += SET_BTN_STEP; /* → 370 */
     }
 
     /* 铃声音量行（v0.12.1 惊艳包 B）：左标签动态显示当前档 + 点按循环切换钮
@@ -1048,11 +1092,12 @@ lv_obj_t *ui_settings_create(lv_obj_t *page)
         lv_label_set_long_mode(s_bellvol_lbl, LV_LABEL_LONG_DOT);
         ui_settings_bell_gain_pct(); /* lazy 读 KV 初始化档位缓存 */
         bellvol_lbl_refresh();
-        y += SET_BTN_STEP; /* → 370 */
+        y += SET_BTN_STEP; /* → 412 */
     }
 
     /* 亮度行（波 2b 新增）：滑条 40~100%，拖动实时生效；0=息屏不在范围。
      * 免息屏开关同排收纳（屏显功耗三控件：亮度/息屏/免息屏 分两行）。
+     * P1-3 后本行位于 412 折叠线下（滚动 42px 可达），首屏优先给保存/网关。
      * 左标签动态显示当前百分比："亮度 100%"（%为 ASCII，字表 0x20-0x7E 已含） */
     s_bright_lbl = label_new(page, "亮度 100%", UI_COL_TEXT_MID);
     lv_obj_set_pos(s_bright_lbl, 6, y + 12);
@@ -1077,15 +1122,10 @@ lv_obj_t *ui_settings_create(lv_obj_t *page)
     s_exempt_btn = btn_new(page, 224, y, 90, UI_TOUCH_MIN, "免息屏：开", UI_DS_BTN_SECONDARY,
                            exempt_cb);
     s_exempt_lbl = lv_obj_get_child(s_exempt_btn, 0);
-    y += SET_BTN_STEP; /* → 412：折叠线，以下滚动可达 */
+    y += SET_BTN_STEP; /* → 454：折叠线以下（row3/跳转行/提示行滚动可达） */
 
-    /* 动作行：保存 / Wi-Fi / SSH / 忘记（忘记与 Wi-Fi 间隔 64px+ 且隔 SSH，
-     * 另加二次确认，见 forget_cb） */
-    btn_new(page, 6, y, 84, UI_TOUCH_MIN, "保存", UI_DS_BTN_PRIMARY, save_cb);
-    btn_new(page, 94, y, 80, UI_TOUCH_MIN, "Wi-Fi", UI_DS_BTN_TEAL, wifi_cb);
-    btn_new(page, 178, y, 62, UI_TOUCH_MIN, "SSH", UI_DS_BTN_PURPLE, ssh_cb);
-    btn_new(page, 244, y, 70, UI_TOUCH_MIN, "忘记", UI_DS_BTN_WARN, forget_cb);
-    y += SET_BTN_STEP; /* → 454 */
+    /* 动作行（保存/Wi-Fi/SSH/忘记）已按 P1-3 上移到 6 输入行之后（y=210），
+     * 这里不再重复创建——首屏不滚动即可见保存入口。 */
 
     /* 认证切换 / 息屏循环 / 重置密钥（危险钮：二次确认弹窗，说明随弹窗展示） */
     s_auth_btn = btn_new(page, 6, y, 100, UI_TOUCH_MIN, "认证：密码", UI_DS_BTN_SECONDARY, auth_cb);
@@ -1144,4 +1184,9 @@ void ui_settings_on_hide(void)
      * bind（ta_focus_cb），行为不变。TERM/VNC 的 raw 回调在其 on_show 里
      * 重设（__app_switch_to 先 hide 后 show），此处清理不影响它们 */
     ui_kbd_unbind();
+
+    /* P3-4（复查 36）：确认框的 scrim 挂在 lv_screen_active()（屏幕级，不是
+     * 页根），on_hide 不关会残留在新页之上遮住整屏。confirm_close 幂等，
+     * 无弹窗时安全空操作。 */
+    confirm_close();
 }

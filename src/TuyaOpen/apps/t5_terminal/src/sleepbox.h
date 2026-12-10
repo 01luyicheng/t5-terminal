@@ -74,7 +74,14 @@ typedef struct {
 int sleepbox_init(void);
 
 /**
- * @brief 停白噪音（ui_sleep destroy 时调；闹钟与状态机照常）
+ * @brief 显式停白噪音（停止钩子；页面销毁**不得**调用——声音属数据层）
+ *
+ * 整改 P1-1（复查 36）：ui_sleep_destroy 曾调用本接口，导致离开睡眠页白噪音
+ * 立刻停、睡前倒计时却继续走。现在页面拆解只回收 UI，白噪音跨页续播；停止
+ * 只由三个显式停点触发：用户点"白噪音 关"/"结束"（sleepbox_noise_stop /
+ * sleepbox_sleep_end）、睡前倒计时自然到点、闹钟到点（__goto_ring 抢占）——
+ * 均经线程侧 __noise_halt() → arb_release(ARB_SRC_NOISE) 精确释放本声源。
+ * 本接口保留为"整体卸载/自检"的显式停止钩子，当前 UI 无调用点。
  *
  * 实现只置 s_req_noise_stop 请求标志，线程下一拍消化（PLAYING 才 stop_play，
  * 不跨线程直碰 audio_app）。

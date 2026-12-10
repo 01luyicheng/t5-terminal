@@ -521,7 +521,13 @@ void ui_ds_page_on_hide(ui_ds_page_t *pg)
         ui_kbd_unbind();
     }
     if (NULL != pg->modal) {
-        ui_ds_modal_close(pg->modal);
+        /* P2-5（复查 36）：离开页 = 取消弹窗，与返回键路径（下方
+         * "点返回=取消弹窗"）语义一致。原用 ui_ds_modal_close 只关弹窗、
+         * 不跑应用 on_cancel，ui_dl 等依赖 on_cancel 清 s_hist_modal/
+         * s_hist_list 的应用会留下悬垂静态指针（当前靠 destroy 兜底，
+         * 一旦某页改为 on_hide 不销毁即触发）。modal_cancel_exec 幂等：
+         * 淡出中（closing）空操作，on_cancel 为 NULL 时只关。 */
+        modal_cancel_exec(pg->modal);
     }
     ui_ds_page_status(pg, "", UI_DS_ST_DIM); /* 清状态行 */
 }
