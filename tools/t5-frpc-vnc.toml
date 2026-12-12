@@ -1,5 +1,8 @@
 # 临时 VNC 隧道（仅 VNC auth，绝不允许 None）
-# token 从 /etc/frp/frpc.env 的 FRP_TOKEN 注入，本文件不含明文
+# token 不入库：本文件只含占位模板，运行时由环境变量注入。
+#   frp 用 Go 模板读取环境变量（{{ .Envs.FRP_TOKEN }}），不支持 shell 的 ${VAR} 写法；
+#   部署前先 `export FRP_TOKEN=...`（或写在 /etc/frp/frpc.env 中），
+#   切勿把真实 token 填回本文件或提交到仓库。
 # 登记见 ../PORTS.md；用完后 pkill -f t5-frpc-vnc 并删除 VPS iptables 放行规则
 serverAddr = "***REMOVED-HOST***"
 serverPort = 443

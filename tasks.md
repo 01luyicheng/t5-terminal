@@ -101,7 +101,7 @@
 
 ## V7 干净版
 - [x] 删除 `vnc_test_cfg.h`、移除自测自动连接、去掉硬编码目标
-- [x] 镜像 `strings` 验证无 `***REMOVED-HOST***` / `t5vnc` / `13491`
+- [x] 镜像 `strings` 验证无 `your-host` / `your-vnc-password` / `13491`
 - [x] 烧录 `firmware/p5_vnc_v0.7.5_clean.bin`、`firmware/p5_vnc_v0.7.6_clean.bin`
 - [x] 启动横幅版本号修正（0.7.0 → 0.7.6，`tuya_kconfig.h` 重新生成）
 - [x] `PORTS.md`：登记临时公网映射，只保留 VNC auth，摘除 None(13490)
@@ -115,7 +115,7 @@
 - [x] `tos.py config set CONFIG_PROJECT_VERSION="0.7.7"` 重新生成 `tuya_kconfig.h`
 - [x] 镜像 `firmware/p5_vnc_v0.7.7_clean.bin`（2,643,232 B，MD5 `a7f2d201135b6aa8303d03424755fdf8`）
 - [x] 烧录验证：`App version: 0.7.7`、`no saved wifi credential`、`VNC page ... target=` 为空
-- [x] strings 逐项 0 匹配：`***REMOVED-WIFI-SSID***` / `***REMOVED-WIFI-PASSWORD***` / `***REMOVED-HOST***` / `13422` / `13491` / `t5vnc`
+- [x] strings 逐项 0 匹配：`your-ssid` / `your-password` / `your-host` / `13422` / `13491` / `your-vnc-password`
 - [x] 全量扫描（IPv4 / URL / 邮箱 / password 邻近串）并逐条判定，结论写进 `FINAL_FORM.md` §7
 - [x] 日志 `logs/p5_v077_boot.log`
 - [ ] 手指实测（用户本人，步骤见 `FINAL_FORM.md` 8.1）

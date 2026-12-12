@@ -214,7 +214,7 @@ textarea 获得焦点（`LV_EVENT_FOCUSED`）时自动显示键盘；`LV_EVENT_D
 
 - 删除 `vnc_test_cfg.h`、`wifi_test_cred.h`、`ssh_test_cfg.h` 及全部编译期测试目标；开机**不自动连接**。
 - v0.7.7 起 `net_app.c` 不再包含测试 Wi-Fi 自动连接，`ui_settings.c` 的 SSH 参数只从 `tal_kv` 读取。
-- 验证：镜像二进制内 `strings` 搜不到 `***REMOVED-WIFI-SSID***` / `***REMOVED-WIFI-PASSWORD***` / `***REMOVED-HOST***` / `13422` / `13491` / `t5vnc`；
+- 验证：镜像二进制内 `strings` 搜不到 `your-ssid` / `your-password` / `your-host` / `13422` / `13491` / `your-vnc-password`；
   `luyicheng` 仅剩构建路径片段（SDK `__FILE__`），无独立用户名串。
 - 全量扫描结论（IPv4 / URL / 邮箱 / password 邻近串）见 `FINAL_FORM.md` §7.4：全部为 SDK 预置或界面文案。
 - VNC 目标只来自用户在 `CFG` 页填写并存 `tal_kv` 的值。
@@ -319,8 +319,8 @@ textarea 获得焦点（`LV_EVENT_FOCUSED`）时自动显示键盘；`LV_EVENT_D
 
 - 编译开关 `T5_SOAK_ENABLE`（`CMakeLists.txt` 默认 0）；浸泡镜像用
   `target_compile_definitions(... T5_SOAK_ENABLE=1)` 构建。
-- `soak_cfg.h`（本地、不入库、测后删除）：测试 Wi-Fi SSID/口令、VNC 目标 `***REMOVED-HOST***:13491`、
-  口令 `t5vnc`。测完删除后 `strings` 复查这 4 个串必须为 0。
+- `soak_cfg.h`（本地、不入库、测后删除）：测试 Wi-Fi SSID/口令、VNC 目标 `your-vnc-target:5901`、
+  口令 `your-vnc-password`。测完删除后 `strings` 复查这 4 个串必须为 0。
 - `soak_app_start()` 建 6 KB PSRAM 栈线程，循环：
   1. 每 300 s：`vnc_client_open` → 等 READY ≤20 s → 保持 30 s → `vnc_client_close`；
      记录 connect/ready 耗时、frames、rx、成功/失败。

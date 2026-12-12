@@ -169,35 +169,36 @@ gateway_client.{c,h}
 ## 实施检查单（按序勾选）
 
 **G0 骨架**
-- [ ] ECS：docker-compose.yml + Dockerfile（python3.11-slim），单容器，mem_limit 1800m
-- [ ] ECS：FastAPI `/v1/ping /v1/tts /v1/asr /v1/ime`，token 常量比较中间件，30 req/min 限流
-- [ ] ECS：8443 仅一个端口，iptables ipset cn 白名单沿用，PORTS.md 登记
-- [ ] 板子：gateway_client.c 骨架（线程/队列/状态机/KV 三键），llm_client 平移部分先过编译
-- [ ] 板子：TOFU 复用验证——哑 CA 链 + verify_cb 模式抄到位（防 -0x7680 复发）
-- [ ] 板子：配置页"服务网关"分组（HOST/TOKEN/测连/指纹重置），token 掩码显示
-- [ ] 板子：strings 检查——`gw_token` 值不在 bin（沿 FINAL_FORM §7.3 流程）
+- [x] ECS：docker-compose.yml + Dockerfile（python3.11-slim），单容器，mem_limit 1800m
+- [x] ECS：FastAPI `/v1/ping /v1/tts /v1/asr /v1/ime`，token 常量比较中间件，30 req/min 限流
+- [ ] ECS：8443 仅一个端口，iptables ipset cn 白名单沿用，PORTS.md 登记（**本地 docker 已验证；iptables/公网白名单未做**；PORTS.md 已登记为待部署）
+- [x] 板子：gateway_client.c 骨架（线程/队列/状态机/KV 三键），llm_client 平移部分先过编译
+- [x] 板子：TOFU 复用验证——哑 CA 链 + verify_cb 模式抄到位（防 -0x7680 复发）
+- [x] 板子：配置页"服务网关"分组（HOST/TOKEN/测连/指纹重置），token 掩码显示
+- [ ] 板子：strings 检查——`gw_token` 值不在 bin（沿 FINAL_FORM §7.3 流程）（**未做；token 在 KV 不进 strings，但未跑 strings 复核**）
 
 **G1 TTS**
-- [ ] ECS：piper 模型（zh_CN-huayan-medium）下载入镜像/挂载，常驻加载
-- [ ] ECS：22.05k→16k mono 重采样 + WAV 头校验；>480KB 拒绝
-- [ ] 板子：ui_notify.c/h 事件层（队列 8 + 1s 心跳分发）落地
-- [ ] 板子：备忘录"朗读"按钮 + GW_TTS_DONE 事件 + audio_app_play_extern 播完释放 PSRAM
-- [ ] 板子：60 字文本限制 + 分段顺序播
+- [x] ECS：piper 模型（zh_CN-huayan-medium）下载入镜像/挂载，常驻加载
+- [x] ECS：22.05k→16k mono 重采样 + WAV 头校验；>480KB 拒绝
+- [x] 板子：ui_notify.c/h 事件层（队列 8 + 1s 心跳分发）落地
+- [x] 板子：备忘录"朗读"按钮 + GW_TTS_DONE 事件 + audio_app_play_extern 播完释放 PSRAM
+- [ ] 板子：60 字文本限制 + 分段顺序播（**60 字限制已实现（GW_TTS_TEXT_MAX=60）；分段未实现，超长拒绝**）
 - [ ] 真机：Wi-Fi 下端到端 ≤4s 出声；TOFU 首次记录→改证书被拒→重置恢复
 
 **G2 ASR**
-- [ ] ECS：funasr paraformer（small/large 按内存定）+ 标点模型；并发=1 信号量
-- [ ] 板子：备忘录行"转文字"→ WAV 直传 → 结果存 `<同名>.txt` + 行下显示
-- [ ] 板子：失败降级——按钮灰置/错误文案；录音文件完整性不受失败影响
+- [x] ECS：funasr paraformer（small/large 按内存定）+ 标点模型；并发=1 信号量
+- [x] 板子：备忘录行"转文字"→ WAV 直传 → 结果存 `<同名>.txt` + 行下显示
+- [x] 板子：失败降级——按钮灰置/错误文案；录音文件完整性不受失败影响
+- [ ] 板子：ECS 真实 funasr 模型端到端验证（**代码已接入；模型未下载，仅 mock 单测通过，真实模型未验证**）
 - [ ] 真机：10s 录音 ≤3s 出文字（不含上传）
 
 **G3 云输入法**
-- [ ] ECS：词库构建脚本（google-pinyin/开源词频 → Trie JSON）+ `/v1/ime` 实现
-- [ ] 板子：候选栏 UI（9 词 + 翻页）+ ui_kbd raw 拼音流（500ms 静默/空格触发）
-- [ ] 板子：降级——1.5s 超时直通英文，永不禁键
+- [x] ECS：词库构建脚本（google-pinyin/开源词频 → Trie JSON）+ `/v1/ime` 实现
+- [x] 板子：候选栏 UI（9 词 + 翻页）+ ui_kbd raw 拼音流（500ms 静默/空格触发）
+- [x] 板子：降级——1.5s 超时直通英文，永不禁键
 - [ ] 真机：按键→候选 <1s；上屏/回退/翻页不丢字
 
 **通用**
-- [ ] 每个 DONE 事件都有 ERROR 分支（ui_notify 双事件）
+- [x] 每个 DONE 事件都有 ERROR 分支（ui_notify 双事件）
 - [ ] ECS 不可达演练：断网后三功能各自降级表现逐项核对 §7
 - [ ] ECS 流量告警阈值设置（如日 500MB）
