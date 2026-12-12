@@ -51,3 +51,7 @@ gateway/models/funasr/
 gateway/.pytest_cache/
 gateway/.mypy_cache/
 gateway/.ruff_cache/
+
+# 历史固件含测试凭据（已从 git 历史清除），磁盘保留但不再入库
+firmware/p4_ssh_*.bin
+firmware/p5_vnc_*.bin
