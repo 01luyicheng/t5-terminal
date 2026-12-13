@@ -1044,15 +1044,16 @@ void ui_memo_create(lv_obj_t *parent)
      * 几何按列表型模板：body(320x332) 内 (8,0,304,236)，可见约 6 行 */
     list_cfg.empty_text = "暂无录音，点「录音」开始";
     list_cfg.head_text = "共 0 条 · 0K";
-    /* 列表几何按列表型模板（body 320x332）：v0.13 为给动作行腾位，列表高从
-     * 236 收到 188（可见约 5 行），进度条与动作行依次下移，仍不越界 */
+    /* 列表几何按列表型模板（body 320x332）。自上而下：列表 0..204、进度条
+     * 212..224、动作行 236..276、网关动作行 280..320——两行按钮都必须整行落在
+     * body 的 332 以内（旧布局第二行在 312..352，真机上只露出顶上一条边） */
     list_cfg.on_click = row_click_cb;
     list_cfg.on_del = row_del_cb;
-    s_list = ui_ds_list(s_pg, body, 8, 0, 304, 188, &list_cfg);
+    s_list = ui_ds_list(s_pg, body, 8, 0, 304, 204, &list_cfg);
 
     /* 回放进度条（body 内自摆，只读） */
     s_bar = lv_bar_create(body);
-    lv_obj_set_pos(s_bar, 8, 196);
+    lv_obj_set_pos(s_bar, 8, 212);
     lv_obj_set_size(s_bar, 304, 12);
     lv_bar_set_range(s_bar, 0, 100);
     lv_bar_set_value(s_bar, 0, LV_ANIM_OFF);
@@ -1062,21 +1063,21 @@ void ui_memo_create(lv_obj_t *parent)
     /* 按钮行 3 键（波 2a 收敛后形态，组件化）：录音 DANGER / 停止 SECONDARY /
      * 刷新 SECONDARY，高度 40 触控达标；停止初始禁用（未录音），timer 按翻转
      * 沿切组件态 */
-    (void)ui_ds_btn_at(body, 8, 268, 96, "录音", UI_DS_BTN_DANGER, rec_cb);
-    s_stop_btn = ui_ds_btn_at(body, 112, 268, 96, "停止", UI_DS_BTN_SECONDARY, stop_rec_cb);
+    (void)ui_ds_btn_at(body, 8, 236, 96, "录音", UI_DS_BTN_DANGER, rec_cb);
+    s_stop_btn = ui_ds_btn_at(body, 112, 236, 96, "停止", UI_DS_BTN_SECONDARY, stop_rec_cb);
     ui_ds_btn_set_enabled(s_stop_btn, false);
-    (void)ui_ds_btn_at(body, 216, 268, 96, "刷新", UI_DS_BTN_SECONDARY, refresh_btn_cb);
+    (void)ui_ds_btn_at(body, 216, 236, 96, "刷新", UI_DS_BTN_SECONDARY, refresh_btn_cb);
 
-    /* v0.13 网关动作行 4 键（y=312，body 内第 2 行；72x40 达触控下限）：
+    /* v0.13 网关动作行 4 键（y=280，body 内第 2 行；72x40 达触控下限）：
      * 播放 / 转写 / 朗读 / 停止——对选中行(s_sel_name)操作。转写/朗读按
      * gw_available + 在途任务灰置（action_btns_sync，timer 维护）；播放/停止
      * 恒可用（本地播放不依赖网关） */
-    s_btn_play = ui_ds_btn_at(body, 8, 312, 72, "播放", UI_DS_BTN_SECONDARY, row_play_cb);
-    s_btn_asr = ui_ds_btn_at(body, 84, 312, 72, "转写", UI_DS_BTN_SECONDARY, row_asr_cb);
+    s_btn_play = ui_ds_btn_at(body, 8, 280, 72, "播放", UI_DS_BTN_SECONDARY, row_play_cb);
+    s_btn_asr = ui_ds_btn_at(body, 84, 280, 72, "转写", UI_DS_BTN_SECONDARY, row_asr_cb);
     ui_ds_btn_set_enabled(s_btn_asr, false); /* 初始网关未探测：灰置 */
-    s_btn_tts = ui_ds_btn_at(body, 160, 312, 72, "朗读", UI_DS_BTN_SECONDARY, row_tts_cb);
+    s_btn_tts = ui_ds_btn_at(body, 160, 280, 72, "朗读", UI_DS_BTN_SECONDARY, row_tts_cb);
     ui_ds_btn_set_enabled(s_btn_tts, false);
-    s_btn_stop2 = ui_ds_btn_at(body, 236, 312, 76, "停止", UI_DS_BTN_WARN, row_stop2_cb);
+    s_btn_stop2 = ui_ds_btn_at(body, 236, 280, 76, "停止", UI_DS_BTN_WARN, row_stop2_cb);
 
     s_timer = lv_timer_create(memo_timer_cb, 200, NULL);
 

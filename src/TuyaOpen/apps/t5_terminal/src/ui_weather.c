@@ -89,6 +89,18 @@ static lv_obj_t *s_lbl_time = NULL;
 static lv_obj_t *s_lbl_date = NULL;
 static lv_obj_t *s_canvas = NULL;
 static lv_obj_t *s_lbl_temp = NULL;
+static lv_obj_t *s_lbl_unit = NULL;
+
+/* 温度数字框宽随文本，单位"度"每次数字变化后重新贴到数字右下侧（旧版数字框
+ * 固定 140 宽、单位钉在框右端，"-6" 和"度"之间隔着一大截空白） */
+static void __place_unit(void)
+{
+    if (NULL == s_lbl_temp || NULL == s_lbl_unit) {
+        return;
+    }
+    lv_obj_update_layout(s_lbl_temp);
+    lv_obj_align_to(s_lbl_unit, s_lbl_temp, LV_ALIGN_OUT_RIGHT_BOTTOM, 2, 0);
+}
 static lv_obj_t *s_lbl_cond = NULL; /* 描述 + 风速湿度 */
 static lv_obj_t *s_lbl_fc[3] = {NULL, NULL, NULL};        /* 天名：今天/明天/后天 */
 static lv_obj_t *s_lbl_fc_desc[3] = {NULL, NULL, NULL};   /* 波 2b：现象文字（daily_code 映射） */
@@ -435,6 +447,7 @@ static void __weather_refresh(void)
     if (!d.valid) {
         /* 从未成功：占位文案，状态行会解释原因 */
         lv_label_set_text(s_lbl_temp, "--");
+        __place_unit();
         if (NULL != s_lbl_cond) {
             lv_label_set_text(s_lbl_cond, "等待数据…");
         }
@@ -462,6 +475,7 @@ static void __weather_refresh(void)
 
     /* 当前天气块 */
     lv_label_set_text_fmt(s_lbl_temp, "%d", d.cur_temp);
+    __place_unit();
     if (NULL != s_lbl_cond) {
         snprintf(line, sizeof(line), "%s  风速%dkm/h 湿度%d%%", d.cur_desc, d.cur_wind, d.cur_hum);
         lv_label_set_text(s_lbl_cond, line);
@@ -718,14 +732,10 @@ lv_obj_t *ui_weather_create(lv_obj_t *parent)
      * U+00B0（°），"°C" 无法显示——保留"度"并在此注明） */
     s_lbl_temp = __label(page, "--", WUI_FONT_BIG, UI_COL_TEXT_HI);
     lv_obj_set_pos(s_lbl_temp, 104, 92);
-    lv_obj_set_width(s_lbl_temp, 140);
-    lv_label_set_long_mode(s_lbl_temp, LV_LABEL_LONG_DOT);
+    lv_obj_set_width(s_lbl_temp, LV_SIZE_CONTENT);
 
-    {
-        lv_obj_t *unit = __label(page, "度", &lv_font_cjk_16, UI_COL_TEXT_LO);
-
-        lv_obj_set_pos(unit, 248, 92 + WUI_BIG_LINE - 16);
-    }
+    s_lbl_unit = __label(page, "度", &lv_font_cjk_16, UI_COL_TEXT_LO);
+    __place_unit();
 
     /* 描述 + 风速湿度行 */
     s_lbl_cond = __label(page, "等待数据…", &lv_font_cjk_16, UI_COL_TEXT_HI);

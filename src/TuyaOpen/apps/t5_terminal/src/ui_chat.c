@@ -15,7 +15,8 @@
 #include <string.h>
 
 #define CHAT_W          320
-#define CHAT_H          412
+#define CHAT_H          480 /* 覆盖层从屏幕顶端铺起，必须盖满整屏（原 412 是内容区高度，
+                             * 底部 68px 会漏出下一层页面） */
 #define CHAT_LOG_MAX    10
 #define CHAT_STATUS_MAX 72
 

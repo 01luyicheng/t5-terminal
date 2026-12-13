@@ -450,10 +450,14 @@ int t5_http_open(t5_http_conn_t *c, const t5_http_open_cfg_t *cfg, char *err, si
         t5_http_tofu_load(cfg->pin_kv_key, cfg->host);
     }
 
+    /* 下面几条调试日志是排障用的：域名解析和 TCP 连接这两步没有超时保护，
+     * 一旦卡住，看最后一条停在哪一步就知道死在哪 */
+    PR_DEBUG("t5_http: dns %s", cfg->host);
     if (OPRT_OK != tal_net_gethostbyname(cfg->host, &addr)) {
         snprintf(err, err_len, "域名解析失败");
         return -1;
     }
+    PR_DEBUG("t5_http: dns ok");
     c->fd = tal_net_socket_create(PROTOCOL_TCP);
     if (c->fd < 0) {
         snprintf(err, err_len, "创建 socket 失败");
@@ -462,12 +466,14 @@ int t5_http_open(t5_http_conn_t *c, const t5_http_open_cfg_t *cfg, char *err, si
     (void)tal_net_set_timeout(c->fd, T5_HTTP_READ_TIMEOUT_MS, TRANS_RECV);
     (void)tal_net_set_timeout(c->fd, 5000, TRANS_SEND);
 
+    PR_DEBUG("t5_http: connect %s:%u", cfg->host, (unsigned)port);
     if (0 != tal_net_connect(c->fd, addr, port)) {
         snprintf(err, err_len, "连接服务端失败");
         tal_net_close(c->fd);
         c->fd = -1;
         return -1;
     }
+    PR_DEBUG("t5_http: connected");
 
     c->tls = cfg->tls;
     if (cfg->tls) {

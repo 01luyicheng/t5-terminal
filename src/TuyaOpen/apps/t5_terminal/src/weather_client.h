@@ -23,6 +23,7 @@
 #include <stddef.h>
 
 #include "tuya_cloud_types.h" /* TIME_T */
+#include "tal_time_service.h" /* POSIX_TM_S（weather_client_localtime） */
 
 #ifdef __cplusplus
 extern "C" {
@@ -103,6 +104,14 @@ bool weather_time_synced(void);
  * @brief 当前 UTC epoch（对过时才有效）；没同步过返回 0
  */
 TIME_T weather_time_posix(void);
+
+/**
+ * @brief 把 UTC epoch 换算成本地时间（UTC + 天气响应里的时区偏移；快照未到时
+ *        按默认东八区）。设备系统时区是 UTC，凡是给人看的时间（时钟、日期、
+ *        "今日"统计）都必须经过这里换算，不要直接对 tal_time_get_posix() 取
+ *        gmtime。成功返回 true。
+ */
+bool weather_client_localtime(TIME_T utc, POSIX_TM_S *tm);
 
 /**
  * @brief 请求尽快刷新一次（由线程在下一个 500ms 分片里受理）

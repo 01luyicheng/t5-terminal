@@ -464,9 +464,9 @@ static void __proto_btn_sync(void)
     ui_ds_btn_set_text(s_proto_btn, (SESSION_PROTO_RDP == s_proto)
                                         ? "协议：RDP（xrdp 的 VNC 后端）"
                                         : "协议：VNC（原生 RFB）");
-    /* RDP=紫（UI_COL_PURPLE，远程协议族与 SSH/AI 同标识）/VNC=深青（次操作） */
+    /* RDP = 主色（选中态）/ VNC = 石板灰（次操作），文字里已写明协议名 */
     ui_ds_btn_set_style(s_proto_btn,
-                        (SESSION_PROTO_RDP == s_proto) ? UI_DS_BTN_PURPLE : UI_DS_BTN_TEAL);
+                        (SESSION_PROTO_RDP == s_proto) ? UI_DS_BTN_PRIMARY : UI_DS_BTN_SECONDARY);
 }
 
 static void proto_cb(void *ud)

@@ -431,10 +431,11 @@ static int __body_read(WEATHER_CONN_T *c, char *buf, int len, uint32_t deadline)
     }
 }
 
-/* 发送全部：底层走 t5_http_send。成功 true */
-static bool __send_all(WEATHER_CONN_T *c, const char *buf, int len, uint32_t deadline)
+/* 发送全部：底层走 t5_http_send。返回 0 成功；负值为底层错误码
+ * （-1 链路错误 / -3 deadline 到点），调用方写进失败 note 便于从日志直接定位 */
+static int __send_all(WEATHER_CONN_T *c, const char *buf, int len, uint32_t deadline)
 {
-    return (0 == t5_http_send(&c->hc, buf, (size_t)len, deadline));
+    return t5_http_send(&c->hc, buf, (size_t)len, deadline);
 }
 
 /* 读响应头：状态码 / chunked（底层字节流走 t5_http_recv） */
@@ -650,6 +651,7 @@ static void __fetch_once(char *note, int note_len)
     char req[512];
     int status = 0;
     int bn = 0;
+    int sret = 0;
     uint32_t deadline = 0;
     uint32_t total_deadline = 0;
     bool got = false;
@@ -706,13 +708,19 @@ static void __fetch_once(char *note, int note_len)
         }
     }
 
+    /* send 与读响应头共用读超时 deadline。why 必须先赋值：t5_http_send 对
+     * (int32_t)(deadline - now) <= 0 直接判超时返回 -3，deadline 恒 0 等于
+     * 请求一发就失败（v0.13 真机"发送失败"根因：阶段2-A 收敛时漏赋值） */
+    deadline = __now_ms() + WEATHER_READ_TIMEOUT_MS;
+
     /* HTTP/1.1 + Connection: close：读完 body 服务器会关连接，EOF 即完成 */
     snprintf(req, sizeof(req),
              "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: t5-weather/0.1\r\n"
              "Accept: application/json\r\nConnection: close\r\n\r\n",
              path, WEATHER_HOST);
-    if (!__send_all(&c, req, (int)strlen(req), deadline)) {
-        snprintf(note, note_len, "发送失败");
+    sret = __send_all(&c, req, (int)strlen(req), deadline);
+    if (0 != sret) {
+        snprintf(note, note_len, "发送失败(%d)", sret);
         goto __cleanup;
     }
 
@@ -838,6 +846,7 @@ static void __work_tick(void)
         s_tried_fetch = true;
         s_fetch_last_try_ms = now;
         note[0] = '\0';
+        PR_DEBUG("weather: fetch begin"); /* 卡死排障：有 begin 没结果 = 卡在拉取里 */
         __fetch_once(note, sizeof(note));
         s_fetch_ok_last = ('\0' == note[0]); /* 约定：成功=空 note */
         if ('\0' != note[0]) {
@@ -954,6 +963,23 @@ TIME_T weather_time_posix(void)
     }
     /* 对时之后系统时间就是准的，直接读系统时间（差值仍是分钟级显示可接受） */
     return tal_time_get_posix();
+}
+
+bool weather_client_localtime(TIME_T utc, POSIX_TM_S *tm)
+{
+    WEATHER_DATA_T d;
+    TIME_T local;
+    long off = 28800; /* 天气快照未到时按默认东八区（与 s_data.utc_off_sec 初值一致） */
+
+    if (NULL == tm) {
+        return false;
+    }
+    if (weather_client_snapshot(&d)) {
+        off = d.utc_off_sec;
+    }
+    /* TIME_T 无符号：负偏移按模 2^32 回绕，gmtime_r 结果仍正确 */
+    local = (TIME_T)(utc + (TIME_T)off);
+    return (NULL != tal_time_gmtime_r(&local, tm));
 }
 
 void weather_client_force_refresh(void)

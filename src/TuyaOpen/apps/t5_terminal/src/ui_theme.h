@@ -38,10 +38,9 @@
 #define UI_COL_WARN      0xfbbf24 /* 警告：连接中/INT 回退/响铃类事件 */
 #define UI_COL_ERR_TEXT  0xf87171 /* 错误文本：失败提示（只用于文字，不做按钮底） */
 #define UI_COL_DANGER    0xdc2626 /* 危险按钮底色：重置密钥/删除类（0xb91c1c/0xef4444 并入） */
-#define UI_COL_TEAL      0x0f766e /* 深青：确认/次操作按钮（刷新/扫描/切换/保存等非主操作） */
 #define UI_COL_AMBER     0xb45309 /* 暖橙：暂停/忙碌/警示级操作（暂停·停止·忘记·弹出等注意钮） */
-#define UI_COL_PURPLE    0x7c3aed /* 紫：SSH/AI/远程类功能标识（SSH/AI 配置/RDP 协议） */
-#define UI_COL_OK_DEEP   0x15803d /* 深绿：止铃确认（响铃页"知道了/确认"按钮底） */
+#define UI_COL_OK_DEEP   0x15803d /* 深绿：按钮底专用（"开启/运行中"态、止铃确认）；
+                                   * 浅绿 UI_COL_OK 只用于文字——白字压浅绿对比度不足 */
 #define UI_COL_BTN_TEXT  0xffffff /* 按钮白字：实底按钮上的文字色（统一取值防散值） */
 
 /* 到点/响铃仪表对色（M3.2 仪表型迁移收编：kitchen/sleep 原字面量成对取值，

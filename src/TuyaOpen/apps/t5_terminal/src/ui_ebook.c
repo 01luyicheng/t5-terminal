@@ -190,7 +190,7 @@ static void refresh_lib(void)
     ui_ds_list_set_items(s_lib, s_rows_ui, s_count);
 
     if (0 == s_count) {
-        ui_ds_page_status(s_pg, "把 .txt（UTF-8）放到 /t5_term/books/ 后点刷新",
+        ui_ds_page_status(s_pg, "TXT 放进卡片后点刷新",
                           UI_DS_ST_DIM);
     } else {
         char buf[48];

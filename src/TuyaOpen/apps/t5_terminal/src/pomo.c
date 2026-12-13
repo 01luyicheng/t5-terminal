@@ -21,6 +21,7 @@
 #include "ui_notify.h"   /* 波 1：段完成全局事件（事件区 + 亮屏弹回专注页） */
 #include "ui_app.h"      /* UI_APP_ID_POMO（弹回目标） */
 #include "ui_settings.h" /* v0.12.1：铃声音量三档（结束铃统一缩放入口） */
+#include "weather_client.h" /* weather_client_localtime：今日统计按本地日期翻页 */
 
 #include "cJSON.h"
 #include "fs_posix_shim.h"
@@ -134,7 +135,8 @@ static void __day_key(char *out, int len)
     POSIX_TM_S tm;
 
     memset(&tm, 0, sizeof(tm));
-    if (NULL != tal_time_gmtime_r(&posix, &tm) && tm.tm_year + 1900 >= 2024) {
+    /* 按本地日期翻"今日"（设备系统时区是 UTC，直接取会早 8 小时清零） */
+    if (weather_client_localtime(posix, &tm) && tm.tm_year + 1900 >= 2024) {
         snprintf(out, len, "%04d%02d%02d", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
     } else {
         uint32_t days = (uint32_t)tal_system_get_millisecond() / 86400000u;

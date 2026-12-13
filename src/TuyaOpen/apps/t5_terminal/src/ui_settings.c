@@ -293,7 +293,7 @@ void ui_settings_set_target(const SSH_CFG_T *cfg)
         lv_label_set_text(s_auth_lbl, s_use_key ? "认证：公钥" : "认证：密码");
     }
     if (NULL != s_auth_btn) {
-        ui_ds_btn_set_style(s_auth_btn, s_use_key ? UI_DS_BTN_PURPLE : UI_DS_BTN_SECONDARY);
+        ui_ds_btn_set_style(s_auth_btn, s_use_key ? UI_DS_BTN_PRIMARY : UI_DS_BTN_SECONDARY);
     }
     msg_set("已切换目标主机", UI_COL_TEXT_MID);
 }
@@ -362,7 +362,7 @@ static void load_ssh_cfg(void)
     /* use_key */
     s_use_key = (atoi(p) != 0);
     lv_label_set_text(s_auth_lbl, s_use_key ? "认证：公钥" : "认证：密码");
-    ui_ds_btn_set_style(s_auth_btn, s_use_key ? UI_DS_BTN_PURPLE : UI_DS_BTN_SECONDARY);
+    ui_ds_btn_set_style(s_auth_btn, s_use_key ? UI_DS_BTN_PRIMARY : UI_DS_BTN_SECONDARY);
 }
 
 static void load_wifi_cfg(void)
@@ -452,9 +452,11 @@ static void status_refresh(void)
     /* 波 1：内存只读行（原状态栏右侧迁入）。格式沿用状态栏旧文案（字表已
      * 核对）：内存=SRAM 空闲，斜杠后=PSRAM 空闲；三级灰只读，不可交互 */
     if (NULL != s_mem_lbl) {
-        snprintf(buf, sizeof(buf), "内存 %dk/%dk",
+        /* SRAM 空闲按 k、PSRAM 空闲按 M：两个都按 k 时约 16 个字符，108px 宽
+         * 的标签装不下，真机上整行被省略成"内…" */
+        snprintf(buf, sizeof(buf), "内存 %dk/%dM",
                  (int)(tal_system_get_free_heap_size() / 1024),
-                 (int)(tal_psram_get_free_heap_size() / 1024));
+                 (int)(tal_psram_get_free_heap_size() / (1024 * 1024)));
         status_set_text(s_mem_lbl, buf, s_mem_txt, sizeof(s_mem_txt));
     }
     gw_avail_refresh(); /* v0.13：网关可用状态行（在线/未连接/检测中） */
@@ -500,7 +502,7 @@ static void auth_cb(lv_event_t *e)
     (void)e;
     s_use_key = !s_use_key;
     lv_label_set_text(s_auth_lbl, s_use_key ? "认证：公钥" : "认证：密码");
-    ui_ds_btn_set_style(s_auth_btn, s_use_key ? UI_DS_BTN_PURPLE : UI_DS_BTN_SECONDARY);
+    ui_ds_btn_set_style(s_auth_btn, s_use_key ? UI_DS_BTN_PRIMARY : UI_DS_BTN_SECONDARY);
     msg_set(s_use_key ? "认证方式：公钥" : "认证方式：密码", UI_COL_TEXT_MID);
 }
 
@@ -919,7 +921,7 @@ static void bellvol_lbl_refresh(void)
     if (NULL != s_bellvol_lbl) {
         char buf[24];
 
-        snprintf(buf, sizeof(buf), "铃声音量：%s", BELL_VOL_NAME[s_bell_vol]);
+        snprintf(buf, sizeof(buf), "%s", BELL_VOL_NAME[s_bell_vol]);
         lv_label_set_text(s_bellvol_lbl, buf);
     }
 }
@@ -1020,9 +1022,14 @@ lv_obj_t *ui_settings_create(lv_obj_t *page)
 
         *row_tas[i] = ta_new(page, 6 + SET_LABEL_W + 4, ry, SET_W - (6 + SET_LABEL_W + 4) - 6, SET_TA_H);
         lv_obj_add_event_cb(*row_tas[i], ta_focus_cb, LV_EVENT_FOCUSED, NULL);
+        /* 两个密码框（Wi-Fi 密码 / SSH 密码）打码，不把明文摆在屏幕上。
+         * LVGL 会让刚输入的那个字符短暂明文显示，小键盘上够看清 */
+        if (1 == i || 5 == i) {
+            lv_textarea_set_password_mode(*row_tas[i], true);
+        }
     }
     lv_textarea_set_text(s_port_ta, "22");
-    y += 6 * SET_ROW_H; /* → 210 */
+    y += 6 * SET_ROW_H + 8; /* → 218：与最后一行输入框留 8px，按钮行不再紧贴密码框 */
 
     /* P1-3（复查 36）：动作行（保存/Wi-Fi/SSH/忘记）上移到 6 输入行之后——
      * v0.13 网关组加入后游标在亮度行已到 412 折叠线，动作行整行落在 412
@@ -1084,12 +1091,14 @@ lv_obj_t *ui_settings_create(lv_obj_t *page)
      * 与备忘录回放不受影响。复核 19：旧版硬编码 y302 压住亮度滑条（仅余
      * 8px 可拖），游标累加后随组推进，不再叠压 */
     {
-        s_bellvol_btn = btn_new(page, 88, y, 132, UI_TOUCH_MIN, "点按切换", UI_DS_BTN_TEAL,
+        /* 左侧固定标签"铃声音量"，右侧按钮直接显示当前档位（点按循环）——与下面
+         * "认证：密码""息屏：5分"两钮同一交互。旧版把"铃声音量：标准"整句塞进
+         * 78px 的标签里，真机上折成两行 */
+        lbl = label_new(page, "铃声音量", UI_COL_TEXT_MID);
+        lv_obj_set_pos(lbl, 6, y + 12);
+        s_bellvol_btn = btn_new(page, 88, y, 132, UI_TOUCH_MIN, "标准", UI_DS_BTN_TEAL,
                                 bellvol_cb);
-        s_bellvol_lbl = label_new(page, "铃声音量：标准", UI_COL_TEXT_MID);
-        lv_obj_set_pos(s_bellvol_lbl, 6, y + 12);
-        lv_obj_set_width(s_bellvol_lbl, 78);
-        lv_label_set_long_mode(s_bellvol_lbl, LV_LABEL_LONG_DOT);
+        s_bellvol_lbl = lv_obj_get_child(s_bellvol_btn, 0);
         ui_settings_bell_gain_pct(); /* lazy 读 KV 初始化档位缓存 */
         bellvol_lbl_refresh();
         y += SET_BTN_STEP; /* → 412 */
@@ -1106,7 +1115,9 @@ lv_obj_t *ui_settings_create(lv_obj_t *page)
 
     s_bright_slider = lv_slider_create(page);
     lv_obj_set_pos(s_bright_slider, 88, y);
-    lv_obj_set_size(s_bright_slider, 132, UI_TOUCH_MIN);
+    /* 滑条 118 宽（88..206）：滑到最右时圆钮右缘约 218，不再压到 x=224 的免息屏钮
+     * （原 132 宽时圆钮探到 232，真机上盖住按钮左缘） */
+    lv_obj_set_size(s_bright_slider, 118, UI_TOUCH_MIN);
     lv_slider_set_range(s_bright_slider, 40, 100);
     {
         int cur = (int)ui_power_brightness();

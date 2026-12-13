@@ -24,6 +24,7 @@
 #include "bt_app.h"
 #include "tls_lock.h"
 #include "gateway_client.h"
+#include "t5_remote.h"
 
 /* 开机自测开关：交付固件默认关闭（CMakeLists.txt 里 T5_BOOT_SELFTEST_ENABLE=0）。
  * 关闭后开机不再有 SELFTEST 日志、不再自动切页，也不再有 30 秒一次的 MEM 打点。
@@ -108,6 +109,9 @@ void user_main(void)
     lv_vendor_disp_unlock();
 
     lv_vendor_start(5, 8 * 1024);
+
+    /* 开发机遥控真机通路：UART0 CLI + 截图/触摸注入/延迟测量（仅此一行接线） */
+    t5_remote_init();
 
     PR_NOTICE("P3 UI start ok, display=%s, storage=%s", DISPLAY_NAME, fs_app_tag());
 

@@ -81,6 +81,10 @@ static int s_cur = -1;             /* 当前前台应用的注册表 id（-1 = U
 
 /* 状态栏中部时钟（与时钟页共用数据源，见 ui_weather_status_time） */
 static lv_obj_t *s_clock_lbl = NULL;
+
+/* 状态栏左侧网络标记：联网绿 / 连接中橙 / 其余暗灰，1s 心跳按状态变化刷新 */
+static lv_obj_t *s_net_lbl = NULL;
+static int s_net_last = -1;
 static char s_clock_last[8] = {0}; /* 文本级 diff：相同内容不 set_text，省无谓重绘 */
 
 /* close 请求-执行模式（ui_app.h 注释）：任意线程只置标志，心跳在 LVGL 线程消费 */
@@ -157,6 +161,21 @@ static void __ui_1s_cb(lv_timer_t *t)
         if (0 != strcmp(hhmm, s_clock_last)) {
             snprintf(s_clock_last, sizeof(s_clock_last), "%s", hhmm);
             lv_label_set_text(s_clock_lbl, hhmm);
+        }
+    }
+
+    if (s_net_lbl != NULL) {
+        NET_APP_STATE_E ns = net_app_state();
+        uint32_t col = UI_COL_TEXT_LO;
+
+        if (NET_APP_ONLINE == ns) {
+            col = UI_COL_OK;
+        } else if (NET_APP_CONNECTING == ns) {
+            col = UI_COL_WARN;
+        }
+        if ((int)ns != s_net_last) {
+            s_net_last = (int)ns;
+            lv_obj_set_style_text_color(s_net_lbl, lv_color_hex(col), 0);
         }
     }
 }
@@ -289,7 +308,7 @@ static void build_kitchen(lv_obj_t *page)
 static const ui_app_desc_t s_apps[UI_APP_ID_COUNT] = {
     [UI_APP_ID_CLOCK]    = {"时钟", UI_PAGE_CLOCK,    APP_FLAGS_RESIDENT, 0,
                             build_clock,    ui_weather_on_show,  ui_weather_on_hide, NULL},
-    [UI_APP_ID_MEDIA]    = {"媒体", -1,               APP_FLAGS_RESIDENT, 0,
+    [UI_APP_ID_MEDIA]    = {"相机", -1,               APP_FLAGS_RESIDENT, 0,
                             build_media,    ui_media_on_show,    ui_media_on_hide,   NULL},
     [UI_APP_ID_FILES]    = {"文件", -1,               APP_FLAGS_RESIDENT, 0,
                             build_files,    ui_files_on_show,    NULL,               NULL},
@@ -590,7 +609,7 @@ void ui_app_create(void)
     lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
     lv_obj_remove_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
 
-    /* 状态栏：左标题/存储，中时钟（M2 新增），右内存 */
+    /* 状态栏：左网络标记，中时钟，右存储徽标 */
     lv_obj_t *status = lv_obj_create(scr);
     /* 冒泡：状态栏内点按也要触达 scr 的触摸打点（息屏唤醒），见 page_new 注释 */
     lv_obj_add_flag(status, LV_OBJ_FLAG_EVENT_BUBBLE);
@@ -602,9 +621,11 @@ void ui_app_create(void)
     lv_obj_set_style_bg_opa(status, LV_OPA_COVER, 0);
     lv_obj_remove_flag(status, LV_OBJ_FLAG_SCROLLABLE);
 
-    lv_obj_t *title = label_new(status, "T5 TERMINAL", &lv_font_cjk_16, UI_COL_ACCENT);
+    /* 左侧网络标记：文字固定 "Wi-Fi"，靠颜色表意（原为开发板名标题） */
+    s_net_lbl = label_new(status, "Wi-Fi", &lv_font_cjk_16, UI_COL_TEXT_LO);
 
-    lv_obj_align(title, LV_ALIGN_LEFT_MID, UI_PAD_PAGE, 0);
+    lv_obj_align(s_net_lbl, LV_ALIGN_LEFT_MID, UI_PAD_PAGE, 0);
+    s_net_last = -1; /* 强制下一次心跳按当前状态上色 */
 
     /* 中部时钟：数据源与时钟页一致（ui_weather_status_time），1s 心跳刷新 */
     s_clock_lbl = label_new(status, "--:--", &lv_font_cjk_16, UI_COL_TEXT_HI);

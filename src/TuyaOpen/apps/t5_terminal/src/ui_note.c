@@ -51,6 +51,7 @@
 #include "ui_notify.h" /* 波 2a：全局提示层 */
 #include "ui_ds.h"     /* M3.1：设计系统组件库 */
 #include "fs_app.h"
+#include "weather_client.h" /* weather_client_localtime：屏幕时间按时区换算 */
 
 #include "tal_api.h"
 
@@ -221,7 +222,8 @@ static void back_to_rec_cb(void *user_data)
 
 /**
  * @brief 时钟：分钟比对后才重绘；时间未同步（设备无 RTC 电池，开机 1970）
- *        如实显示 "--:--"。时间取 UTC（与留言文件名的时间戳同源，显示一致）
+ *        如实显示 "--:--"。屏幕上显示本地时间（UTC + 时区偏移）；留言文件名
+ *        里的时间戳仍是 UTC，两者不要求一致
  */
 static void clock_update(void)
 {
@@ -230,7 +232,7 @@ static void clock_update(void)
     char buf[12];
 
     memset(&tm, 0, sizeof(tm));
-    if (NULL == tal_time_gmtime_r(&posix, &tm) || tm.tm_year + 1900 < 2024) {
+    if (!weather_client_localtime(posix, &tm) || tm.tm_year + 1900 < 2024) {
         s_cur_h = -1;
         s_cur_m = -1;
         lv_label_set_text(s_clock_lbl, "--:--");
@@ -277,9 +279,8 @@ static void unheard_update(void)
 
 /**
  * @brief 收听大按钮文本/底色：空态 / 播放中 / 空闲三态
- *        （双 label 分层：首行一级白字 / 次行二级灰字；播放中底色收编
- *        UI_COL_TEAL 深青——原 0x1e40af 散值字面量清零，色板内最近似
- *        "运行中非主色"的深色，白字对比度达标）
+ *        （双 label 分层：首行一级白字 / 次行二级灰字；播放中底色用深绿，
+ *        与全局"绿 = 运行中"同一含义，白字对比度达标）
  */
 static void listen_btn_update(void)
 {
@@ -291,7 +292,7 @@ static void listen_btn_update(void)
             s_listen_playing = true;
             lv_label_set_text(s_play_l1, "播放中…");
             ui_ds_status_line_set(s_play_l2, "再按一下停止", UI_DS_ST_INFO);
-            lv_obj_set_style_bg_color(s_play_btn, lv_color_hex(UI_COL_TEAL), 0);
+            lv_obj_set_style_bg_color(s_play_btn, lv_color_hex(UI_COL_OK_DEEP), 0);
         }
         return;
     }

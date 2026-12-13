@@ -87,7 +87,7 @@ typedef struct {
  * v0.12 的 LV_SYMBOL_BELL（0xF0F3，lv_symbol_def.h:206，到点响铃语义）同区段
  * 已核对（v9 无 LV_SYMBOL_TIMER 字形，备选 REFRESH 语义不合） */
 static const lch_cell_t k_tool_cells[] = {
-    {LV_SYMBOL_VIDEO,     "媒体", UI_APP_ID_MEDIA},
+    {LV_SYMBOL_IMAGE,     "相机", UI_APP_ID_MEDIA},
     {LV_SYMBOL_DIRECTORY, "文件", UI_APP_ID_FILES},
     {LV_SYMBOL_DOWNLOAD,  "下载", UI_APP_ID_DL},
     {LV_SYMBOL_AUDIO,     "备忘录", UI_APP_ID_MEMO},
@@ -95,18 +95,14 @@ static const lch_cell_t k_tool_cells[] = {
     {LV_SYMBOL_BELL,      "计时器", UI_APP_ID_KITCHEN},
 };
 
-/* v0.10 新增"生活"组：番茄钟（ON_DEMAND，UI_APP_ID_POMO）。
- * 图标 LV_SYMBOL_STOP（0xF04D，montserrat_24 FontAwesome 区段含此字形）；
- * v0.11 追加"留言机"（ON_DEMAND，UI_APP_ID_NOTE），图标 LV_SYMBOL_ENVELOPE
- * （0xF0E0，同区段已核对）；
- * v0.12 追加"睡眠盒"（ON_DEMAND，UI_APP_ID_SLEEP，wip_wave3b），图标
- * LV_SYMBOL_POWER（0xF011，lv_symbol_def.h:54，床头息屏/助眠语义，
- * 任务书候选 OK/POWER 类中取语义更贴的 POWER，同区段已核对）
- */
+/* "生活"组：番茄钟 / 留言机 / 睡眠盒（均为 ON_DEMAND）。
+ * 图标都取自 montserrat_24 实际编入的 FontAwesome 字形（0xF021 / 0xF0E0 /
+ * 0xF027）：番茄钟用循环箭头表"一轮轮专注"；睡眠盒用声音图标表"白噪音"
+ * （旧图标分别是 STOP 的实心方块和电源符号，语义都不对） */
 static const lch_cell_t k_life_cells[] = {
-    {LV_SYMBOL_STOP,     "番茄钟", UI_APP_ID_POMO},
-    {LV_SYMBOL_ENVELOPE, "留言机", UI_APP_ID_NOTE},
-    {LV_SYMBOL_POWER,    "睡眠盒", UI_APP_ID_SLEEP},
+    {LV_SYMBOL_REFRESH,    "番茄钟", UI_APP_ID_POMO},
+    {LV_SYMBOL_ENVELOPE,   "留言机", UI_APP_ID_NOTE},
+    {LV_SYMBOL_VOLUME_MID, "睡眠盒", UI_APP_ID_SLEEP},
 };
 
 static const lch_group_t k_groups[] = {

@@ -194,7 +194,13 @@ bool ui_ds_text_ok(const char *utf8)
  * 按钮（§3.2）
  * ========================================================= */
 
-/** 6 语义 style 的底/字/描边统一映射（唯一取值点，禁用恢复也走这里） */
+/**
+ * 按钮 style 的底/字统一映射（唯一取值点，禁用恢复也走这里）。
+ * 一屏之内按钮底色只允许以下几种，各表一个含义：
+ *   蓝 = 主操作/选中；绿 = 开启/运行中；橙 = 暂停/注意；红 = 录音/删除/危险；
+ *   石板灰 = 其余次要操作；深灰 = 停止/不可用。
+ * TEAL / PURPLE 是旧样式名，保留只为不动调用点，取值并入石板灰。
+ */
 static void ds_btn_apply_style(lv_obj_t *btn, ui_ds_btn_style_t style)
 {
     uint32_t bg = UI_COL_BORDER;
@@ -206,11 +212,11 @@ static void ds_btn_apply_style(lv_obj_t *btn, ui_ds_btn_style_t style)
     case UI_DS_BTN_SECONDARY: bg = UI_COL_BORDER;  fg = UI_COL_BTN_TEXT; break;
     case UI_DS_BTN_GHOST:     bg = UI_COL_CARD;    fg = UI_COL_TEXT_MID; break;
     case UI_DS_BTN_DANGER:    bg = UI_COL_DANGER;  fg = UI_COL_BTN_TEXT; break;
-    case UI_DS_BTN_SUCCESS:   bg = UI_COL_OK;      fg = UI_COL_BTN_TEXT; break;
+    case UI_DS_BTN_SUCCESS:   bg = UI_COL_OK_DEEP; fg = UI_COL_BTN_TEXT; break;
     case UI_DS_BTN_WARN:      bg = UI_COL_AMBER;   fg = UI_COL_BTN_TEXT; break;
     case UI_DS_BTN_CARD:      bg = UI_COL_CARD;    fg = UI_COL_BTN_TEXT; break;
-    case UI_DS_BTN_TEAL:      bg = UI_COL_TEAL;    fg = UI_COL_BTN_TEXT; break;
-    case UI_DS_BTN_PURPLE:    bg = UI_COL_PURPLE;  fg = UI_COL_BTN_TEXT; break;
+    case UI_DS_BTN_TEAL:      bg = UI_COL_BORDER;  fg = UI_COL_BTN_TEXT; break;
+    case UI_DS_BTN_PURPLE:    bg = UI_COL_BORDER;  fg = UI_COL_BTN_TEXT; break;
     case UI_DS_BTN_MUTED:     bg = UI_COL_DISABLED; fg = UI_COL_BTN_TEXT; break;
     default: break;
     }

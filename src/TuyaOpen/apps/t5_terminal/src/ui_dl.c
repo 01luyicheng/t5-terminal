@@ -448,7 +448,7 @@ void ui_dl_create(lv_obj_t *parent)
     page_cfg.back = UI_DS_BACK_LAUNCHER;
     page_cfg.primary_text = "历史"; /* 页头主操作槽（原 URL 框旁独立钮迁此） */
     page_cfg.primary_cb = hist_open;
-    page_cfg.status0 = "PC 端先起服务：python3 -m http.server 8000";
+    page_cfg.status0 = "电脑先运行 python3 -m http.server";
     s_pg = ui_ds_page_shell(parent, &page_cfg);
     body = ui_ds_page_body(s_pg);
 

@@ -131,18 +131,21 @@ void ui_ds_page_delete(ui_ds_page_t *pg);
  *   SECONDARY UI_COL_BORDER  底白字（次操作/工具钮）
  *   GHOST     透明底 BORDER 描边 MID 字（返回键/弱操作）
  *   DANGER    UI_COL_DANGER  底白字（删除/放弃/重置）
- *   SUCCESS   UI_COL_OK      底白字（"在线/就绪"类强调，少用）
+ *   SUCCESS   UI_COL_OK_DEEP 底白字（"开启/运行中"状态；浅绿只用于文字）
  *   WARN      UI_COL_AMBER   底白字（M3.2 增量，仪表型"暂停/忙碌/取消"警示钮，
  *             §4.1 状态语义色"暂停/待机=WARN"的按钮承载）
  *   CARD      UI_COL_CARD   底白字（M3.3 增量，会话型键条键帽：term/vnc
  *             底部 ^C/^D/ESC/方向键 8 键原 UI_COL_CARD 底白字收编）
- *   TEAL      UI_COL_TEAL   底白字（M3.3 增量，深青次操作：键条 KBD 开关、
- *             vnc 协议切换钮——色板"刷新/扫描/切换/保存类非主操作"承载）
- *   PURPLE    UI_COL_PURPLE 底白字（M3.3 增量，SSH/AI/远程类功能标识钮，
- *             vnc 协议钮 RDP 态专用）
- *   MUTED     UI_COL_DISABLED 底白字（M3.5 增量，media 迁移：可点的"停止"类
- *             灰钮——保留点按通道，与 ui_ds_btn_set_enabled(false) 的不可点
- *             禁用态区分：灰底但事件仍通）
+ *   TEAL      旧样式名，取值同 SECONDARY（石板灰次按钮）
+ *   PURPLE    旧样式名，取值同 SECONDARY（石板灰次按钮）；需要表达"选中"
+ *             的地方请直接用 PRIMARY
+ *   MUTED     UI_COL_DISABLED 底白字（可点的"停止"类灰钮——保留点按通道，
+ *             与 ui_ds_btn_set_enabled(false) 的不可点禁用态区分：灰底但
+ *             事件仍通）
+ *
+ * 色彩纪律（一屏之内按钮底色各表一个含义）：蓝 = 主操作/选中；
+ * 绿 = 开启/运行中；橙 = 暂停/注意；红 = 录音/删除/危险；石板灰 = 其余
+ * 次要操作；深灰 = 停止/不可用。不要再新增带色样式。
  */
 typedef enum {
     UI_DS_BTN_PRIMARY = 0,
@@ -151,9 +154,9 @@ typedef enum {
     UI_DS_BTN_DANGER,
     UI_DS_BTN_SUCCESS,
     UI_DS_BTN_WARN,
-    UI_DS_BTN_CARD,   /* M3.3：键帽 */
-    UI_DS_BTN_TEAL,   /* M3.3：深青次操作 */
-    UI_DS_BTN_PURPLE, /* M3.3：远程协议标识 */
+    UI_DS_BTN_CARD,   /* 键帽 */
+    UI_DS_BTN_TEAL,   /* 旧样式名：同 SECONDARY */
+    UI_DS_BTN_PURPLE, /* 旧样式名：同 SECONDARY */
     UI_DS_BTN_MUTED,  /* M3.5：可点灰钮（停止类，事件仍通） */
 } ui_ds_btn_style_t;
 

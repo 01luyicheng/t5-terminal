@@ -1,0 +1,25 @@
+diff --git a/src/liblvgl/v9/port/lv_port_disp.c b/src/liblvgl/v9/port/lv_port_disp.c
+index b56bcf1..6b3ae15 100644
+--- a/src/liblvgl/v9/port/lv_port_disp.c
++++ b/src/liblvgl/v9/port/lv_port_disp.c
+@@ -433,3 +433,20 @@ static void disp_flush(lv_display_t *disp, const lv_area_t *area, uint8_t *px_ma
+ /*This dummy typedef exists purely to silence -Wpedantic.*/
+ typedef int keep_pedantic_happy;
+ #endif
++
++/*------------------------------------------------------------------
++ * Remote-inspection helper (added by t5_terminal): read-only accessor to
++ * the full-frame buffer that is currently being scanned out to the panel.
++ * Caller must hold the LVGL vendor lock (lv_vendor_disp_lock) around the
++ * call and copy the frame out before unlocking. In partial-flush builds
++ * node->disp_fb is unused (NULL) and this returns NULL.
++ *-----------------------------------------------------------------*/
++TDL_DISP_FRAME_BUFF_T *lv_port_disp_get_cur_fb(lv_display_t *disp)
++{
++    LV_DISP_NODE_T *node = __find_lv_disp_node_by_lv_disp(disp);
++
++    if (NULL == node) {
++        return NULL;
++    }
++    return node->disp_fb;
++}

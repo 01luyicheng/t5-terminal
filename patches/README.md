@@ -25,3 +25,27 @@ git apply ../../../../../patches/0001-t5-sdk-password-mask.patch
 ```bash
 strings -a firmware/<新镜像>.bin | grep -c -F "password= %s"
 ```
+
+## 0002-t5-sdk-lv-port-disp-get-cur-fb.patch
+
+为"开发机遥控真机"截图通路新增只读取帧接口：
+
+- `src/liblvgl/v9/port/lv_port_disp.c`：文件末尾新增
+  `lv_port_disp_get_cur_fb(lv_display_t *)`，返回全帧缓冲池中"正在扫描输出"
+  的那一帧（须在 `lv_vendor_disp_lock()` 内调用并拷出后再解锁；partial-flush
+  构建下 `node->disp_fb` 为 NULL，返回 NULL）。
+
+之所以必须留在 SDK：`LV_DISP_NODE_T` 是 port 层私有类型
+（`lv_port_disp_internal.h:66`），app 侧（`t5_remote.c`）无法自行解引用
+display 节点拿到 `disp_fb`，也不宜把内部结构体暴露到公共头。
+
+## 升级 TuyaOpen 之后必须做的事
+
+```bash
+cd src/TuyaOpen
+git apply ../../patches/0002-t5-sdk-lv-port-disp-get-cur-fb.patch
+```
+
+**不打这个 patch，`t5_remote.c` 编译期链接会因
+`lv_port_disp_get_cur_fb` 未定义而失败，遥控截图功能不可用**
+（触摸注入与延迟测量不受影响）。
