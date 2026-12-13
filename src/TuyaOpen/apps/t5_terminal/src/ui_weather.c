@@ -90,6 +90,7 @@ static lv_obj_t *s_lbl_date = NULL;
 static lv_obj_t *s_canvas = NULL;
 static lv_obj_t *s_lbl_temp = NULL;
 static lv_obj_t *s_lbl_unit = NULL;
+static lv_obj_t *s_lbl_extra = NULL; /* 卡片里的"风速 · 湿度"小字 */
 
 /* 温度数字框宽随文本，单位"度"每次数字变化后重新贴到数字右下侧（旧版数字框
  * 固定 140 宽、单位钉在框右端，"-6" 和"度"之间隔着一大截空白） */
@@ -451,6 +452,9 @@ static void __weather_refresh(void)
         if (NULL != s_lbl_cond) {
             lv_label_set_text(s_lbl_cond, "等待数据…");
         }
+        if (NULL != s_lbl_extra) {
+            lv_label_set_text(s_lbl_extra, "");
+        }
         /* 建议行（床头闭环）：无数据隐藏（缓存清零保下次数据到手必刷新） */
         if (NULL != s_lbl_advice && '\0' != s_last_advice[0]) {
             s_last_advice[0] = '\0';
@@ -477,8 +481,11 @@ static void __weather_refresh(void)
     lv_label_set_text_fmt(s_lbl_temp, "%d", d.cur_temp);
     __place_unit();
     if (NULL != s_lbl_cond) {
-        snprintf(line, sizeof(line), "%s  风速%dkm/h 湿度%d%%", d.cur_desc, d.cur_wind, d.cur_hum);
-        lv_label_set_text(s_lbl_cond, line);
+        lv_label_set_text(s_lbl_cond, d.cur_desc);
+    }
+    if (NULL != s_lbl_extra) {
+        snprintf(line, sizeof(line), "风速 %dkm/h · 湿度 %d%%", d.cur_wind, d.cur_hum);
+        lv_label_set_text(s_lbl_extra, line);
     }
     if (s_drawn_code != d.cur_code) {
         s_drawn_code = d.cur_code;
@@ -556,6 +563,9 @@ static void __night_apply(bool night)
     }
     if (NULL != s_lbl_cond) {
         lv_obj_set_style_text_opa(s_lbl_cond, opa, 0);
+    }
+    if (NULL != s_lbl_extra) {
+        lv_obj_set_style_text_opa(s_lbl_extra, opa, 0);
     }
     if (NULL != s_lbl_advice) {
         lv_obj_set_style_text_opa(s_lbl_advice, opa, 0);
@@ -701,26 +711,62 @@ lv_obj_t *ui_weather_create(lv_obj_t *parent)
     lv_obj_t *page = parent;
     int i = 0;
 
-    /* 时间大字：居中 */
-    s_lbl_time = __label(page, "--:--", WUI_FONT_BIG, UI_COL_TEXT_HI);
-    lv_obj_align(s_lbl_time, LV_ALIGN_TOP_MID, 0, 4);
+    /* 页面 = 一根竖向弹性列：时钟 / 日期 / 天气卡片 /（弹性留白）/ 提醒 / 状态行。
+     * 全部交给布局排，不写坐标；间距取全局令牌 */
+    lv_obj_t *col = lv_obj_create(page);
 
-    /* 日期行 */
-    s_lbl_date = __label(page, "时间未同步", &lv_font_cjk_16, UI_COL_TEXT_LO);
-    lv_obj_align(s_lbl_date, LV_ALIGN_TOP_MID, 0, 4 + WUI_BIG_LINE + 4);
+    lv_obj_remove_style_all(col);
+    lv_obj_set_size(col, lv_pct(100), lv_pct(100));
+    lv_obj_set_style_pad_left(col, UI_PAD_PAGE, 0);
+    lv_obj_set_style_pad_right(col, UI_PAD_PAGE, 0);
+    lv_obj_set_style_pad_top(col, UI_PAD_BLOCK, 0);
+    lv_obj_set_style_pad_bottom(col, UI_PAD_BLOCK, 0);
+    lv_obj_set_style_pad_row(col, UI_GAP, 0);
+    lv_obj_set_flex_flow(col, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(col, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_remove_flag(col, LV_OBJ_FLAG_SCROLLABLE);
+
+    /* 时间大字 + 日期行（列的交叉轴居中对齐，二者自然居中） */
+    s_lbl_time = __label(col, "--:--", WUI_FONT_BIG, UI_COL_TEXT_HI);
+    s_lbl_date = __label(col, "时间未同步", UI_FONT_BODY, UI_COL_TEXT_LO);
+
+    /* 天气卡片：图标、温度、现象、风速湿度、三天预报都收在这一张卡里 */
+    lv_obj_t *card = lv_obj_create(col);
+
+    lv_obj_remove_style_all(card);
+    lv_obj_set_size(card, lv_pct(100), LV_SIZE_CONTENT);
+    lv_obj_set_style_bg_color(card, lv_color_hex(UI_COL_CARD), 0);
+    lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(card, lv_color_hex(UI_COL_BORDER), 0);
+    lv_obj_set_style_border_width(card, 1, 0);
+    lv_obj_set_style_radius(card, UI_RADIUS, 0);
+    lv_obj_set_style_pad_all(card, UI_PAD_BLOCK, 0);
+    lv_obj_set_style_pad_row(card, UI_GAP, 0);
+    lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
+    lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+
+    /* 卡内第一行：图标 | 温度+单位 |（弹性留白）| 天气现象 */
+    lv_obj_t *top = lv_obj_create(card);
+
+    lv_obj_remove_style_all(top);
+    lv_obj_set_size(top, lv_pct(100), WUI_BIG_LINE);
+    lv_obj_set_style_pad_column(top, UI_GAP, 0);
+    lv_obj_set_flex_flow(top, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(top, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_remove_flag(top, LV_OBJ_FLAG_SCROLLABLE);
 
     /* 图标 canvas：48x48 RGB565，buffer 常驻 PSRAM（4.5KB） */
     {
         uint16_t *buf = (uint16_t *)tal_psram_malloc((size_t)WUI_ICON_SIZE * WUI_ICON_SIZE * 2);
 
         if (NULL != buf) {
-            s_canvas = lv_canvas_create(page);
+            s_canvas = lv_canvas_create(top);
             lv_canvas_set_buffer(s_canvas, buf, WUI_ICON_SIZE, WUI_ICON_SIZE,
                                  LV_COLOR_FORMAT_RGB565);
-            lv_obj_set_pos(s_canvas, 36, 96);
             lv_obj_set_style_border_width(s_canvas, 0, 0);
             lv_obj_set_style_radius(s_canvas, 0, 0);
             lv_obj_set_style_pad_all(s_canvas, 0, 0);
+            lv_obj_set_style_bg_opa(s_canvas, LV_OPA_TRANSP, 0);
             __icon_draw(3); /* 初始画一个阴图标，避免首帧花屏 */
         } else {
             /* 降级：PSRAM 不足就不画图标（温度/描述文字照常），功能不残缺 */
@@ -728,62 +774,97 @@ lv_obj_t *ui_weather_create(lv_obj_t *parent)
         }
     }
 
-    /* 温度大字 + 单位（波 2b 字表结论：lv_font_cjk_16 的 --symbols 不含
-     * U+00B0（°），"°C" 无法显示——保留"度"并在此注明） */
-    s_lbl_temp = __label(page, "--", WUI_FONT_BIG, UI_COL_TEXT_HI);
-    lv_obj_set_pos(s_lbl_temp, 104, 92);
+    /* 温度数字 + 单位。字表里没有 U+00B0（°），所以单位用"度"。数字与单位放进一个
+     * 不参与弹性布局的小盒子：__place_unit 靠对齐把"度"贴到数字右下侧，盒子里的
+     * 坐标不会被布局器改写。盒子宽 104：容得下 "-15" + "度"，又给右侧现象留足位置 */
+    lv_obj_t *tbox = lv_obj_create(top);
+
+    lv_obj_remove_style_all(tbox);
+    lv_obj_set_size(tbox, 104, WUI_BIG_LINE);
+    lv_obj_remove_flag(tbox, LV_OBJ_FLAG_SCROLLABLE);
+
+    s_lbl_temp = __label(tbox, "--", WUI_FONT_BIG, UI_COL_TEXT_HI);
+    lv_obj_set_pos(s_lbl_temp, 0, 0);
     lv_obj_set_width(s_lbl_temp, LV_SIZE_CONTENT);
 
-    s_lbl_unit = __label(page, "度", &lv_font_cjk_16, UI_COL_TEXT_LO);
+    s_lbl_unit = __label(tbox, "度", UI_FONT_BODY, UI_COL_TEXT_LO);
     __place_unit();
 
-    /* 描述 + 风速湿度行 */
-    s_lbl_cond = __label(page, "等待数据…", &lv_font_cjk_16, UI_COL_TEXT_HI);
-    lv_obj_set_pos(s_lbl_cond, 104, 92 + WUI_BIG_LINE + 8);
-    lv_obj_set_width(s_lbl_cond, 204);
-    lv_label_set_long_mode(s_lbl_cond, LV_LABEL_LONG_DOT);
+    /* 弹性留白：把天气现象推到卡片右侧 */
+    lv_obj_t *sp = lv_obj_create(top);
 
-    /* 3 天简报：三列均分（波 2b：拆 4 行——天名/现象/高温/低温，高低分色） */
+    lv_obj_remove_style_all(sp);
+    lv_obj_set_size(sp, 0, 1);
+    lv_obj_set_flex_grow(sp, 1);
+
+    /* 天气现象（阴 / 多云 …）用 24px 标题字体，是卡片里的第二眼信息 */
+    s_lbl_cond = __label(top, "等待数据…", UI_FONT_TITLE, UI_COL_TEXT_HI);
+
+    /* 风速湿度：卡片里的小字说明 */
+    s_lbl_extra = __label(card, "", UI_FONT_BODY, UI_COL_TEXT_MID);
+    lv_obj_set_width(s_lbl_extra, lv_pct(100));
+
+    /* 细分隔线 */
+    lv_obj_t *div = lv_obj_create(card);
+
+    lv_obj_remove_style_all(div);
+    lv_obj_set_size(div, lv_pct(100), 1);
+    lv_obj_set_style_bg_color(div, lv_color_hex(UI_COL_BORDER), 0);
+    lv_obj_set_style_bg_opa(div, LV_OPA_COVER, 0);
+
+    /* 3 天简报：三个等分列（flex_grow=1 各占三分之一），每列四行：
+     * 天名 / 现象 / 高温 / 低温（高=警告黄 / 低=浅蓝）。
+     * 高低温同排的旧做法折行：列宽仅 ~84px，两个 grow 标签各分 ~42px，
+     * "低 -10/-12" 一侧就要 ~44px，必然折成两行（r2 真机树 hl 高 40 即证据） */
+    lv_obj_t *fc = lv_obj_create(card);
+
+    lv_obj_remove_style_all(fc);
+    lv_obj_set_size(fc, lv_pct(100), LV_SIZE_CONTENT);
+    lv_obj_set_style_pad_column(fc, UI_GAP, 0);
+    lv_obj_set_flex_flow(fc, LV_FLEX_FLOW_ROW);
+    lv_obj_remove_flag(fc, LV_OBJ_FLAG_SCROLLABLE);
+
     for (i = 0; i < 3; i++) {
-        int x = 8 + i * 104;
+        lv_obj_t *c = lv_obj_create(fc);
 
-        s_lbl_fc[i] = __label(page, "-", &lv_font_cjk_16, UI_COL_TEXT_HI);
-        lv_obj_set_pos(s_lbl_fc[i], x, 200);
-        lv_obj_set_width(s_lbl_fc[i], 100);
-        lv_label_set_long_mode(s_lbl_fc[i], LV_LABEL_LONG_DOT);
-        lv_obj_set_style_text_align(s_lbl_fc[i], LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_remove_style_all(c);
+        lv_obj_set_flex_grow(c, 1);
+        /* 高度必须显式 LV_SIZE_CONTENT：remove_style_all 后裸 lv_obj 没有任何
+         * 尺寸样式，宽高回落到类默认 lv_obj_class.height_def = LV_DPI_DEF = 130
+         * （lv_obj_style.c get_prop_core）。flex 的 cross 轴不管非 grow 子项
+         * （find_track_end 只读子项当前 coords，children_repos 只摆位置不拉伸），
+         * 这个 130 就原样顶进 track，再经 fc/card 的 LV_SIZE_CONTENT 一路上推，
+         * 卡片多出 ~60px。显式 CONTENT 后 flex_update 收尾（lv_flex.c
+         * `h_set == LV_SIZE_CONTENT → lv_obj_refr_size`）按内容收敛 */
+        lv_obj_set_height(c, LV_SIZE_CONTENT);
+        lv_obj_set_style_pad_row(c, 2, 0);
+        lv_obj_set_flex_flow(c, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_flex_align(c, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_remove_flag(c, LV_OBJ_FLAG_SCROLLABLE);
 
-        s_lbl_fc_desc[i] = __label(page, "-", &lv_font_cjk_16, UI_COL_TEXT_HI);
-        lv_obj_set_pos(s_lbl_fc_desc[i], x, 222);
-        lv_obj_set_width(s_lbl_fc_desc[i], 100);
-        lv_label_set_long_mode(s_lbl_fc_desc[i], LV_LABEL_LONG_DOT);
-        lv_obj_set_style_text_align(s_lbl_fc_desc[i], LV_TEXT_ALIGN_CENTER, 0);
+        s_lbl_fc[i] = __label(c, "-", UI_FONT_BODY, UI_COL_TEXT_MID);
+        s_lbl_fc_desc[i] = __label(c, "-", UI_FONT_BODY, UI_COL_TEXT_HI);
 
-        s_lbl_fc_hi[i] = __label(page, "-", &lv_font_cjk_16, UI_COL_WARN);
-        lv_obj_set_pos(s_lbl_fc_hi[i], x, 244);
-        lv_obj_set_width(s_lbl_fc_hi[i], 50);
-        lv_label_set_long_mode(s_lbl_fc_hi[i], LV_LABEL_LONG_DOT);
-        lv_obj_set_style_text_align(s_lbl_fc_hi[i], LV_TEXT_ALIGN_CENTER, 0);
-
-        s_lbl_fc_lo[i] = __label(page, "-", &lv_font_cjk_16, UI_COL_ACCENT);
-        lv_obj_set_pos(s_lbl_fc_lo[i], x + 50, 244);
-        lv_obj_set_width(s_lbl_fc_lo[i], 50);
-        lv_label_set_long_mode(s_lbl_fc_lo[i], LV_LABEL_LONG_DOT);
-        lv_obj_set_style_text_align(s_lbl_fc_lo[i], LV_TEXT_ALIGN_CENTER, 0);
+        /* 高 / 低各占一行（四行方案），自然宽度不再折行 */
+        s_lbl_fc_hi[i] = __label(c, "-", UI_FONT_BODY, UI_COL_WARN);
+        s_lbl_fc_lo[i] = __label(c, "-", UI_FONT_BODY, UI_COL_ACCENT);
     }
 
-    /* 状态行：页底（波 2b：y 388→380、x 12→8，对齐他页底部行口径） */
-    s_lbl_status = __label(page, "等待数据…", &lv_font_cjk_16, UI_COL_TEXT_LO);
-    lv_obj_set_pos(s_lbl_status, 8, 380);
-    lv_obj_set_width(s_lbl_status, 304);
-    lv_label_set_long_mode(s_lbl_status, LV_LABEL_LONG_DOT);
+    /* 弹性留白：把提醒和状态行推到页面底部 */
+    lv_obj_t *fill = lv_obj_create(col);
+
+    lv_obj_remove_style_all(fill);
+    lv_obj_set_size(fill, lv_pct(100), 0);
+    lv_obj_set_flex_grow(fill, 1);
 
     /* 人话建议行（床头闭环）：简报下方一句出门提示（雨雪带伞/温度穿衣，
-     * WARN 黄显眼但不刺眼）；夜间 DIM 态与天气行同降 60% 透明度 */
-    s_lbl_advice = __label(page, "", &lv_font_cjk_16, UI_COL_WARN);
-    lv_obj_set_pos(s_lbl_advice, 8, 278);
-    lv_obj_set_width(s_lbl_advice, 304);
-    lv_label_set_long_mode(s_lbl_advice, LV_LABEL_LONG_DOT);
+     * WARN 黄显眼但不刺眼）；无建议时为空串 */
+    s_lbl_advice = __label(col, "", UI_FONT_BODY, UI_COL_WARN);
+    lv_obj_set_width(s_lbl_advice, lv_pct(100));
+
+    /* 状态行：页底 */
+    s_lbl_status = __label(col, "等待数据…", UI_FONT_BODY, UI_COL_TEXT_LO);
+    lv_obj_set_width(s_lbl_status, lv_pct(100));
 
     /* 数据客户端：幂等，首次调用创建常驻线程（只建线程/锁，不碰 LVGL 对象） */
     weather_client_init();

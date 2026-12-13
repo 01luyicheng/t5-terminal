@@ -360,6 +360,114 @@ static void cmd_t5_info(int argc, char *argv[])
 }
 
 /***********************************************************
+***********************cmd: t5_tree**************************
+* 把界面对象树连同实际坐标打出来。排布局用：哪个控件占了哪块地方一目了然，
+* 不用靠截图量像素。每行 = 缩进 + 类名 + [x1,y1 x2,y2 宽x高] + 标签文本。
+* 可选参数：最大深度（默认 9）。隐藏的子树不往下走。
+***********************************************************/
+
+/* LVGL 9.1 没有公开"取类名"的接口：按本固件用到的几种控件对号入座，
+ * 其余一律当容器显示 */
+static const char *t5_cls_name(lv_obj_t *obj)
+{
+    static const struct {
+        const lv_obj_class_t *cls;
+        const char *name;
+    } tbl[] = {
+        {&lv_label_class, "label"},
+        {&lv_button_class, "button"},
+        {&lv_textarea_class, "textarea"},
+        {&lv_canvas_class, "canvas"},
+        {&lv_slider_class, "slider"},
+        {&lv_bar_class, "bar"},
+    };
+
+    for (size_t i = 0; i < sizeof(tbl) / sizeof(tbl[0]); i++) {
+        if (lv_obj_check_type(obj, tbl[i].cls)) {
+            return tbl[i].name;
+        }
+    }
+    return lv_obj_check_type(obj, &lv_obj_class) ? "obj" : "widget";
+}
+
+/* 递归遍历。缓冲区必须是 static：控制台线程栈很小，第一版把 200 字节的行缓冲放在
+ * 栈上，嵌套到第 7 层就把栈撑爆、整机重启。命令是串行执行的，静态缓冲没有重入问题 */
+static char s_tree_line[200];
+static char s_tree_ind[24];
+static char s_tree_txt[32];
+
+static void t5_tree_walk(lv_obj_t *obj, int depth, int max_depth)
+{
+    char *line = s_tree_line;
+    char *ind = s_tree_ind;
+    int pad = (depth * 2 < 22) ? (depth * 2) : 22;
+    lv_area_t a;
+    const char *cls = t5_cls_name(obj);
+
+    memset(ind, ' ', (size_t)pad);
+    ind[pad] = '\0';
+    lv_obj_get_coords(obj, &a);
+    snprintf(line, sizeof(s_tree_line), "%s%s%s [%d,%d %d,%d %dx%d]", ind, (NULL != cls) ? cls : "?",
+             lv_obj_has_flag(obj, LV_OBJ_FLAG_HIDDEN) ? "(hidden)" : "", (int)a.x1, (int)a.y1,
+             (int)a.x2, (int)a.y2, (int)(a.x2 - a.x1 + 1), (int)(a.y2 - a.y1 + 1));
+
+    if (lv_obj_check_type(obj, &lv_label_class)) {
+        const char *txt = lv_label_get_text(obj);
+        size_t n = 0;
+
+        /* 文本最多带 28 字节，且不截断在多字节字符中间 */
+        while (NULL != txt && txt[n] != '\0' && n < 28) {
+            n++;
+        }
+        if (NULL != txt && n > 0) {
+            char *buf = s_tree_txt;
+            size_t k = n;
+
+            while (k > 0 && (txt[k] & 0xC0) == 0x80) {
+                k--;
+            }
+            memcpy(buf, txt, k);
+            buf[k] = '\0';
+            if (buf[0] != '\0') {
+                strcat(line, " \"");
+                strcat(line, buf);
+                strcat(line, "\"");
+            }
+        }
+    }
+    strcat(line, "\r\n");
+    t5_out_str(line);
+
+    if (depth >= max_depth || lv_obj_has_flag(obj, LV_OBJ_FLAG_HIDDEN)) {
+        return;
+    }
+    int n_child = lv_obj_get_child_count(obj);
+
+    for (int i = 0; i < n_child; i++) {
+        t5_tree_walk(lv_obj_get_child(obj, (int32_t)i), depth + 1, max_depth);
+    }
+}
+
+static void cmd_t5_tree(int argc, char *argv[])
+{
+    int max_depth = 9;
+
+    if (argc > 1 && NULL != argv[1]) {
+        max_depth = 0;
+        for (const char *p = argv[1]; *p >= '0' && *p <= '9'; p++) {
+            max_depth = max_depth * 10 + (*p - '0');
+        }
+        if (max_depth <= 0 || max_depth > 12) {
+            max_depth = 9;
+        }
+    }
+
+    lv_vendor_disp_lock();
+    t5_tree_walk(lv_screen_active(), 0, max_depth);
+    lv_vendor_disp_unlock();
+}
+
+/***********************************************************
 ***********************cmd: t5_shot*************************
 ***********************************************************/
 
@@ -560,6 +668,11 @@ static const cli_cmd_t s_t5_cmds[] = {
         .name = "t5_info",
         .help = "t5_info: uptime, free mem, current app/page",
         .func = cmd_t5_info,
+    },
+    {
+        .name = "t5_tree",
+        .help = "t5_tree [max_depth]: dump widget tree with coords",
+        .func = cmd_t5_tree,
     },
 };
 
