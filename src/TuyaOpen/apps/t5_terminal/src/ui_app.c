@@ -306,19 +306,19 @@ static void build_kitchen(lv_obj_t *page)
  * 全回收）——mem_estimate_kb 按 UI + 常驻块峰值估（wave2b/wave3/wave3b
  * INTEGRATION §4 口径）。destroy 四件套由 wip 提供幂等实现。 */
 static const ui_app_desc_t s_apps[UI_APP_ID_COUNT] = {
-    [UI_APP_ID_CLOCK]    = {"时钟", UI_PAGE_CLOCK,    APP_FLAGS_RESIDENT, 0,
+    [UI_APP_ID_CLOCK]    = {"首页", UI_PAGE_CLOCK,    APP_FLAGS_RESIDENT, 0,
                             build_clock,    ui_weather_on_show,  ui_weather_on_hide, NULL},
     [UI_APP_ID_MEDIA]    = {"相机", -1,               APP_FLAGS_RESIDENT, 0,
                             build_media,    ui_media_on_show,    ui_media_on_hide,   NULL},
     [UI_APP_ID_FILES]    = {"文件", -1,               APP_FLAGS_RESIDENT, 0,
                             build_files,    ui_files_on_show,    NULL,               NULL},
-    [UI_APP_ID_TERM]     = {"终端", UI_PAGE_TERM,     APP_FLAGS_RESIDENT, 0,
+    [UI_APP_ID_TERM]     = {"SSH 终端", -1,           APP_FLAGS_RESIDENT, 0,
                             build_term,     ui_term_on_show,     ui_term_on_hide,    NULL},
-    [UI_APP_ID_VNC]      = {"远程", UI_PAGE_VNC,      APP_FLAGS_RESIDENT, 0,
+    [UI_APP_ID_VNC]      = {"VNC 远程", -1,            APP_FLAGS_RESIDENT, 0,
                             build_vnc,      ui_vnc_on_show,      ui_vnc_on_hide,     NULL},
     [UI_APP_ID_LAUNCHER] = {"应用", UI_PAGE_LAUNCHER, APP_FLAGS_RESIDENT, 0,
                             build_launcher, NULL,                NULL,               NULL},
-    [UI_APP_ID_SETTINGS] = {"配置", UI_PAGE_SETTINGS, APP_FLAGS_RESIDENT, 0,
+    [UI_APP_ID_SETTINGS] = {"设置", UI_PAGE_SETTINGS, APP_FLAGS_RESIDENT, 0,
                             build_settings, ui_settings_on_show, ui_settings_on_hide, NULL},
     [UI_APP_ID_DL]       = {"下载", -1,               APP_FLAGS_ON_DEMAND, 40,
                             build_dl,       ui_dl_on_show,       ui_dl_on_hide,      ui_dl_destroy},
@@ -337,16 +337,14 @@ static const ui_app_desc_t s_apps[UI_APP_ID_COUNT] = {
 };
 
 /* 编译期锁定两套索引的取值布局（M1 教训：值错位只有运行时断言才发现）：
- * tab 序 0..4 = 时钟/终端/远程/应用/配置；媒体/文件插在 CLOCK 与 TERM 之间，
- * 故 TERM 之后的 tab 应用 id = tab 索引 + 2。结构映射（每个 tab 恰有一个归属
- * 应用、顺序与标签栏一致）在 P8 自测段做运行时断言。 */
-typedef char __ui_page_cnt_check[(UI_PAGE_COUNT == 5) ? 1 : -1];
+ * tab 序 0..2 = 首页/应用/设置；只有这 3 个应用占 tab，其余（相机/文件/SSH/
+ * VNC 常驻，下载等按需）都从启动器进入。结构映射（每个 tab 恰有一个归属应用、
+ * 顺序与标签栏一致）在 P8 自测段做运行时断言。 */
+typedef char __ui_page_cnt_check[(UI_PAGE_COUNT == 3) ? 1 : -1];
 typedef char __ui_app_cnt_check[(UI_APP_ID_COUNT == 14) ? 1 : -1];
 typedef char __ui_tab_clock_check[(UI_PAGE_CLOCK == 0) ? 1 : -1];
-typedef char __ui_tab_term_check[(UI_PAGE_TERM == 1) ? 1 : -1];
-typedef char __ui_tab_vnc_check[(UI_PAGE_VNC == 2) ? 1 : -1];
-typedef char __ui_tab_lch_check[(UI_PAGE_LAUNCHER == 3) ? 1 : -1];
-typedef char __ui_tab_set_check[(UI_PAGE_SETTINGS == 4) ? 1 : -1];
+typedef char __ui_tab_lch_check[(UI_PAGE_LAUNCHER == 1) ? 1 : -1];
+typedef char __ui_tab_set_check[(UI_PAGE_SETTINGS == 2) ? 1 : -1];
 typedef char __ui_app_clock_check[(UI_APP_ID_CLOCK == 0) ? 1 : -1];
 typedef char __ui_app_media_check[(UI_APP_ID_MEDIA == 1) ? 1 : -1];
 typedef char __ui_app_files_check[(UI_APP_ID_FILES == 2) ? 1 : -1];
@@ -665,17 +663,18 @@ void ui_app_create(void)
 
         /* tab 钮高 = TAB_H - 8 = 32：标签栏总高 40（状态栏 28 + 标签栏 40 的
          * 全局框架尺寸），M2 存量布局，触控高度豁免（波 2c 审查口径） */
-        lv_obj_set_height(btn, TAB_H - 8);
+        lv_obj_set_height(btn, TAB_H - 6);
         lv_obj_set_width(btn, 0);
         lv_obj_set_flex_grow(btn, 1);
-        lv_obj_set_style_radius(btn, 6, 0);
+        lv_obj_set_style_radius(btn, UI_RADIUS, 0);
         lv_obj_set_style_pad_all(btn, 0, 0);
         lv_obj_set_style_border_width(btn, 0, 0);
         lv_obj_set_style_shadow_width(btn, 0, 0);
         lv_obj_add_event_cb(btn, tab_cb, LV_EVENT_CLICKED, (void *)(intptr_t)t);
 
         s_tabs[t] = btn;
-        s_tab_labels[t] = label_new(btn, (app >= 0) ? s_apps[app].name : "?", &lv_font_cjk_16,
+        /* 标签用 24px 标题字体：三个入口一眼分清，也和页面里的 16px 正文拉开层级 */
+        s_tab_labels[t] = label_new(btn, (app >= 0) ? s_apps[app].name : "?", UI_FONT_TITLE,
                                     UI_COL_TEXT_MID);
         lv_obj_center(s_tab_labels[t]);
     }

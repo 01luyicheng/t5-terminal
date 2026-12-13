@@ -39,18 +39,14 @@
 extern "C" {
 #endif
 
-/* ---------------- tab 索引（5 个固定标签栏，数值 = 标签栏从左到右位置） ----------------
- * M2 起 UI_PAGE_* 表示"tab 索引"而不再是"应用 id"。旧 6 值枚举
- * （首页/媒体/文件/终端/远程/配置）已废弃；soak_app.c 的 NOCARD 巡检与
- * ui_selftest 的页面段已同步改为 5 tab 新语义（轮切 0..4）。
- * 媒体/文件不再有 tab，只能经启动器进入（ui_app_launch）。 */
-
+/* ---------------- tab 索引（3 个固定标签栏，数值 = 标签栏从左到右位置） ----------------
+ * 顶栏只有 首页 / 应用 / 设置 三个入口。SSH、VNC 不再占标签：它们是启动器
+ * "远程"分组里的普通应用（注册表 legacy_page = -1，对象 RESIDENT 常驻在独立
+ * 容器，经 ui_app_launch 进入，与相机/文件同一条路）。 */
 #define UI_PAGE_CLOCK    0
-#define UI_PAGE_TERM     1
-#define UI_PAGE_VNC      2
-#define UI_PAGE_LAUNCHER 3
-#define UI_PAGE_SETTINGS 4
-#define UI_PAGE_COUNT    5
+#define UI_PAGE_LAUNCHER 1
+#define UI_PAGE_SETTINGS 2
+#define UI_PAGE_COUNT    3
 
 /* ---------------- 应用注册表 ---------------- */
 
@@ -63,13 +59,13 @@ extern "C" {
  * 入口在启动器"工具"/"生活"组格子。
  */
 typedef enum {
-    UI_APP_ID_CLOCK = 0,    /* tab 0 "时钟"（原 HOME 换壳，天气时钟） */
+    UI_APP_ID_CLOCK = 0,    /* tab 0 "首页"（天气时钟） */
     UI_APP_ID_MEDIA = 1,    /* 无 tab：启动器格子入口，RESIDENT 独立常驻容器 */
     UI_APP_ID_FILES = 2,    /* 无 tab：同上 */
-    UI_APP_ID_TERM = 3,     /* tab 1 "终端" */
-    UI_APP_ID_VNC = 4,      /* tab 2 "远程" */
-    UI_APP_ID_LAUNCHER = 5, /* tab 3 "应用" */
-    UI_APP_ID_SETTINGS = 6, /* tab 4 "配置" */
+    UI_APP_ID_TERM = 3,     /* 无 tab：启动器"远程"分组入口（SSH 终端） */
+    UI_APP_ID_VNC = 4,      /* 无 tab：启动器"远程"分组入口（VNC 远程） */
+    UI_APP_ID_LAUNCHER = 5, /* tab 1 "应用" */
+    UI_APP_ID_SETTINGS = 6, /* tab 2 "设置" */
     UI_APP_ID_DL = 7,       /* v0.10：下载（启动器"工具"组，ON_DEMAND） */
     UI_APP_ID_POMO = 8,     /* v0.10：番茄钟（启动器"生活"组，ON_DEMAND） */
     UI_APP_ID_MEMO = 9,     /* v0.11：语音备忘录（启动器"工具"组，ON_DEMAND） */

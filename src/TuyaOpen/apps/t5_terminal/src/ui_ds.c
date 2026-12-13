@@ -431,10 +431,15 @@ ui_ds_page_t *ui_ds_page_shell(lv_obj_t *parent, const ui_ds_page_cfg_t *cfg)
 
     pg->header = ds_deco(pg->root, 0, 0, 320, 40);
     if (NULL != cfg->title) {
-        /* 标题宽给到主操作槽左侧（无主操作槽时全宽），DOT 截断（header 子 0） */
-        int tw = (NULL != cfg->primary_text) ? 160 : 236;
+        /* 标题用 24px 标题字体；宽度给到右侧按钮之前（无主操作槽时到返回键之前），
+         * DOT 截断 */
+        int tw = (NULL != cfg->primary_text) ? 158 : 232;
+        lv_obj_t *title = ds_label(pg->header, 0, 0, 0, cfg->title, UI_COL_ACCENT);
 
-        ds_label(pg->header, 8, 12, tw, cfg->title, UI_COL_ACCENT);
+        lv_obj_set_style_text_font(title, UI_FONT_TITLE, 0);
+        lv_obj_set_pos(title, UI_PAD_PAGE, 5);
+        lv_obj_set_width(title, tw);
+        lv_label_set_long_mode(title, LV_LABEL_LONG_DOT);
     }
     if (NULL != cfg->primary_text) {
         pg->primary_btn = ui_ds_btn_at(pg->header, 178, 0, 64, cfg->primary_text,
@@ -1473,7 +1478,8 @@ lv_obj_t *ui_ds_cell(lv_obj_t *parent, const char *icon_sym, const char *name,
     lv_obj_t *icon = NULL;
     lv_obj_t *lbl = NULL;
 
-    lv_obj_set_size(cell, 100, 72);
+    /* 尺寸取全局令牌：启动器一行正好放 3 格（宽 = (320 - 2*12 - 2*10) / 3） */
+    lv_obj_set_size(cell, UI_CELL_W, UI_CELL_H);
     lv_obj_set_style_bg_color(cell, lv_color_hex(UI_COL_CARD), 0);
     lv_obj_set_style_bg_opa(cell, LV_OPA_COVER, 0);
     lv_obj_set_style_bg_color(cell, lv_color_hex(UI_COL_PRESSED), LV_STATE_PRESSED);
@@ -1493,15 +1499,15 @@ lv_obj_t *ui_ds_cell(lv_obj_t *parent, const char *icon_sym, const char *name,
     lv_label_set_text(icon, (NULL != icon_sym) ? icon_sym : "");
     lv_obj_set_style_text_font(icon, DS_FONT_ICON, 0);
     lv_obj_set_style_text_color(icon, lv_color_hex(UI_COL_ACCENT), 0);
-    lv_obj_align(icon, LV_ALIGN_TOP_MID, 0, 10);
+    lv_obj_align(icon, LV_ALIGN_TOP_MID, 0, 14);
     lv_obj_remove_flag(icon, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_user_data(icon, (void *)extra_cb); /* extra_cb 寄存（见 cell_event_cb） */
 
     lbl = lv_label_create(cell);
     lv_label_set_text(lbl, (NULL != name) ? name : "");
-    lv_obj_set_style_text_font(lbl, &lv_font_cjk_16, 0);
+    lv_obj_set_style_text_font(lbl, UI_FONT_BODY, 0);
     lv_obj_set_style_text_color(lbl, lv_color_hex(UI_COL_TEXT_HI), 0);
-    lv_obj_align(lbl, LV_ALIGN_BOTTOM_MID, 0, -8);
+    lv_obj_align(lbl, LV_ALIGN_BOTTOM_MID, 0, -12);
     lv_obj_remove_flag(lbl, LV_OBJ_FLAG_CLICKABLE);
     (void)ui_ds_text_ok(name);
 

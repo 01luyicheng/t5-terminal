@@ -56,8 +56,7 @@ extern unsigned int uxTaskGetStackHighWaterMark(void *xTask);
 /* 页名顺序 = M2 的 5 个固定 tab（ui_app.c 标签栏顺序）：时钟/终端/远程/应用/配置。
  * 媒体/文件不再是 tab（启动器入口），NOCARD 巡检不再覆盖；它们的容器仍 RESIDENT
  * 常驻，真机回归走启动器手动进入（见 M2 回归清单）。 */
-static const char *const s_nocard_pages[UI_PAGE_COUNT] = {"时钟", "终端", "远程",
-                                                          "应用", "配置"};
+static const char *const s_nocard_pages[UI_PAGE_COUNT] = {"首页", "应用", "设置"};
 #endif
 
 static THREAD_HANDLE s_thread = NULL;

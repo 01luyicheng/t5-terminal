@@ -59,10 +59,8 @@
 
 /* ---------- 视觉参数（格子样式/色值在 ui_ds_cell 组件内定；布局尺寸留本文件） ---------- */
 
-#define LCH_PAD_SIDE 4 /* 左右留白：320-8=312 内可横排 3 格（300+2x6 gap） */
-#define LCH_PAD_TOP  8
-#define LCH_GAP_COL  6
-#define LCH_GAP_ROW  8
+/* 布局全部走全局令牌（ui_theme.h）：页边距 UI_PAD_PAGE、格子 UI_CELL_W x UI_CELL_H、
+ * 格间距 UI_CELL_GAP——一行正好 3 格。这里不再定义自己的留白数值。 */
 
 /* ---------- 分组/格子静态表 ---------- */
 
@@ -105,9 +103,18 @@ static const lch_cell_t k_life_cells[] = {
     {LV_SYMBOL_VOLUME_MID, "睡眠盒", UI_APP_ID_SLEEP},
 };
 
+/* "远程"组：SSH 终端 / VNC 远程。它们原来是两个一级标签，和日常应用抢顶栏；
+ * 现在是普通应用，从这里进。图标取 montserrat_24 实际编入的字形：
+ * 0xF11C 键盘（敲命令）/ 0xF06E 眼睛（看远端屏幕） */
+static const lch_cell_t k_remote_cells[] = {
+    {LV_SYMBOL_KEYBOARD, "SSH 终端", UI_APP_ID_TERM},
+    {LV_SYMBOL_EYE_OPEN, "VNC 远程", UI_APP_ID_VNC},
+};
+
 static const lch_group_t k_groups[] = {
     {"工具", k_tool_cells, (int)(sizeof(k_tool_cells) / sizeof(k_tool_cells[0]))},
     {"生活", k_life_cells, (int)(sizeof(k_life_cells) / sizeof(k_life_cells[0]))},
+    {"远程", k_remote_cells, (int)(sizeof(k_remote_cells) / sizeof(k_remote_cells[0]))},
 };
 
 #define LCH_GROUP_N (int)(sizeof(k_groups) / sizeof(k_groups[0]))
@@ -146,23 +153,29 @@ static void badge_timer_cb(lv_timer_t *t)
 
 static void group_create(lv_obj_t *scroll, const lch_group_t *g)
 {
-    lv_obj_t *title = lv_label_create(scroll);
+    /* 一组 = 一个透明竖向容器：组名（24px）+ 格子行。组内间距 UI_GAP，
+     * 组与组之间由外层列的行距拉开，层次一眼可分 */
+    lv_obj_t *box = lv_obj_create(scroll);
+
+    lv_obj_remove_style_all(box);
+    lv_obj_set_size(box, lv_pct(100), LV_SIZE_CONTENT);
+    lv_obj_set_style_pad_row(box, UI_GAP, 0);
+    lv_obj_set_flex_flow(box, LV_FLEX_FLOW_COLUMN);
+
+    lv_obj_t *title = lv_label_create(box);
 
     lv_label_set_text(title, g->title);
-    lv_obj_set_style_text_font(title, &lv_font_cjk_16, 0);
-    lv_obj_set_style_text_color(title, lv_color_hex(UI_COL_TEXT_LO), 0);
+    lv_obj_set_style_text_font(title, UI_FONT_TITLE, 0);
+    lv_obj_set_style_text_color(title, lv_color_hex(UI_COL_TEXT_HI), 0);
 
-    /* 格子行：flex row wrap，一行最多 3 格（312px 内），超出自动换行 */
-    lv_obj_t *row = lv_obj_create(scroll);
+    /* 格子行：flex row wrap，一行 3 格（格子尺寸取全局令牌），超出自动换行 */
+    lv_obj_t *row = lv_obj_create(box);
 
+    lv_obj_remove_style_all(row);
     lv_obj_set_size(row, lv_pct(100), LV_SIZE_CONTENT);
-    lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_border_width(row, 0, 0);
-    lv_obj_set_style_pad_all(row, 0, 0);
-    lv_obj_set_style_pad_column(row, LCH_GAP_COL, 0);
-    lv_obj_set_style_pad_row(row, LCH_GAP_ROW, 0);
+    lv_obj_set_style_pad_column(row, UI_CELL_GAP, 0);
+    lv_obj_set_style_pad_row(row, UI_CELL_GAP, 0);
     lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW_WRAP);
-    lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
 
     for (int i = 0; i < g->cell_n; i++) {
         /* M3.4：格子建 ui_ds_cell（100x72/样式/按下态/点击默认导航组件内定；
@@ -191,11 +204,11 @@ lv_obj_t *ui_launcher_create(lv_obj_t *parent)
     lv_obj_set_style_bg_opa(scroll, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(scroll, 0, 0);
     lv_obj_set_style_radius(scroll, 0, 0);
-    lv_obj_set_style_pad_left(scroll, LCH_PAD_SIDE, 0);
-    lv_obj_set_style_pad_right(scroll, LCH_PAD_SIDE, 0);
-    lv_obj_set_style_pad_top(scroll, LCH_PAD_TOP, 0);
-    lv_obj_set_style_pad_bottom(scroll, LCH_PAD_TOP, 0);
-    lv_obj_set_style_pad_row(scroll, 10, 0); /* 分组间距 */
+    lv_obj_set_style_pad_left(scroll, UI_PAD_PAGE, 0);
+    lv_obj_set_style_pad_right(scroll, UI_PAD_PAGE, 0);
+    lv_obj_set_style_pad_top(scroll, UI_PAD_BLOCK, 0);
+    lv_obj_set_style_pad_bottom(scroll, UI_PAD_BLOCK, 0);
+    lv_obj_set_style_pad_row(scroll, UI_PAD_BLOCK + 4, 0); /* 分组间距 */
     lv_obj_set_flex_flow(scroll, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_scrollbar_mode(scroll, LV_SCROLLBAR_MODE_AUTO);
 
