@@ -1,16 +1,19 @@
 /**
  * @file ui_settings.c
- * @brief P4 SET 页：Wi-Fi / SSH 字段 + AUTH 开关 + SAVE/WIFI/SSH/RESET KEY
+ * @brief SET 页（r3）：中心页分组导航 + 5 个子页（Wi-Fi/SSH/网关/显示/关于）
  *
  * SSH 配置除写入 KV（host\nport\nuser\npass\nuse_key）外，还供 TERM 页
  * 通过 ui_settings_apply_cfg() 取用，避免 TERM 重复解析。
  *
- * 布局（P0-5 修复，P1-3 复查 36 调整）：内容区实际 412 高（480 - 状态栏 28 -
- * 标签栏 40），页可滚动（仅竖向 + 显式样式可见滚动条）。ui_settings_create
- * 用游标 y 按分组累加排布：状态 / 6 个输入行 / 动作行（保存/Wi-Fi/SSH/忘记）/
- * 网关组 / 铃声音量全部压在 0..410 首屏可见；亮度/免息屏、认证/息屏/重置密钥、
- * 跳转行、提示行随页滚动可达（总内容高 554，行程 142）。复核 19 指出的两处
- * 叠压（网关可用行压令牌框、铃声行压亮度滑条）由游标累加自然消除。
+ * 布局（r3 中心页 + 子页）：页不再是一张长滚动页。中心页（hub，320x412）=
+ * 标题"设置" + 两组 ui_ds_nav_row 卡片（Wi-Fi/SSH 连接/服务网关/AI 助手/蓝牙、
+ * 显示与声音/关于，每行"名称……状态 >"）+ 底部操作结果行；5 个子页
+ * （Wi-Fi/SSH 连接/服务网关/显示与声音/关于）= ui_ds_page_shell 骨架
+ * （返回键 → sub_close），body 为竖向弹性列，初始隐藏。控件仍只在
+ * ui_settings_create 里创建一次，子页切换只做挪容器/显隐（sub_open/sub_close）。
+ * 键盘避让：SSH 密码行在键盘顶（屏幕 y=284）之下，聚焦时 ta_focus_cb 沿
+ * 祖先找可滚动的 body 滚动让位。500ms 定时器同时刷新中心页行值
+ * （hub_refresh，文本没变不重绘）。
  */
 
 #include "ui_settings.h"
@@ -20,10 +23,13 @@
 #include "ui_power.h"
 #include "ui_chat.h"
 #include "ui_bt.h"
+#include "bt_app.h"   /* r3：中心页蓝牙行状态（bt_app_enabled） */
+#include "llm_client.h" /* r3：中心页 AI 行状态（llm_has_key） */
 #include "ui_wifi.h"
 #include "gateway_client.h"
 #include "net_app.h"
 #include "key_app.h"
+#include "fs_app.h" /* r3：关于页存储空间（fs_app_space 总量/可用） */
 #include "cfg_store.h" /* 阶段2-B：SSH 凭据 / 网关 token 的读写唯一入口 */
 #include "ui_theme.h" /* 波 1：设计令牌（内存信息行由状态栏迁入本页） */
 #include "ui_ds.h"    /* 阶段3-B：标签/文本框/按钮统一走 ui_ds 工厂 */
@@ -34,11 +40,15 @@
 #include <string.h>
 
 #define SET_W         320
-#define SET_ROW_H     28  /* 输入行高（含行距），波 2b：36→28 */
-#define SET_TA_H      28
-#define SET_LABEL_W   76
-#define SET_LINE_H    16  /* 只读状态/提示行高（cjk16 字高） */
-#define SET_BTN_STEP  42  /* 40 高触控行步进（UI_TOUCH_MIN + 2 行距），P0-5 游标式 */
+#define SET_HUB_H     412 /* 中心页高（480 - 状态栏 28 - 标签栏 40） */
+#define SET_CARD_W    296 /* 320 - 2*UI_PAD_PAGE */
+#define SET_NAV_H     UI_DS_NAV_H /* 中心页导航行高 48 */
+#define SET_FORM_H    48  /* 子页表单行高：左标签 + 右输入框（40 高） */
+#define SET_FLBL_W    88  /* 表单行左标签宽 */
+#define SET_TA_H      40  /* 输入框高（触控档） */
+/* 关于页版本号：与 app_default.config 的 CONFIG_PROJECT_VERSION 同步
+ * （构建产物名 t5_terminal_0.13.0 同源），工程无运行时可读版本宏 */
+#define SET_VERSION_STR "0.13.0"
 
 #define SSH_CFG_KV_KEY "ssh_cfg"
 #define SSH_CFG_KV_LEN 256
@@ -94,9 +104,37 @@ static lv_obj_t *s_gw_test_btn = NULL;
 static lv_obj_t *s_gw_test_lbl = NULL;
 static bool s_gw_testing = false;       /* 测连进行中（禁用按钮 + 轮询） */
 
+/* ---------- r3：中心页（hub）+ 子页（shell）导航结构 ----------
+ * 控件仍只建一次（ui_settings_create 内），改的是挂载容器与显隐：hub 常驻
+ * 分组列表；5 个子页 = ui_ds_page_shell 骨架（back=UI_DS_BACK_CB → sub_close）。
+ * 打开 = 隐 hub + 显子页 + msg 行挪到子页 body 底部；关闭逆向。 */
+typedef enum {
+    SET_SUB_WIFI = 0,
+    SET_SUB_SSH,
+    SET_SUB_GW,
+    SET_SUB_DISP,
+    SET_SUB_ABOUT,
+    SET_SUB_N
+} set_sub_e;
+
+#define SET_NAV_N 7 /* 中心页行数：5 + 2 */
+
+static lv_obj_t *s_hub = NULL;                  /* 中心页容器 320x412 */
+static lv_obj_t *s_nav_row[SET_NAV_N] = {0};    /* 中心页 7 行 */
+static char s_hub_txt[SET_NAV_N][24] = {{0}};   /* 行状态值缓存（没变不重绘） */
+static ui_ds_page_t *s_sub_pg[SET_SUB_N] = {0}; /* 子页 shell */
+static lv_obj_t *s_sub_body[SET_SUB_N] = {0};   /* 子页 body（flex 列） */
+static int s_sub_cur = -1;                      /* 当前子页，-1=中心页 */
+
+static lv_obj_t *s_about_ver_lbl = NULL; /* 关于页：版本 / 存储空间（只读） */
+static lv_obj_t *s_about_fs_lbl = NULL;
+
 /* 前向声明（实现见网关事件段；status_refresh/定时器先于其定义使用） */
 static void gw_avail_refresh(void);
 static void gw_test_poll(void);
+static void sub_close(void); /* 子页返回（ui_ds_page_shell cfg.on_back） */
+static void hub_refresh(void); /* 中心页行状态（status_timer_cb 先于定义使用） */
+static void kbd_pad_apply(bool on); /* C2：键盘态 body 底部内边距（sub_close 先于定义使用） */
 
 /* ---------- 工具 ---------- */
 
@@ -121,7 +159,14 @@ static lv_obj_t *ta_new(lv_obj_t *parent, int x, int y, int w, int h)
 {
     lv_obj_t *ta = ui_ds_textfield(NULL, parent, x, y, w, h, NULL, 0, false);
 
-    lv_obj_set_style_pad_all(ta, 4, 0); /* 保持迁移前窄行文本内边距 */
+    /* one_line 模式会把高度改成内容高（LV_SIZE_CONTENT，真机实测 30）：
+     * 重设回调用方高度（r3 表单输入框统一 40 触控档）；上下 pad 取
+     * (40-行高20-上下边框2)/2=9，单行文本在 40 高框内垂直居中 */
+    lv_obj_set_height(ta, h);
+    lv_obj_set_style_pad_top(ta, 9, 0);
+    lv_obj_set_style_pad_bottom(ta, 9, 0);
+    lv_obj_set_style_pad_left(ta, 4, 0);
+    lv_obj_set_style_pad_right(ta, 4, 0);
     return ta;
 }
 
@@ -208,6 +253,75 @@ static void confirm_show(const char *text, const char *ok_text, void (*on_ok)(vo
     s_confirm_ok_fn = on_ok;
 }
 
+/* ---------- r3b D8：SSH 公钥全文查看面板（仿 confirm_show：遮罩 + 面板） ---------- */
+
+static lv_obj_t *s_key_panel = NULL; /* scrim 根；删除即整组回收 */
+
+static void key_view_close(void)
+{
+    if (NULL != s_key_panel) {
+        lv_obj_del(s_key_panel);
+        s_key_panel = NULL;
+    }
+}
+
+static void key_view_close_cb(lv_event_t *e)
+{
+    (void)e;
+    key_view_close();
+}
+
+/* 点公钥行弹出全文：正文超一屏时面板可竖向滚动，保证最后一行可见 */
+static void key_view_cb(lv_event_t *e)
+{
+    lv_obj_t *scrim = NULL;
+    lv_obj_t *panel = NULL;
+    lv_obj_t *lbl = NULL;
+    const char *pub = key_app_pubkey_line();
+
+    (void)e;
+    key_view_close(); /* 幂等 */
+
+    scrim = lv_obj_create(lv_screen_active());
+    lv_obj_remove_style_all(scrim);
+    lv_obj_set_pos(scrim, 0, 0);
+    lv_obj_set_size(scrim, 320, 480);
+    lv_obj_set_style_bg_color(scrim, lv_color_hex(UI_COL_MODAL_SCRIM), 0);
+    lv_obj_set_style_bg_opa(scrim, UI_MODAL_SCRIM_OPA, 0);
+    lv_obj_add_flag(scrim, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(scrim, key_view_close_cb, LV_EVENT_CLICKED, NULL);
+
+    panel = lv_obj_create(scrim);
+    lv_obj_set_pos(panel, 10, 80);
+    lv_obj_set_size(panel, UI_MODAL_PANEL_W, 320);
+    lv_obj_set_style_bg_color(panel, lv_color_hex(UI_COL_PANEL), 0);
+    lv_obj_set_style_radius(panel, UI_RADIUS_MODAL, 0);
+    lv_obj_set_style_border_color(panel, lv_color_hex(UI_COL_BORDER), 0);
+    lv_obj_set_style_border_width(panel, 1, 0);
+    /* R4：默认主题自带 pad（约 13px）+ 可滚动，把正文顶出面板右缘（实测
+     * [36..311] 比面板右边 310 还宽 1px）并触发滚动条。pad 归一 12、关滚动。
+     * LVGL 子件 pos 相对 content 区原点（面板 + 边框 1 + pad 12 = +13），
+     * pos 按"面板内目标坐标 - 13"反算：标题/正文/关闭落到面板内 (13,13)/
+     * (12,44)/(16,272)，正文 x 23..298（左右各留 12px），不再出滚动条 */
+    lv_obj_set_style_pad_all(panel, 12, 0);
+    lv_obj_remove_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
+
+    lbl = label_new(panel, "SSH 公钥", UI_COL_TEXT_HI);
+    lv_obj_set_pos(lbl, 0, 0);
+
+    /* 正文标签高度自适应（LV_SIZE_CONTENT），宽度 = 面板宽 - 24 */
+    lbl = label_new(panel, (NULL != pub) ? pub : "", UI_COL_TEXT_MID);
+    lv_obj_set_pos(lbl, 0, 31);
+    lv_obj_set_width(lbl, UI_MODAL_PANEL_W - 24);
+    lv_label_set_long_mode(lbl, LV_LABEL_LONG_WRAP);
+
+    btn_new(panel, 3, 259, UI_MODAL_PANEL_W - 32, UI_MODAL_BTN_H, "关闭", UI_DS_BTN_PRIMARY,
+            key_view_close_cb);
+
+    lv_obj_move_foreground(scrim);
+    s_key_panel = scrim;
+}
+
 /* 取文本框内容，并把换行替换成空格（KV 用 '\n' 分隔字段） */
 static void text_copy(char *dst, size_t dst_len, lv_obj_t *ta)
 {
@@ -226,6 +340,19 @@ static void text_copy(char *dst, size_t dst_len, lv_obj_t *ta)
     dst[i] = '\0';
 }
 
+static void msg_clear(void); /* R3：前向声明（msg_timer_cb 先于其定义使用） */
+
+static lv_timer_t *s_msg_timer = NULL; /* R3：提示行自动消失的一次性定时器 */
+
+/* R3：3.5s 到点清提示行；repeat_count=1，触发后 LVGL 已自删定时器，指针置空
+ * 防悬垂。定时器随 RESIDENT 页常驻，无需额外清理 */
+static void msg_timer_cb(lv_timer_t *t)
+{
+    (void)t;
+    s_msg_timer = NULL;
+    msg_clear();
+}
+
 static void msg_set(const char *text, uint32_t color)
 {
     if (NULL == s_msg_lbl) {
@@ -233,6 +360,23 @@ static void msg_set(const char *text, uint32_t color)
     }
     lv_label_set_text(s_msg_lbl, text);
     lv_obj_set_style_text_color(s_msg_lbl, lv_color_hex(color), 0);
+    lv_obj_remove_flag(s_msg_lbl, LV_OBJ_FLAG_HIDDEN);
+    if (NULL != s_msg_timer) {
+        lv_timer_reset(s_msg_timer); /* R3：连续提示重新计时 */
+    } else {
+        s_msg_timer = lv_timer_create(msg_timer_cb, 3500, NULL);
+        lv_timer_set_repeat_count(s_msg_timer, 1);
+    }
+}
+
+/* B1：提示行默认隐藏，只在操作有结果时由 msg_set 点亮；进/退子页清残留 */
+static void msg_clear(void)
+{
+    if (NULL == s_msg_lbl) {
+        return;
+    }
+    lv_label_set_text(s_msg_lbl, "");
+    lv_obj_add_flag(s_msg_lbl, LV_OBJ_FLAG_HIDDEN);
 }
 
 /* ---------- 配置 ---------- */
@@ -290,7 +434,7 @@ void ui_settings_set_target(const SSH_CFG_T *cfg)
 
     s_use_key = cfg->use_key;
     if (NULL != s_auth_lbl) {
-        lv_label_set_text(s_auth_lbl, s_use_key ? "认证：公钥" : "认证：密码");
+        lv_label_set_text(s_auth_lbl, s_use_key ? "公钥认证" : "密码认证");
     }
     if (NULL != s_auth_btn) {
         ui_ds_btn_set_style(s_auth_btn, s_use_key ? UI_DS_BTN_PRIMARY : UI_DS_BTN_SECONDARY);
@@ -361,7 +505,7 @@ static void load_ssh_cfg(void)
 
     /* use_key */
     s_use_key = (atoi(p) != 0);
-    lv_label_set_text(s_auth_lbl, s_use_key ? "认证：公钥" : "认证：密码");
+    lv_label_set_text(s_auth_lbl, s_use_key ? "公钥认证" : "密码认证");
     ui_ds_btn_set_style(s_auth_btn, s_use_key ? UI_DS_BTN_PRIMARY : UI_DS_BTN_SECONDARY);
 }
 
@@ -407,7 +551,6 @@ static void status_refresh(void)
 {
     NET_APP_STATE_E st = net_app_state();
     const char *ip = net_app_ip();
-    const char *ssid = net_app_ssid();
     const char *pub = key_app_pubkey_line();
     char buf[120];
     uint32_t color = UI_COL_TEXT_MID;
@@ -424,14 +567,11 @@ static void status_refresh(void)
         return;
     }
 
-    if (NULL == ip || '\0' == ip[0]) {
-        ip = "-";
-    }
-    if (NULL != ssid && '\0' != ssid[0]) {
-        snprintf(buf, sizeof(buf), "Wi-Fi：%s %s (%s)", ui_text_net_state(net_app_state_text()), ip,
-                 ssid);
+    /* r3b D5：状态词 + IP（SSID 就在上方输入框里不再重复；IP 为空只显示状态词） */
+    if (NULL != ip && '\0' != ip[0]) {
+        snprintf(buf, sizeof(buf), "%s %s", ui_text_net_state(net_app_state_text()), ip);
     } else {
-        snprintf(buf, sizeof(buf), "Wi-Fi：%s %s", ui_text_net_state(net_app_state_text()), ip);
+        snprintf(buf, sizeof(buf), "%s", ui_text_net_state(net_app_state_text()));
     }
     /* 阶段3-B：原 ui_text_fit(...,&lv_font_cjk_16,300) 需直引字体（ds_lint C4）。
      * 标签本身已 LV_LABEL_LONG_DOT（宽 314），像素级预截断交由 DOT 兜底，
@@ -439,14 +579,14 @@ static void status_refresh(void)
     status_set_text(s_wifi_lbl, buf, s_wifi_txt, sizeof(s_wifi_txt));
     lv_obj_set_style_text_color(s_wifi_lbl, lv_color_hex(color), 0);
 
+    /* r3b D8：公钥全文移入点击弹出的信息面板，行内只放入口文案 */
     if (NULL == pub || '\0' == pub[0]) {
-        snprintf(buf, sizeof(buf), "密钥：未就绪");
+        status_set_text(s_key_lbl, "公钥：未就绪", s_key_txt, sizeof(s_key_txt));
         color = UI_COL_TEXT_MID;
     } else {
-        snprintf(buf, sizeof(buf), "密钥：%.28s", pub);
+        status_set_text(s_key_lbl, "公钥（点击查看）", s_key_txt, sizeof(s_key_txt));
         color = UI_COL_ACCENT;
     }
-    status_set_text(s_key_lbl, buf, s_key_txt, sizeof(s_key_txt));
     lv_obj_set_style_text_color(s_key_lbl, lv_color_hex(color), 0);
 
     /* 波 1：内存只读行（原状态栏右侧迁入）。格式沿用状态栏旧文案（字表已
@@ -454,7 +594,7 @@ static void status_refresh(void)
     if (NULL != s_mem_lbl) {
         /* SRAM 空闲按 k、PSRAM 空闲按 M：两个都按 k 时约 16 个字符，108px 宽
          * 的标签装不下，真机上整行被省略成"内…" */
-        snprintf(buf, sizeof(buf), "内存 %dk/%dM",
+        snprintf(buf, sizeof(buf), "%dk / %dM",
                  (int)(tal_system_get_free_heap_size() / 1024),
                  (int)(tal_psram_get_free_heap_size() / (1024 * 1024)));
         status_set_text(s_mem_lbl, buf, s_mem_txt, sizeof(s_mem_txt));
@@ -466,34 +606,193 @@ static void status_timer_cb(lv_timer_t *t)
 {
     (void)t;
     status_refresh();
+    hub_refresh();     /* r3：中心页行状态（hub 隐藏时只更新缓存/隐藏标签） */
     gw_test_poll();    /* v0.13：轮询网关测连结果（无进行中时轻量 no-op） */
+}
+
+/* ---------- r3：中心页行状态（文本没变不重绘，同 status_set_text 口径） ---------- */
+
+static void hub_set(int idx, const char *txt)
+{
+    if (0 == strcmp(s_hub_txt[idx], txt)) {
+        return; /* 文本没变：跳过（含 invalidate），静止页零重绘 */
+    }
+    snprintf(s_hub_txt[idx], sizeof(s_hub_txt[0]), "%s", txt);
+    ui_ds_nav_row_set_value(s_nav_row[idx], txt);
+}
+
+static void hub_refresh(void)
+{
+    char buf[64];
+    const char *host = (NULL != s_host_ta) ? lv_textarea_get_text(s_host_ta) : "";
+
+    hub_set(0, (NET_APP_ONLINE == net_app_state()) ? "已连接" : "未连接");
+    /* r3b D1：只显示主机地址（拼用户名会被截成 luyicheng@19...） */
+    hub_set(1, (NULL == host || '\0' == host[0]) ? "未设置" : host);
+    hub_set(2, gw_available() ? "已连接" : "未连接");
+    hub_set(3, llm_has_key() ? "已配置" : "未配置");
+    hub_set(4, bt_app_enabled() ? "开" : "关");
+    snprintf(buf, sizeof(buf), "亮度 %d%%", (int)ui_power_brightness());
+    hub_set(5, buf);
+    /* 行 6（关于）无状态 */
+}
+
+/* ---------- r3：子页显隐（中心页 ↔ 子页；控件与回调不动，只挪 msg 行） ---------- */
+
+static void sub_close(void)
+{
+    if (s_sub_cur < 0 || NULL == s_sub_pg[s_sub_cur]) {
+        return;
+    }
+    ui_kbd_unbind(); /* 子页输入框可能绑着键盘：回中心页前收起（同 on_hide 口径） */
+    kbd_pad_apply(false); /* C4：键盘态加大的底部内边距复原 + body 回顶 */
+    lv_obj_set_parent(s_msg_lbl, s_hub); /* 操作结果行挪回中心页底部 */
+    msg_clear(); /* B1：回中心页不带走子页残留提示 */
+    lv_obj_remove_flag(s_hub, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(ui_ds_page_root(s_sub_pg[s_sub_cur]), LV_OBJ_FLAG_HIDDEN);
+    s_sub_cur = -1;
+}
+
+static void sub_open(int idx)
+{
+    if (idx < 0 || idx >= SET_SUB_N || NULL == s_sub_pg[idx] || s_sub_cur == idx) {
+        return;
+    }
+    if (s_sub_cur >= 0) {
+        sub_close(); /* 防御：已有子页开着先关（正常只有中心页/一个子页两态） */
+    }
+    lv_obj_set_parent(s_msg_lbl, s_sub_body[idx]); /* msg 行挪到子页 body 底部 */
+    msg_clear(); /* B1：进入子页不带上一页残留提示 */
+    lv_obj_scroll_to_y(s_sub_body[idx], 0, LV_ANIM_OFF); /* 上次滚动位置复位 */
+    lv_obj_add_flag(s_hub, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_remove_flag(ui_ds_page_root(s_sub_pg[idx]), LV_OBJ_FLAG_HIDDEN);
+    s_sub_cur = idx;
+}
+
+/* 中心页导航行回调（ui_ds_btn_cb_t）：user_data = 子页枚举值 */
+static void hub_nav_cb(void *ud)
+{
+    sub_open((int)(intptr_t)ud);
 }
 
 /* ---------- 事件 ---------- */
 
-/* P2-1（复查 36）：键盘顶在屏幕 y=284（480 - KBD_H 196，见 ui_kbd.c）。页面
- * 内容区从 y=68 起，页内 y>216 的输入框弹键盘后会被整块盖住。聚焦时若输入框
- * 底边在键盘顶之下，把 page 滚到"底边露在键盘上方"——LVGL 只保证对象在页
- * 视口内可见，不知道软键盘区域，需本层补。滚动量受页面最大行程约束（本页
- * 内容 554/视口 412 → 142），网关令牌框（页内 280..308）需 92，可达。 */
+/* P2-1（复查 36）：键盘顶在屏幕 y=284（480 - KBD_H 196，见 ui_kbd.c）。r3b 起
+ * 键盘让位统一为"锚点行"规则（C1-C4）：每个带输入框的子页登记末组按钮行为
+ * 锚点（s_kbd_anchor）；聚焦时 kbd_pad_apply 先加大 body 底部内边距给行程，
+ * 再按 need/limit 公式滚 body——锚点按钮行完整可见优先、聚焦框完整可见保底、
+ * 聚焦框顶不滚出 body 顶为限。收起由 100ms 定时器检测 true→false 回弹。 */
 #define SET_KBD_TOP_ABS 284 /* 480 - 196（ui_kbd.c KBD_H） */
+#define SET_KBD_VIEW_BOT (SET_KBD_TOP_ABS - 1) /* 键盘弹出时可视区底边（闭区间 283） */
+
+static lv_obj_t *s_kbd_anchor[SET_SUB_N] = {0}; /* C1：各子页锚点（显示/关于页为 NULL） */
+static lv_obj_t *s_kbd_hide[SET_SUB_N] = {0}; /* R1：键盘弹出时隐藏的状态行（Wi-Fi/网关页登记，其余 NULL） */
+static bool s_kbd_vis_last = false; /* C4：上次键盘可见态（100ms 定时器判定） */
+
+/* C2：键盘弹出期间给当前子页 body 加大底部内边距，给内容留出滚上来的行程；
+ * 收起时恢复默认并回顶。中心页（s_sub_cur<0）无子页 body，直接忽略 */
+static void kbd_pad_apply(bool on)
+{
+    int idx = s_sub_cur;
+    lv_obj_t *hide = NULL;
+
+    if (idx < 0 || NULL == s_sub_body[idx]) {
+        return;
+    }
+    /* 196 = 键盘高度（480 - SET_KBD_TOP_ABS） */
+    lv_obj_set_style_pad_bottom(s_sub_body[idx],
+                                on ? (UI_PAD_PAGE + 196 + UI_GAP) : UI_PAD_PAGE, 0);
+    /* R1：键盘弹出时隐藏当前子页登记的状态行（Wi-Fi=s_wifi_lbl / 网关=
+     * s_gw_avail_lbl，其余子页为 NULL），flex 重排后按钮行整行升入键盘上方
+     * 可视区；status_refresh 照常写文本，与 HIDDEN 标志互不影响。收起时还原
+     * （NULL 判空） */
+    hide = s_kbd_hide[idx];
+    if (NULL != hide) {
+        if (on) {
+            lv_obj_add_flag(hide, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_remove_flag(hide, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+    if (on) {
+        msg_clear(); /* R1：提示行也一并隐藏（防遮挡；下次 msg_set 重新点亮） */
+    } else {
+        lv_obj_scroll_to_y(s_sub_body[idx], 0, LV_ANIM_OFF);
+    }
+}
+
+/* C4：键盘收起检测（100ms）：仅在子页打开时工作，键盘 true→false 时回弹 */
+static void kbd_hide_timer_cb(lv_timer_t *t)
+{
+    bool vis = ui_kbd_is_visible();
+
+    (void)t;
+    if (s_sub_cur < 0) {
+        s_kbd_vis_last = false;
+        return;
+    }
+    if (s_kbd_vis_last && !vis) {
+        kbd_pad_apply(false);
+    }
+    s_kbd_vis_last = vis;
+}
 
 static void ta_focus_cb(lv_event_t *e)
 {
     lv_obj_t *ta = (lv_obj_t *)lv_event_get_target(e);
-    lv_obj_t *page = NULL;
+    lv_obj_t *scroller = NULL;
+    lv_obj_t *anchor = NULL;
+    lv_area_t a;
+    lv_area_t body_a;
+    int need = 0;
+    int limit = 0;
+    int need_floor = 0;
+    int shift = 0;
 
     ui_kbd_bind(ta);
+    kbd_pad_apply(true); /* C2：先给行程（pad_bottom +196），再算滚动量 */
 
-    page = (NULL != ta) ? lv_obj_get_parent(ta) : NULL;
-    if (NULL != page) {
-        lv_area_t a;
-
-        lv_obj_get_coords(ta, &a);
-        if (a.y2 > SET_KBD_TOP_ABS) {
-            /* 正值向下滚：内容上移，输入框底边露在键盘上方（留 4px 余量） */
-            lv_obj_scroll_by(page, 0, a.y2 - SET_KBD_TOP_ABS + 4, LV_ANIM_OFF);
+    /* r3：输入框挂在子页 body 的表单行容器里（不是滚动容器本身），沿祖先
+     * 链找最近的 LV_OBJ_FLAG_SCROLLABLE（= 子页 body），键盘让位滚它。
+     * 从 parent 起查：textarea 自身默认带 SCROLLABLE（文本横向滚动用），
+     * 真机 r3 教训——从 ta 起查会停在输入框自身、body 不滚 */
+    for (scroller = (NULL != ta) ? lv_obj_get_parent(ta) : NULL; NULL != scroller;
+         scroller = lv_obj_get_parent(scroller)) {
+        if (lv_obj_has_flag(scroller, LV_OBJ_FLAG_SCROLLABLE)) {
+            break;
         }
+    }
+    if (NULL == scroller) {
+        return;
+    }
+    lv_obj_update_layout(scroller); /* pad 刚变过，取更新后的坐标 */
+
+    anchor = (s_sub_cur >= 0 && s_sub_cur < SET_SUB_N) ? s_kbd_anchor[s_sub_cur] : NULL;
+    lv_obj_get_coords(ta, &a);
+    lv_obj_get_coords(scroller, &body_a);
+
+    /* R1：need 让锚点按钮行底边离键盘顶 8px（状态行已藏、按钮行整行升入可视区） */
+    if (NULL != anchor) {
+        lv_area_t an;
+
+        lv_obj_get_coords(anchor, &an);
+        need = (int)an.y2 + 8 - SET_KBD_VIEW_BOT;
+    }
+    /* R1：保底行程 = 聚焦框完整可见（底边留 4px 余量），不滚出半截 */
+    if ((int)a.y2 + 4 > SET_KBD_VIEW_BOT) {
+        need_floor = (int)a.y2 + 4 - SET_KBD_VIEW_BOT;
+    }
+    /* 行程上限：聚焦框顶边不能滚出 body 顶（留 8px） */
+    limit = (int)a.y1 - ((int)body_a.y1 + 8);
+    /* R1：按钮行能整行露出才滚 need，否则只保聚焦框完整可见（键盘上方可视区
+     * 160px 装不下整页内容时宁可不露按钮行，也不露半截） */
+    shift = (need <= limit) ? need : need_floor;
+    if (shift < 0) {
+        shift = 0;
+    }
+    if (shift > 0) {
+        /* LVGL9 scroll_by 的 dy 负值 = 内容上移；超出最大行程自动截断 */
+        lv_obj_scroll_by(scroller, 0, -shift, LV_ANIM_OFF);
     }
 }
 
@@ -501,76 +800,87 @@ static void auth_cb(lv_event_t *e)
 {
     (void)e;
     s_use_key = !s_use_key;
-    lv_label_set_text(s_auth_lbl, s_use_key ? "认证：公钥" : "认证：密码");
+    lv_label_set_text(s_auth_lbl, s_use_key ? "公钥认证" : "密码认证");
     ui_ds_btn_set_style(s_auth_btn, s_use_key ? UI_DS_BTN_PRIMARY : UI_DS_BTN_SECONDARY);
     msg_set(s_use_key ? "认证方式：公钥" : "认证方式：密码", UI_COL_TEXT_MID);
 }
 
-static void save_cb(lv_event_t *e)
+/* r3b A1：Wi-Fi 页保存 = 写凭据 + 立即发起连接（原 save_cb 只存不连，用户
+ * 填完点保存毫无反应）。net_app_wifi_connect 返回 tal_wifi_station_connect
+ * 的返回值：0（OPRT_OK）=已发起，非 0=未能发起。
+ * R2：配置没变且已在线时只保存不重连——同一 AP 重复 connect 底层立即返回
+ * 失败，界面会先闪"连接失败"约 2.3s 才恢复"已联网" */
+static void wifi_save_cb(lv_event_t *e)
 {
     char ssid[64] = {0};
     char wpass[80] = {0};
-    SSH_CFG_T cfg;
-    char kv[SSH_CFG_KV_LEN];
+    char old_ssid[64] = {0};
+    char old_wpass[80] = {0};
     int rt = 0;
-    int krt = 0;
 
     (void)e;
-
     text_copy(ssid, sizeof(ssid), s_ssid_ta);
     text_copy(wpass, sizeof(wpass), s_wpass_ta);
-
-    /* 没填 SSID 时只存 SSH 配置，避免 net_app_save_cfg 报参数错误 */
-    if ('\0' != ssid[0]) {
-        rt = net_app_save_cfg(ssid, wpass);
-    } else {
-        rt = 1;
+    if ('\0' == ssid[0]) {
+        msg_set("请先填写 SSID", UI_COL_WARN);
+        return;
     }
-
-    cfg_from_ui(&cfg);
-    snprintf(kv, sizeof(kv), "%s\n%u\n%s\n%s\n%d", cfg.host, (unsigned)cfg.port, cfg.user,
-             cfg.password, cfg.use_key ? 1 : 0);
-    /* 凭据含 SSH 密码：经 cfg_store 落盘；if_changed 避免"打开→保存"空写 flash */
-    krt = cfg_store_set_cred_if_changed(SSH_CFG_KV_KEY, kv, strlen(kv));
-
-    if (0 != krt) {
+    /* R2：已存凭据与界面值逐字相同且在线 → 只走保存（内部 if_changed，同值
+     * 不真写 flash），不发起连接 */
+    if (1 == net_app_load_cfg(old_ssid, sizeof(old_ssid), old_wpass, sizeof(old_wpass)) &&
+        0 == strcmp(ssid, old_ssid) && 0 == strcmp(wpass, old_wpass) &&
+        NET_APP_ONLINE == net_app_state()) {
+        if (0 != net_app_save_cfg(ssid, wpass)) {
+            msg_set("保存失败：存储写入出错", UI_COL_ERR_TEXT);
+            PR_ERR("SET wifi save failed: kv write error");
+            return;
+        }
+        msg_set("已保存", UI_COL_OK);
+        PR_NOTICE("SET wifi saved (unchanged & online, no reconnect): ssid=%s", ssid);
+        status_refresh();
+        return;
+    }
+    if (0 != net_app_save_cfg(ssid, wpass)) {
         msg_set("保存失败：存储写入出错", UI_COL_ERR_TEXT);
-        PR_ERR("SET save failed: kv=%d", krt);
-    } else if (0 != rt) {
-        msg_set("已保存 SSH，Wi-Fi 未填", UI_COL_WARN);
-        PR_NOTICE("SET saved ssh_cfg only: host=%s port=%u", cfg.host, (unsigned)cfg.port);
+        PR_ERR("SET wifi save failed: kv write error");
+        return;
+    }
+    rt = net_app_wifi_connect(ssid, wpass);
+    if (0 == rt) {
+        msg_set("已保存，正在连接…", UI_COL_OK);
+        PR_NOTICE("SET wifi saved and connecting: ssid=%s", ssid);
     } else {
-        msg_set("已保存 Wi-Fi 与 SSH", UI_COL_OK);
-        PR_NOTICE("SET saved: ssid=%s host=%s port=%u key=%d", ssid, cfg.host, (unsigned)cfg.port,
-                  cfg.use_key ? 1 : 0);
+        msg_set("已保存，但连接未能发起", UI_COL_WARN);
+        PR_ERR("SET wifi connect not started: %d", rt);
     }
     status_refresh();
 }
 
-static void wifi_cb(lv_event_t *e)
+/* r3b A2：SSH 页保存只管 SSH（Wi-Fi 走 wifi_save_cb），职责分离 */
+static void ssh_save_cb(lv_event_t *e)
 {
-    char ssid[64] = {0};
-    char wpass[80] = {0};
-    int rt = 0;
+    SSH_CFG_T cfg;
+    char kv[SSH_CFG_KV_LEN];
+    int krt = 0;
 
     (void)e;
-
-    text_copy(ssid, sizeof(ssid), s_ssid_ta);
-    text_copy(wpass, sizeof(wpass), s_wpass_ta);
-    if ('\0' == ssid[0]) {
-        msg_set("请先填 SSID", UI_COL_WARN);
+    cfg_from_ui(&cfg);
+    if ('\0' == cfg.host[0]) {
+        msg_set("请先填写主机", UI_COL_WARN);
         return;
     }
-
-    rt = net_app_wifi_connect(ssid, wpass);
-    if (0 == rt) {
-        msg_set("Wi-Fi 连接中…", UI_COL_WARN);
-        PR_NOTICE("SET wifi connect: %s", ssid);
+    snprintf(kv, sizeof(kv), "%s\n%u\n%s\n%s\n%d", cfg.host, (unsigned)cfg.port, cfg.user,
+             cfg.password, cfg.use_key ? 1 : 0);
+    /* 凭据含 SSH 密码：经 cfg_store 落盘；if_changed 避免"打开→保存"空写 flash */
+    krt = cfg_store_set_cred_if_changed(SSH_CFG_KV_KEY, kv, strlen(kv));
+    if (0 != krt) {
+        msg_set("保存失败：存储写入出错", UI_COL_ERR_TEXT);
+        PR_ERR("SET ssh save failed: kv=%d", krt);
     } else {
-        msg_set("Wi-Fi 连接失败", UI_COL_ERR_TEXT);
-        PR_ERR("SET wifi connect failed: %d", rt);
+        msg_set("SSH 配置已保存", UI_COL_OK);
+        PR_NOTICE("SET saved ssh_cfg: host=%s port=%u key=%d", cfg.host, (unsigned)cfg.port,
+                  cfg.use_key ? 1 : 0);
     }
-    status_refresh();
 }
 
 /* 忘记（清 Wi-Fi 凭据）的执行体：confirm_show 确认后才走到这里 */
@@ -604,13 +914,12 @@ static void forget_cb(lv_event_t *e)
 static void ai_chat_cb(lv_event_t *e)
 {
     (void)e;
-    ui_chat_open();
-}
-
-static void ai_cfg_cb(lv_event_t *e)
-{
-    (void)e;
-    ui_chat_open_cfg();
+    /* r3b A3：未配密钥时直接进对话页并展开配置面板，否则进去也用不了 */
+    if (llm_has_key()) {
+        ui_chat_open();
+    } else {
+        ui_chat_open_cfg();
+    }
 }
 
 static void bt_cb(lv_event_t *e)
@@ -623,28 +932,6 @@ static void wifi_scan_cb(lv_event_t *e)
 {
     (void)e;
     ui_wifi_open();
-}
-
-static void ssh_cb(lv_event_t *e)
-{
-    SSH_CFG_T cfg;
-
-    (void)e;
-
-    if (0 != ui_settings_apply_cfg(&cfg)) {
-        msg_set("请先填 HOST", UI_COL_WARN);
-        return;
-    }
-
-    if (0 != ssh_client_open(&cfg)) {
-        msg_set("SSH 连接失败", UI_COL_ERR_TEXT);
-        PR_ERR("SET ssh open failed: %s:%u", cfg.host, (unsigned)cfg.port);
-    } else {
-        msg_set("SSH 连接中…", UI_COL_WARN);
-        PR_NOTICE("SET ssh open: %s:%u user=%s key=%d", cfg.host, (unsigned)cfg.port, cfg.user,
-                  cfg.use_key ? 1 : 0);
-    }
-    status_refresh();
 }
 
 /* 重置密钥的执行体：confirm_show 确认后才走到这里 */
@@ -757,23 +1044,31 @@ static void gw_test_poll(void)
     }
 }
 
-/* 可用状态行刷新（随 status_refresh 调）：在线绿/离线灰/未配置中灰 */
+/* 可用状态行刷新（随 status_refresh 调）：在线绿/离线灰/检测中橙。
+ * r3b D9：500ms 无条件 set_text 会让静止页整行重绘，改走 status_set_text
+ * 文本判重 + 颜色判重，静止时零重绘 */
+static char s_gw_avail_txt[24] = {0};
+static uint32_t s_gw_avail_col = 0xFFFFFFFFu;
+
 static void gw_avail_refresh(void)
 {
+    const char *txt = "网关：未连接";
+    uint32_t color = UI_COL_TEXT_MID;
+
     if (NULL == s_gw_avail_lbl) {
         return;
     }
     if (s_gw_testing) {
-        lv_label_set_text(s_gw_avail_lbl, "网关：检测中");
-        lv_obj_set_style_text_color(s_gw_avail_lbl, lv_color_hex(UI_COL_WARN), 0);
-        return;
+        txt = "网关：检测中";
+        color = UI_COL_WARN;
+    } else if (gw_available()) {
+        txt = "网关：在线";
+        color = UI_COL_OK;
     }
-    if (gw_available()) {
-        lv_label_set_text(s_gw_avail_lbl, "网关：在线");
-        lv_obj_set_style_text_color(s_gw_avail_lbl, lv_color_hex(UI_COL_OK), 0);
-    } else {
-        lv_label_set_text(s_gw_avail_lbl, "网关：未连接");
-        lv_obj_set_style_text_color(s_gw_avail_lbl, lv_color_hex(UI_COL_TEXT_MID), 0);
+    status_set_text(s_gw_avail_lbl, txt, s_gw_avail_txt, sizeof(s_gw_avail_txt));
+    if (color != s_gw_avail_col) {
+        s_gw_avail_col = color;
+        lv_obj_set_style_text_color(s_gw_avail_lbl, lv_color_hex(color), 0);
     }
 }
 
@@ -847,17 +1142,20 @@ static void power_labels_refresh(void)
     char buf[32];
     uint32_t m = ui_power_idle_min();
 
+    /* r3b D6：左标签承载名称，按钮只显示值；免息屏样式随开关同步 */
     if (NULL != s_idle_lbl) {
         if (0 == m) {
-            snprintf(buf, sizeof(buf), "息屏：关");
+            snprintf(buf, sizeof(buf), "关");
         } else {
-            snprintf(buf, sizeof(buf), "息屏：%u分", (unsigned)m);
+            snprintf(buf, sizeof(buf), "%u 分", (unsigned)m);
         }
         lv_label_set_text(s_idle_lbl, buf);
     }
     if (NULL != s_exempt_lbl) {
-        snprintf(buf, sizeof(buf), "免息屏：%s", ui_power_exempt_enabled() ? "开" : "关");
-        lv_label_set_text(s_exempt_lbl, buf);
+        bool on = ui_power_exempt_enabled();
+
+        lv_label_set_text(s_exempt_lbl, on ? "开" : "关");
+        ui_ds_btn_set_style(s_exempt_btn, on ? UI_DS_BTN_SUCCESS : UI_DS_BTN_SECONDARY);
     }
 }
 
@@ -876,7 +1174,7 @@ static void bright_slider_cb(lv_event_t *e)
     }
     ui_power_set_bright_ext((uint8_t)v);
     if (NULL != s_bright_lbl) {
-        lv_label_set_text_fmt(s_bright_lbl, "亮度 %d%%", v);
+        lv_label_set_text_fmt(s_bright_lbl, "%d%%", v); /* r3b D6：百分比单独标签 */
     }
 }
 
@@ -974,213 +1272,320 @@ uint32_t ui_settings_bell_gain_pct(void)
     return BELL_VOL_GAIN[s_bell_vol];
 }
 
+/* ---------- r3：中心页 + 子页布局工具 ---------- */
+
+/* 透明无样式盒（显式宽高；hub/卡片/行容器；子件按坐标摆，不参与弹性布局） */
+static lv_obj_t *box_new(lv_obj_t *parent, int w, int h)
+{
+    lv_obj_t *box = lv_obj_create(parent);
+
+    lv_obj_remove_style_all(box);
+    lv_obj_set_size(box, w, h);
+    lv_obj_remove_flag(box, LV_OBJ_FLAG_SCROLLABLE);
+    return box;
+}
+
+/* 卡片：CARD 底 + BORDER 描边 + 圆角（中心页分组容器；clip_corner 裁掉
+ * 行按下态在圆角处的直角溢出） */
+static lv_obj_t *card_new(lv_obj_t *parent, int x, int y, int w, int h)
+{
+    lv_obj_t *card = box_new(parent, w, h);
+
+    lv_obj_set_pos(card, x, y);
+    lv_obj_set_style_bg_color(card, lv_color_hex(UI_COL_CARD), 0);
+    lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(card, lv_color_hex(UI_COL_BORDER), 0);
+    lv_obj_set_style_border_width(card, 1, 0);
+    lv_obj_set_style_radius(card, UI_RADIUS, 0);
+    lv_obj_set_style_clip_corner(card, true, 0);
+    return card;
+}
+
+/* 只读状态行作为 flex 子项：占满行宽，DOT 截断 */
+static lv_obj_t *line_new(lv_obj_t *parent, const char *text, uint32_t color)
+{
+    lv_obj_t *lbl = label_new(parent, text, color);
+
+    lv_obj_set_width(lbl, LV_PCT(100));
+    lv_label_set_long_mode(lbl, LV_LABEL_LONG_DOT);
+    return lbl;
+}
+
+/* 表单行（flex 子项，高 48）：左标签(88, TEXT_MID) + 右输入框(40 高，
+ * 占其余宽)。pw=true 打密码掩码。聚焦弹键盘 + 滚动让位走 ta_focus_cb */
+static lv_obj_t *form_row(lv_obj_t *parent, const char *name, lv_obj_t **ta_out, bool pw)
+{
+    lv_obj_t *row = box_new(parent, LV_PCT(100), SET_FORM_H);
+    lv_obj_t *lbl = label_new(row, name, UI_COL_TEXT_MID);
+    lv_obj_t *ta = ta_new(row, SET_FLBL_W + UI_GAP, 4, SET_CARD_W - SET_FLBL_W - UI_GAP,
+                          SET_TA_H);
+
+    lv_obj_set_pos(lbl, 0, 16);
+    lv_obj_set_width(lbl, SET_FLBL_W);
+    lv_obj_add_event_cb(ta, ta_focus_cb, LV_EVENT_FOCUSED, NULL);
+    if (pw) {
+        lv_textarea_set_password_mode(ta, true);
+    }
+    if (NULL != ta_out) {
+        *ta_out = ta;
+    }
+    return row;
+}
+
+/* 按钮行：普通容器（按钮按坐标摆）作为 flex 子项，高 40 */
+static lv_obj_t *btn_row_new(lv_obj_t *parent)
+{
+    return box_new(parent, LV_PCT(100), UI_DS_BTN_H);
+}
+
+/* 建一个子页骨架：ui_ds_page_shell（标题 + 返回键）+ 竖向弹性列 body，
+ * 根容器初始隐藏。cfg 字符串为引用语义（字面量常量串） */
+static void sub_shell_new(int idx, lv_obj_t *page, const char *title)
+{
+    ui_ds_page_cfg_t cfg = {0};
+
+    cfg.title = title;
+    cfg.back = UI_DS_BACK_CB;
+    cfg.on_back = sub_close;
+    s_sub_pg[idx] = ui_ds_page_shell(page, &cfg);
+    s_sub_body[idx] = ui_ds_page_body(s_sub_pg[idx]);
+
+    lv_obj_set_flex_flow(s_sub_body[idx], LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(s_sub_body[idx], LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER,
+                          LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_left(s_sub_body[idx], UI_PAD_PAGE, 0);
+    lv_obj_set_style_pad_right(s_sub_body[idx], UI_PAD_PAGE, 0);
+    lv_obj_set_style_pad_top(s_sub_body[idx], UI_PAD_PAGE, 0);
+    lv_obj_set_style_pad_bottom(s_sub_body[idx], UI_PAD_PAGE, 0);
+    lv_obj_set_style_pad_row(s_sub_body[idx], UI_GAP, 0);
+    /* 竖向可滚动：SSH 密码行在键盘顶（屏幕 284）之下，聚焦时 ta_focus_cb
+     * 沿祖先找到 body 滚动让位（SSH 页另加大 pad_bottom 给行程，见 create） */
+    lv_obj_add_flag(s_sub_body[idx], LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scroll_dir(s_sub_body[idx], LV_DIR_VER);
+
+    lv_obj_add_flag(ui_ds_page_root(s_sub_pg[idx]), LV_OBJ_FLAG_HIDDEN);
+}
+
 /* ---------- 对外接口 ---------- */
 
 lv_obj_t *ui_settings_create(lv_obj_t *page)
 {
     lv_obj_t *lbl = NULL;
-    static const char *row_names[6] = {"SSID", "Wi-Fi密码", "HOST", "端口", "用户", "密码"};
-    lv_obj_t **row_tas[6] = {&s_ssid_ta, &s_wpass_ta, &s_host_ta, &s_port_ta, &s_user_ta, &s_pass_ta};
-    int y = 2; /* 布局游标（P0-5）：分组依次累加，不再硬编码绝对 y；页高 412
-                * 装不下的尾部随页滚动可达（总内容高 554，行程 142） */
+    lv_obj_t *card = NULL;
+    lv_obj_t *row = NULL;
+    static const char *ssh_names[4] = {"主机", "端口", "用户", "密码"};
+    lv_obj_t **ssh_tas[4] = {&s_host_ta, &s_port_ta, &s_user_ta, &s_pass_ta};
+    char buf[48];
+    uint64_t fs_total = 0;
+    uint64_t fs_free = 0;
 
-    /* P0-5：页改可滚动（仅竖向 + 常显滚动条）。v0.13 按 480 页高排布而内容区
-     * 实际 412 且不可滚动，row2/row3/提示行被整行裁剪——蓝牙/AI 对话/Wi-Fi
-     * 扫描入口功能级消失、row2 成"有色无字"假按钮条。现配置区压在 0..410
-     * 不滚动即可用，三行操作钮与提示行滚动可达 */
-    lv_obj_add_flag(page, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_scroll_dir(page, LV_DIR_VER);
-    lv_obj_set_scrollbar_mode(page, LV_SCROLLBAR_MODE_ON);
-    /* P1-3 附加（复查 36）：page_new 做了 remove_style_all，主题默认滚动条样式
-     * 一并被剥离，LV_SCROLLBAR_MODE_ON 实际画不出可见条——用户没有"下面还有
-     * 内容"的提示。这里显式给滚动条 part 尺寸/颜色/圆角，保证可发现性。 */
-    lv_obj_set_style_width(page, 4, LV_PART_SCROLLBAR);
-    lv_obj_set_style_radius(page, 2, LV_PART_SCROLLBAR);
-    lv_obj_set_style_bg_color(page, lv_color_hex(UI_COL_TEXT_LO), LV_PART_SCROLLBAR);
-    lv_obj_set_style_bg_opa(page, LV_OPA_60, LV_PART_SCROLLBAR);
+    /* ============ 中心页（hub）：标题 + 两组导航卡片 ============ */
+    s_hub = box_new(page, SET_W, SET_HUB_H);
 
-    /* 状态行置顶（波 2b：底部腾给操作区，wifi / key 两行只读） */
-    s_wifi_lbl = label_new(page, "Wi-Fi：未连接 -", UI_COL_TEXT_MID);
-    lv_obj_set_pos(s_wifi_lbl, 6, y);
-    lv_obj_set_width(s_wifi_lbl, SET_W - 12);
-    lv_label_set_long_mode(s_wifi_lbl, LV_LABEL_LONG_DOT);
-    y += SET_LINE_H + 2; /* → 20 */
+    lbl = lv_label_create(s_hub);
+    lv_label_set_text(lbl, "设置");
+    lv_obj_set_style_text_font(lbl, UI_FONT_TITLE, 0);
+    lv_obj_set_style_text_color(lbl, lv_color_hex(UI_COL_ACCENT), 0);
+    lv_obj_set_pos(lbl, UI_PAD_PAGE, 8);
 
-    s_key_lbl = label_new(page, "密钥：-", UI_COL_ACCENT);
-    lv_obj_set_pos(s_key_lbl, 6, y);
-    lv_obj_set_width(s_key_lbl, SET_W - 12);
-    lv_label_set_long_mode(s_key_lbl, LV_LABEL_LONG_DOT);
-    y += SET_LINE_H + 6; /* → 42：输入区起点（原 SET_INPUT_Y0） */
+    /* 第一组（5 行，y41..281）：Wi-Fi/SSH 连接/服务网关/AI 助手/蓝牙 */
+    card = card_new(s_hub, UI_PAD_PAGE, 41, SET_CARD_W, 5 * SET_NAV_H);
+    s_nav_row[0] = ui_ds_nav_row(card, "Wi-Fi", hub_nav_cb);
+    lv_obj_set_user_data(s_nav_row[0], (void *)(intptr_t)SET_SUB_WIFI);
+    s_nav_row[1] = ui_ds_nav_row(card, "SSH 连接", hub_nav_cb);
+    lv_obj_set_user_data(s_nav_row[1], (void *)(intptr_t)SET_SUB_SSH);
+    s_nav_row[2] = ui_ds_nav_row(card, "服务网关", hub_nav_cb);
+    lv_obj_set_user_data(s_nav_row[2], (void *)(intptr_t)SET_SUB_GW);
+    /* AI 助手 / 蓝牙沿用既有回调（全屏覆盖层），组件不接线、自行挂 CLICKED */
+    s_nav_row[3] = ui_ds_nav_row(card, "AI 助手", NULL);
+    lv_obj_add_event_cb(s_nav_row[3], ai_chat_cb, LV_EVENT_CLICKED, NULL);
+    s_nav_row[4] = ui_ds_nav_row(card, "蓝牙", NULL);
+    lv_obj_add_event_cb(s_nav_row[4], bt_cb, LV_EVENT_CLICKED, NULL);
 
-    /* 6 个输入行：左标签 + 右文本框，点文本框弹软键盘（行高 28，同波 2b） */
-    for (int i = 0; i < 6; i++) {
-        int ry = y + i * SET_ROW_H;
+    /* 第二组（2 行，y295..391）：显示与声音/关于 */
+    card = card_new(s_hub, UI_PAD_PAGE, 295, SET_CARD_W, 2 * SET_NAV_H);
+    s_nav_row[5] = ui_ds_nav_row(card, "显示与声音", hub_nav_cb);
+    lv_obj_set_user_data(s_nav_row[5], (void *)(intptr_t)SET_SUB_DISP);
+    s_nav_row[6] = ui_ds_nav_row(card, "关于", hub_nav_cb);
+    lv_obj_set_user_data(s_nav_row[6], (void *)(intptr_t)SET_SUB_ABOUT);
 
-        lbl = label_new(page, row_names[i], UI_COL_TEXT_MID);
-        lv_obj_set_pos(lbl, 6, ry + 6);
-        lv_obj_set_width(lbl, SET_LABEL_W);
+    /* 底部操作结果行（y391..411，屏幕 459..479；打开子页时挪到子页 body）。
+     * r3b B1：默认隐藏（空文本），只有 msg_set 有话要说时才出现 */
+    s_msg_lbl = label_new(s_hub, "", UI_COL_TEXT_LO);
+    lv_obj_set_pos(s_msg_lbl, UI_PAD_PAGE, 391);
+    lv_obj_set_width(s_msg_lbl, SET_CARD_W);
+    lv_label_set_long_mode(s_msg_lbl, LV_LABEL_LONG_DOT);
+    msg_clear();
 
-        *row_tas[i] = ta_new(page, 6 + SET_LABEL_W + 4, ry, SET_W - (6 + SET_LABEL_W + 4) - 6, SET_TA_H);
-        lv_obj_add_event_cb(*row_tas[i], ta_focus_cb, LV_EVENT_FOCUSED, NULL);
-        /* 两个密码框（Wi-Fi 密码 / SSH 密码）打码，不把明文摆在屏幕上。
-         * LVGL 会让刚输入的那个字符短暂明文显示，小键盘上够看清 */
-        if (1 == i || 5 == i) {
-            lv_textarea_set_password_mode(*row_tas[i], true);
+    /* ============ 5 个子页骨架（初始隐藏；shell 根 320x412 挂 tab 页） ============ */
+    sub_shell_new(SET_SUB_WIFI, page, "Wi-Fi");
+    sub_shell_new(SET_SUB_SSH, page, "SSH 连接");
+    sub_shell_new(SET_SUB_GW, page, "服务网关");
+    sub_shell_new(SET_SUB_DISP, page, "显示与声音");
+    sub_shell_new(SET_SUB_ABOUT, page, "关于");
+
+    /* ---- Wi-Fi 子页：SSID / 密码 两行 + 状态行 + 扫描/保存/忘记 ---- */
+    {
+        lv_obj_t *body = s_sub_body[SET_SUB_WIFI];
+
+        form_row(body, "SSID", &s_ssid_ta, false);
+        form_row(body, "密码", &s_wpass_ta, true); /* r3b D5：页标题已是 Wi-Fi */
+        s_wifi_lbl = line_new(body, "未连接", UI_COL_TEXT_MID);
+        s_kbd_hide[SET_SUB_WIFI] = s_wifi_lbl; /* R1：登记键盘弹出时要隐藏的状态行 */
+        row = btn_row_new(body);
+        s_kbd_anchor[SET_SUB_WIFI] = row; /* C1：锚点 = 末输入框后的按钮行 */
+        /* r3b D2/D4：三等分 94 宽（x=0/101/202）；扫描=次要、忘记=危险红 */
+        btn_new(row, 0, 0, 94, UI_TOUCH_MIN, "扫描", UI_DS_BTN_SECONDARY, wifi_scan_cb);
+        btn_new(row, 101, 0, 94, UI_TOUCH_MIN, "保存", UI_DS_BTN_PRIMARY, wifi_save_cb);
+        btn_new(row, 202, 0, 94, UI_TOUCH_MIN, "忘记", UI_DS_BTN_DANGER, forget_cb);
+    }
+
+    /* ---- SSH 连接子页：主机/端口/用户/密码 四行 + 公钥行 + 认证/保存/重置密钥 ---- */
+    {
+        lv_obj_t *body = s_sub_body[SET_SUB_SSH];
+
+        for (int i = 0; i < 4; i++) {
+            form_row(body, ssh_names[i], ssh_tas[i], (3 == i));
         }
+        lv_textarea_set_text(s_port_ta, "22");
+        /* r3b D8：公钥全文移入点击弹出的信息面板，行只做入口（整行可点） */
+        s_key_lbl = line_new(body, "公钥：未就绪", UI_COL_ACCENT);
+        lv_obj_add_flag(s_key_lbl, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(s_key_lbl, key_view_cb, LV_EVENT_CLICKED, NULL);
+        row = btn_row_new(body);
+        s_kbd_anchor[SET_SUB_SSH] = row; /* C1：锚点 = 末输入框后的按钮行 */
+        /* r3b D2/D3：三等分 94 宽（x=0/101/202），认证按钮文案去前缀 */
+        s_auth_btn = btn_new(row, 0, 0, 94, UI_TOUCH_MIN, "密码认证", UI_DS_BTN_SECONDARY,
+                             auth_cb);
+        s_auth_lbl = lv_obj_get_child(s_auth_btn, 0);
+        btn_new(row, 101, 0, 94, UI_TOUCH_MIN, "保存", UI_DS_BTN_PRIMARY, ssh_save_cb);
+        btn_new(row, 202, 0, 94, UI_TOUCH_MIN, "重置密钥", UI_DS_BTN_DANGER, reset_key_cb);
     }
-    lv_textarea_set_text(s_port_ta, "22");
-    y += 6 * SET_ROW_H + 8; /* → 218：与最后一行输入框留 8px，按钮行不再紧贴密码框 */
 
-    /* P1-3（复查 36）：动作行（保存/Wi-Fi/SSH/忘记）上移到 6 输入行之后——
-     * v0.13 网关组加入后游标在亮度行已到 412 折叠线，动作行整行落在 412
-     * 之下（首屏完全不可见、需盲滑才能看到保存）。现在顺序：
-     * 输入(6行 42..210) → 动作行(210..250) → 网关组(252..368) →
-     * 铃音量(370..410) → 亮度/免息屏(412..452，滚动可达) → row3 → 跳转行。
-     * 首屏不滚动即可见：保存/Wi-Fi/SSH/忘记、网关地址/令牌/可用态与
-     * 测连/保存网关/指纹重置、铃声音量。取舍：亮度/免息屏（低频、可滚动）
-     * 让位给保存与网关入口；总内容高 554 不变，滚动行程仍 142。
-     * 网关输入框随之上移（令牌页内 y=280..308），配合 ta_focus_cb 的
-     * 键盘让位滚动，P2-1（令牌框被键盘遮）一并解决。 */
-    btn_new(page, 6, y, 84, UI_TOUCH_MIN, "保存", UI_DS_BTN_PRIMARY, save_cb);
-    btn_new(page, 94, y, 80, UI_TOUCH_MIN, "Wi-Fi", UI_DS_BTN_TEAL, wifi_cb);
-    btn_new(page, 178, y, 62, UI_TOUCH_MIN, "SSH", UI_DS_BTN_PURPLE, ssh_cb);
-    btn_new(page, 244, y, 70, UI_TOUCH_MIN, "忘记", UI_DS_BTN_WARN, forget_cb);
-    y += SET_BTN_STEP; /* → 252：网关组起点 */
-
-    /* v0.13 ECS 服务网关组：HOST / TOKEN 两行输入（沿用 SSH 输入行风格）。
-     * TOKEN 走 password 掩码，只进 KV 不回显明文；保存即时生效。可用状态行
-     * （在线/未连接/检测中）占独立一行——复核 19：旧版压在令牌框下半部叠字；
-     * 测连结果复用底部 msg 行 + 500ms 定时器轮询。
-     * 字表：网关地址令牌测连指纹重置已核对（font_audit 通过）。 */
+    /* ---- 服务网关子页：地址 / 令牌 两行 + 可用状态行 + 测连/保存/指纹重置 ---- */
     {
-        int gw_w = SET_W - (6 + SET_LABEL_W + 4) - 6;
+        lv_obj_t *body = s_sub_body[SET_SUB_GW];
 
-        lbl = label_new(page, "网关地址", UI_COL_ACCENT);
-        lv_obj_set_pos(lbl, 6, y + 6);
-        lv_obj_set_width(lbl, SET_LABEL_W);
-        s_gw_host_ta = ta_new(page, 6 + SET_LABEL_W + 4, y, gw_w, SET_TA_H);
+        form_row(body, "网关地址", &s_gw_host_ta, false);
         lv_textarea_set_max_length(s_gw_host_ta, GW_HOST_MAX);
-        lv_obj_add_event_cb(s_gw_host_ta, ta_focus_cb, LV_EVENT_FOCUSED, NULL);
-        y += SET_ROW_H; /* → 280 */
-
-        lbl = label_new(page, "令牌", UI_COL_ACCENT);
-        lv_obj_set_pos(lbl, 6, y + 6);
-        lv_obj_set_width(lbl, SET_LABEL_W);
-        s_gw_token_ta = ta_new(page, 6 + SET_LABEL_W + 4, y, gw_w, SET_TA_H);
-        lv_textarea_set_password_mode(s_gw_token_ta, true);
+        form_row(body, "令牌", &s_gw_token_ta, true);
         lv_textarea_set_max_length(s_gw_token_ta, GW_TOKEN_MAX);
-        lv_obj_add_event_cb(s_gw_token_ta, ta_focus_cb, LV_EVENT_FOCUSED, NULL);
-        y += SET_ROW_H; /* → 308 */
-
-        s_gw_avail_lbl = label_new(page, "网关：未连接", UI_COL_TEXT_MID);
-        lv_obj_set_pos(s_gw_avail_lbl, 6, y + 2);
-        lv_obj_set_width(s_gw_avail_lbl, 200);
-        lv_label_set_long_mode(s_gw_avail_lbl, LV_LABEL_LONG_DOT);
-        y += SET_LINE_H + 4; /* → 328 */
-
-        s_gw_test_btn = btn_new(page, 6, y, 84, UI_TOUCH_MIN, "测连", UI_DS_BTN_TEAL, gw_test_cb);
+        s_gw_avail_lbl = line_new(body, "网关：未连接", UI_COL_TEXT_MID);
+        s_kbd_hide[SET_SUB_GW] = s_gw_avail_lbl; /* R1：登记键盘弹出时要隐藏的状态行 */
+        row = btn_row_new(body);
+        s_kbd_anchor[SET_SUB_GW] = row; /* C1：锚点 = 末输入框后的按钮行 */
+        /* r3b D2/D4：三等分 94 宽（x=0/101/202）；测连=次要、指纹重置=危险红 */
+        s_gw_test_btn = btn_new(row, 0, 0, 94, UI_TOUCH_MIN, "测连", UI_DS_BTN_SECONDARY,
+                                gw_test_cb);
         s_gw_test_lbl = lv_obj_get_child(s_gw_test_btn, 0);
-        btn_new(page, 96, y, 96, UI_TOUCH_MIN, "保存网关", UI_DS_BTN_PRIMARY, gw_save_cb);
-        btn_new(page, 198, y, 116, UI_TOUCH_MIN, "指纹重置", UI_DS_BTN_WARN, gw_reset_pin_cb);
-        y += SET_BTN_STEP; /* → 370 */
+        btn_new(row, 101, 0, 94, UI_TOUCH_MIN, "保存", UI_DS_BTN_PRIMARY, gw_save_cb);
+        btn_new(row, 202, 0, 94, UI_TOUCH_MIN, "指纹重置", UI_DS_BTN_DANGER, gw_reset_pin_cb);
     }
 
-    /* 铃声音量行（v0.12.1 惊艳包 B）：左标签动态显示当前档 + 点按循环切换钮
-     * （与息屏钮同交互）。消费点为 kitchen/pomo 到点铃与留言提示音
-     * （audio_app_play_extern_vol 统一缩放）；白噪音（sleepbox 自有三档）
-     * 与备忘录回放不受影响。复核 19：旧版硬编码 y302 压住亮度滑条（仅余
-     * 8px 可拖），游标累加后随组推进，不再叠压 */
+    /* ---- 显示与声音子页：亮度 / 铃声音量 / 息屏 / 免息屏 四行（均为点按/拖动控件，
+     *      无输入框；息屏/免息屏文案由 power_labels_refresh 维护，回调不动） ---- */
     {
-        /* 左侧固定标签"铃声音量"，右侧按钮直接显示当前档位（点按循环）——与下面
-         * "认证：密码""息屏：5分"两钮同一交互。旧版把"铃声音量：标准"整句塞进
-         * 78px 的标签里，真机上折成两行 */
-        lbl = label_new(page, "铃声音量", UI_COL_TEXT_MID);
-        lv_obj_set_pos(lbl, 6, y + 12);
-        s_bellvol_btn = btn_new(page, 88, y, 132, UI_TOUCH_MIN, "标准", UI_DS_BTN_TEAL,
-                                bellvol_cb);
-        s_bellvol_lbl = lv_obj_get_child(s_bellvol_btn, 0);
-        ui_settings_bell_gain_pct(); /* lazy 读 KV 初始化档位缓存 */
-        bellvol_lbl_refresh();
-        y += SET_BTN_STEP; /* → 412 */
-    }
-
-    /* 亮度行（波 2b 新增）：滑条 40~100%，拖动实时生效；0=息屏不在范围。
-     * 免息屏开关同排收纳（屏显功耗三控件：亮度/息屏/免息屏 分两行）。
-     * P1-3 后本行位于 412 折叠线下（滚动 42px 可达），首屏优先给保存/网关。
-     * 左标签动态显示当前百分比："亮度 100%"（%为 ASCII，字表 0x20-0x7E 已含） */
-    s_bright_lbl = label_new(page, "亮度 100%", UI_COL_TEXT_MID);
-    lv_obj_set_pos(s_bright_lbl, 6, y + 12);
-    lv_obj_set_width(s_bright_lbl, 78);
-    lv_label_set_long_mode(s_bright_lbl, LV_LABEL_LONG_DOT);
-
-    s_bright_slider = lv_slider_create(page);
-    lv_obj_set_pos(s_bright_slider, 88, y);
-    /* 滑条 118 宽（88..206）：滑到最右时圆钮右缘约 218，不再压到 x=224 的免息屏钮
-     * （原 132 宽时圆钮探到 232，真机上盖住按钮左缘） */
-    lv_obj_set_size(s_bright_slider, 118, UI_TOUCH_MIN);
-    lv_slider_set_range(s_bright_slider, 40, 100);
-    {
+        lv_obj_t *body = s_sub_body[SET_SUB_DISP];
         int cur = (int)ui_power_brightness();
 
+        /* r3b D6：四行统一"左标签(x0 宽88) + 右控件(x96 宽132 高40 y4)"；
+         * 亮度百分比单独标签放滑条右侧（x236 宽60 右对齐） */
+        row = box_new(body, LV_PCT(100), SET_FORM_H); /* 亮度：标签 + 滑条 + 百分比 */
+        lbl = label_new(row, "亮度", UI_COL_TEXT_MID);
+        lv_obj_set_pos(lbl, 0, 14);
+        lv_obj_set_width(lbl, SET_FLBL_W);
+        s_bright_slider = lv_slider_create(row);
+        lv_obj_set_pos(s_bright_slider, 96, 4);
+        lv_obj_set_size(s_bright_slider, 132, UI_TOUCH_MIN);
+        lv_slider_set_range(s_bright_slider, 40, 100);
         if (cur < 40 || cur > 100) {
             cur = UI_POWER_BRIGHT_FULL; /* 默认 100；DIM/OFF 态读到的低值不进滑条 */
         }
         lv_slider_set_value(s_bright_slider, cur, LV_ANIM_OFF);
-        lv_label_set_text_fmt(s_bright_lbl, "亮度 %d%%", cur);
+        s_bright_lbl = label_new(row, "", UI_COL_TEXT_HI);
+        lv_obj_set_pos(s_bright_lbl, 236, 14);
+        lv_obj_set_width(s_bright_lbl, 60);
+        lv_label_set_long_mode(s_bright_lbl, LV_LABEL_LONG_DOT);
+        lv_obj_set_style_text_align(s_bright_lbl, LV_TEXT_ALIGN_RIGHT, 0);
+        lv_label_set_text_fmt(s_bright_lbl, "%d%%", cur);
+        lv_obj_add_event_cb(s_bright_slider, bright_slider_cb, LV_EVENT_VALUE_CHANGED, NULL);
+
+        row = box_new(body, LV_PCT(100), SET_FORM_H); /* 铃声音量：标签 + 档位钮 */
+        lbl = label_new(row, "铃声音量", UI_COL_TEXT_MID);
+        lv_obj_set_pos(lbl, 0, 14);
+        lv_obj_set_width(lbl, SET_FLBL_W);
+        s_bellvol_btn = btn_new(row, 96, 4, 132, UI_TOUCH_MIN, "标准", UI_DS_BTN_SECONDARY,
+                                bellvol_cb);
+        s_bellvol_lbl = lv_obj_get_child(s_bellvol_btn, 0);
+
+        row = box_new(body, LV_PCT(100), SET_FORM_H); /* 息屏：点按循环切换 */
+        lbl = label_new(row, "息屏时间", UI_COL_TEXT_MID);
+        lv_obj_set_pos(lbl, 0, 14);
+        lv_obj_set_width(lbl, SET_FLBL_W);
+        s_idle_btn = btn_new(row, 96, 4, 132, UI_TOUCH_MIN, "5 分", UI_DS_BTN_SECONDARY, idle_cb);
+        s_idle_lbl = lv_obj_get_child(s_idle_btn, 0);
+
+        row = box_new(body, LV_PCT(100), SET_FORM_H); /* 免息屏：点按切换 */
+        lbl = label_new(row, "免息屏", UI_COL_TEXT_MID);
+        lv_obj_set_pos(lbl, 0, 14);
+        lv_obj_set_width(lbl, SET_FLBL_W);
+        s_exempt_btn = btn_new(row, 96, 4, 132, UI_TOUCH_MIN, "开", UI_DS_BTN_SECONDARY,
+                               exempt_cb);
+        s_exempt_lbl = lv_obj_get_child(s_exempt_btn, 0);
     }
-    lv_obj_add_event_cb(s_bright_slider, bright_slider_cb, LV_EVENT_VALUE_CHANGED, NULL);
 
-    s_exempt_btn = btn_new(page, 224, y, 90, UI_TOUCH_MIN, "免息屏：开", UI_DS_BTN_SECONDARY,
-                           exempt_cb);
-    s_exempt_lbl = lv_obj_get_child(s_exempt_btn, 0);
-    y += SET_BTN_STEP; /* → 454：折叠线以下（row3/跳转行/提示行滚动可达） */
+    /* ---- 关于子页：版本 / 存储空间 / 内存（均只读） ---- */
+    {
+        lv_obj_t *body = s_sub_body[SET_SUB_ABOUT];
 
-    /* 动作行（保存/Wi-Fi/SSH/忘记）已按 P1-3 上移到 6 输入行之后（y=210），
-     * 这里不再重复创建——首屏不滚动即可见保存入口。 */
+        row = box_new(body, LV_PCT(100), SET_FORM_H); /* 版本 */
+        lbl = label_new(row, "版本", UI_COL_TEXT_MID);
+        lv_obj_set_pos(lbl, 0, 16);
+        lv_obj_set_width(lbl, SET_FLBL_W);
+        s_about_ver_lbl = label_new(row, SET_VERSION_STR, UI_COL_TEXT_HI);
+        lv_obj_set_pos(s_about_ver_lbl, SET_FLBL_W + UI_GAP, 16);
+        lv_obj_set_width(s_about_ver_lbl, SET_CARD_W - SET_FLBL_W - UI_GAP);
+        lv_label_set_long_mode(s_about_ver_lbl, LV_LABEL_LONG_DOT);
 
-    /* 认证切换 / 息屏循环 / 重置密钥（危险钮：二次确认弹窗，说明随弹窗展示） */
-    s_auth_btn = btn_new(page, 6, y, 100, UI_TOUCH_MIN, "认证：密码", UI_DS_BTN_SECONDARY, auth_cb);
-    s_auth_lbl = lv_obj_get_child(s_auth_btn, 0);
-    s_idle_btn = btn_new(page, 110, y, 96, UI_TOUCH_MIN, "息屏：5分", UI_DS_BTN_SECONDARY, idle_cb);
-    s_idle_lbl = lv_obj_get_child(s_idle_btn, 0);
-    btn_new(page, 210, y, 104, UI_TOUCH_MIN, "重置密钥", UI_DS_BTN_DANGER, reset_key_cb);
-    y += SET_BTN_STEP; /* → 496 */
+        row = box_new(body, LV_PCT(100), SET_FORM_H); /* 存储空间：总量/可用 */
+        lbl = label_new(row, "存储空间", UI_COL_TEXT_MID);
+        lv_obj_set_pos(lbl, 0, 16);
+        lv_obj_set_width(lbl, SET_FLBL_W);
+        s_about_fs_lbl = label_new(row, "-", UI_COL_TEXT_HI);
+        lv_obj_set_pos(s_about_fs_lbl, SET_FLBL_W + UI_GAP, 16);
+        lv_obj_set_width(s_about_fs_lbl, SET_CARD_W - SET_FLBL_W - UI_GAP);
+        lv_label_set_long_mode(s_about_fs_lbl, LV_LABEL_LONG_DOT);
+        if (0 == fs_app_space(&fs_total, &fs_free)) {
+            /* r3b D7：可用在前（原总量在前，已用>总量时误导） */
+            snprintf(buf, sizeof(buf), "%uM 可用 / %uM", (unsigned)(fs_free >> 20),
+                     (unsigned)(fs_total >> 20));
+            lv_label_set_text(s_about_fs_lbl, buf);
+        }
 
-    /* 跳转行：AI 对话 / AI 配置 / 蓝牙 / Wi-Fi 扫描（都走全屏覆盖层，不新增页签）。
-     * P0-5：此行旧版 y434 整颗在 412 容器外（蓝牙面板全仓唯一入口随之消失），
-     * 游标重排后滚动可达（滚到 s=142 时窗口 142..554 覆盖本行 496..536）。
-     * 阶段3-B：蓝牙钮原色 0x0e7490（色板外 cyan-700，审计 10 号 P1）收编为
-     * PURPLE——与 AI 配置/SSH/远程类"连接协议"语义同档，色板内唯一取值。 */
-    btn_new(page, 6, y, 74, UI_TOUCH_MIN, "AI 对话", UI_DS_BTN_PRIMARY, ai_chat_cb);
-    btn_new(page, 84, y, 74, UI_TOUCH_MIN, "AI 配置", UI_DS_BTN_PURPLE, ai_cfg_cb);
-    btn_new(page, 162, y, 52, UI_TOUCH_MIN, "蓝牙", UI_DS_BTN_PURPLE, bt_cb);
-    btn_new(page, 218, y, 96, UI_TOUCH_MIN, "Wi-Fi 扫描", UI_DS_BTN_TEAL, wifi_scan_cb);
-    y += SET_BTN_STEP; /* → 538 */
-
-    /* 底部一行：左=最近一次操作结果，右=内存只读（波 1 迁入文案，零新增字） */
-    s_msg_lbl = label_new(page, "点输入框即可输入", UI_COL_TEXT_LO);
-    lv_obj_set_pos(s_msg_lbl, 6, y);
-    lv_obj_set_width(s_msg_lbl, 196);
-    lv_label_set_long_mode(s_msg_lbl, LV_LABEL_LONG_DOT);
-
-    s_mem_lbl = label_new(page, "内存 0k/0k", UI_COL_TEXT_LO);
-    lv_obj_set_pos(s_mem_lbl, 206, y);
-    lv_obj_set_width(s_mem_lbl, 108);
-    lv_label_set_long_mode(s_mem_lbl, LV_LABEL_LONG_DOT);
-    lv_obj_set_style_text_align(s_mem_lbl, LV_TEXT_ALIGN_RIGHT, 0);
+        /* r3b D7：内存改"左标签 + 值"（原整行暗灰小字） */
+        row = box_new(body, LV_PCT(100), SET_FORM_H); /* 内存：500ms 随状态刷新 */
+        lbl = label_new(row, "内存", UI_COL_TEXT_MID);
+        lv_obj_set_pos(lbl, 0, 16);
+        lv_obj_set_width(lbl, SET_FLBL_W);
+        s_mem_lbl = label_new(row, "-", UI_COL_TEXT_HI);
+        lv_obj_set_pos(s_mem_lbl, SET_FLBL_W + UI_GAP, 16);
+        lv_obj_set_width(s_mem_lbl, SET_CARD_W - SET_FLBL_W - UI_GAP);
+        lv_label_set_long_mode(s_mem_lbl, LV_LABEL_LONG_DOT);
+    }
 
     load_wifi_cfg();
     load_ssh_cfg();
     load_gw_cfg();
     power_labels_refresh();
     status_refresh();
+    hub_refresh();
     lv_timer_create(status_timer_cb, 500, NULL);
+    lv_timer_create(kbd_hide_timer_cb, 100, NULL); /* C4：键盘收起回弹检测 */
 
-    PR_NOTICE("SET page ready: fields=6, kv key=%s", SSH_CFG_KV_KEY);
+    PR_NOTICE("SET page ready: hub + %d sub pages, kv key=%s", SET_SUB_N, SSH_CFG_KV_KEY);
 
     return page;
 }
-
 void ui_settings_on_show(void)
 {
     status_refresh();
@@ -1200,4 +1605,5 @@ void ui_settings_on_hide(void)
      * 页根），on_hide 不关会残留在新页之上遮住整屏。confirm_close 幂等，
      * 无弹窗时安全空操作。 */
     confirm_close();
+    key_view_close(); /* D8 公钥面板同挂屏幕级：切页不关会残留遮住整屏（同 P3-4） */
 }

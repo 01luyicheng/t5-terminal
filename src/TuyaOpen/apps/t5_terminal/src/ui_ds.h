@@ -330,6 +330,24 @@ void ui_ds_badge_register(int app_id, ui_ds_badge_fn fn);
 /** 心跳刷新：按注册的 provider 逐格 set_badge（启动器 1s timer 调用） */
 void ui_ds_badge_refresh(void);
 
+/* ---------------- 导航行 ui_ds_nav_row（§3.9，中心页"名称……状态 >"） ------- */
+
+#define UI_DS_NAV_H 48 /* 导航行高（组内行距 0；行间 1px 分隔线由组件绘制） */
+
+/** 分组导航行：行高恒 UI_DS_NAV_H、全行可点（≥40 触控）、按下态 PRESSED。
+ * 追加式定位：parent 非 flex 时第 N 行 y=N*48（调用方按行数给卡片高
+ * n*UI_DS_NAV_H）；parent 为 flex 列时由布局接管位置。非首行自带 1px
+ * 顶部分隔线（UI_COL_BORDER）。行内布局：名称 x12（16px，TEXT_HI）；
+ * 状态值右对齐（TEXT_MID，宽上限 140，DOT 截断）；行尾 ">"（TEXT_LO）。
+ * cb 经 LV_EVENT_CLICKED 触发，实参取 lv_obj_get_user_data(row)（应用
+ * 自设，如子页枚举值）；cb=NULL 则组件不接线，应用可自行对该行
+ * add_event_cb（沿用旧 lv_event_cb_t 回调，如打开既有覆盖层）。
+ * 子件顺序 [分隔线?]名称/值/">"：set_value 按倒数第 2 个子件定位。 */
+lv_obj_t *ui_ds_nav_row(lv_obj_t *parent, const char *title, ui_ds_btn_cb_t cb);
+
+/** 更新状态值（NULL=清空；文本没变也直接 set，重绘抑制由调用方缓存） */
+void ui_ds_nav_row_set_value(lv_obj_t *row, const char *text);
+
 /* ---------------- 组件库自测壳（§7 附录） ---------------- */
 
 /** 依次铺 shell/list(空态)/btn 五态/modal 两型，串口输出几何断言结果。

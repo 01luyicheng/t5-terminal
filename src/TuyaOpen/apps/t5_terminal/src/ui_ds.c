@@ -1614,6 +1614,81 @@ void ui_ds_badge_refresh(void)
     }
 }
 
+/* ---------------- 导航行 ui_ds_nav_row（设置中心页等"名称……状态 >"行） ------- */
+
+static void nav_row_click_cb(lv_event_t *e)
+{
+    ui_ds_btn_cb_t cb = (ui_ds_btn_cb_t)lv_event_get_user_data(e);
+    lv_obj_t *row = (lv_obj_t *)lv_event_get_target(e);
+
+    if (NULL != cb) {
+        cb(lv_obj_get_user_data(row));
+    }
+}
+
+lv_obj_t *ui_ds_nav_row(lv_obj_t *parent, const char *title, ui_ds_btn_cb_t cb)
+{
+    /* 追加式定位：parent 非 flex 时第 idx 行放 y=idx*48（行高 48、无行距）；
+     * parent 是 flex 列时 y 设置被布局覆盖，同样成立。宽度用 lv_pct(100)：
+     * 创建时父容器 coords 可能尚未刷新（lv_obj_get_content_width 会读到 0，
+     * v0.13.0-r3 真机教训），百分比宽由布局阶段解析，跟随卡片宽度 */
+    int idx = (int)lv_obj_get_child_count(parent);
+    lv_obj_t *row = ds_deco(parent, 0, idx * UI_DS_NAV_H, 320, UI_DS_NAV_H);
+    lv_obj_t *val = NULL;
+    lv_obj_t *chv = NULL;
+    lv_obj_t *ttl = NULL;
+
+    lv_obj_set_width(row, LV_PCT(100));
+    lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_style_bg_color(row, lv_color_hex(UI_COL_PRESSED), LV_STATE_PRESSED);
+    lv_obj_set_style_bg_opa(row, LV_OPA_COVER, LV_STATE_PRESSED);
+
+    if (idx > 0) { /* 组内分隔线：非首行画 1px 顶线（首行贴卡片圆角无线） */
+        lv_obj_t *sep = ds_deco(row, 0, 0, 320, 1);
+
+        lv_obj_set_width(sep, LV_PCT(100));
+        lv_obj_set_style_bg_color(sep, lv_color_hex(UI_COL_BORDER), 0);
+        lv_obj_set_style_bg_opa(sep, LV_OPA_COVER, 0);
+    }
+
+    /* 名称：距左 12（自动宽；约定 title 为短词，避免压到右侧状态值区） */
+    ttl = ds_label(row, 0, 0, 0, title, UI_COL_TEXT_HI);
+    lv_obj_set_pos(ttl, UI_PAD_PAGE, 16);
+
+    /* 状态值：右对齐（右缘距行右 20）、宽上限 140、DOT；右对齐跟随行宽 */
+    val = ds_label(row, 0, 0, 140, "", UI_COL_TEXT_MID);
+    lv_obj_align(val, LV_ALIGN_TOP_RIGHT, -20, 16);
+    lv_obj_set_style_text_align(val, LV_TEXT_ALIGN_RIGHT, 0);
+
+    /* 行尾 ">"：TEXT_LO，右缘距行右 8 */
+    chv = ds_label(row, 0, 0, 12, ">", UI_COL_TEXT_LO);
+    lv_obj_align(chv, LV_ALIGN_TOP_RIGHT, -8, 16);
+
+    if (NULL != cb) {
+        lv_obj_add_event_cb(row, nav_row_click_cb, LV_EVENT_CLICKED, (void *)cb);
+    }
+    return row;
+}
+
+void ui_ds_nav_row_set_value(lv_obj_t *row, const char *text)
+{
+    int n = 0;
+    lv_obj_t *val = NULL;
+
+    if (NULL == row) {
+        return;
+    }
+    n = (int)lv_obj_get_child_count(row);
+    if (n < 2) {
+        return;
+    }
+    /* 子件顺序 [分隔线?]名称/值/">"：值 = 倒数第 2 个（见 ui_ds_nav_row） */
+    val = lv_obj_get_child(row, n - 2);
+    if (NULL != val) {
+        lv_label_set_text(val, (NULL != text) ? text : "");
+    }
+}
+
 /* =========================================================
  * 组件库自测壳（§7 附录）：仅自测镜像接线（挂 ui_selftest 调用），
  * 交付固件不引用不执行
