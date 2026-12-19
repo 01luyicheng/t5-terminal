@@ -34,7 +34,9 @@
  * 后台完成的唯一补报面；重启即清（瞬时事件语义，与 note 的 KV 簿记不同口径）。
  *
  * 字体：格子中文名与分组标题全部经 lv_font_cjk_16 字表核对（工具/媒体/文件
- * 为 M2 核对；v0.10 追加的 生活/下载/番茄钟 静态脚本核对通过）；
+ * 为 M2 核对；v0.10 追加的 生活/下载/番茄钟 静态脚本核对通过；r5 分组调整
+ * 未新增文案——"计时器"自"工具"组移"生活"组，排在"番茄钟"之后，工具组
+ * 6 格、生活组 4 格）；
  * 图标用 LV_SYMBOL_*（FontAwesome 区段，随 montserrat 24px 字模编译进固件，
  * 24px 来自 Fonts_Kconfig 的 CONFIG_LV_FONT_MONTSERRAT_24 default y，
  * app_default.config 未显式列出——v0.12 审查纠正原"config 已开 24px"失实
@@ -76,15 +78,14 @@ typedef struct {
     int cell_n;
 } lch_group_t;
 
-/* 工具组 7 格：媒体/文件为 M2 降级入口（对象仍 RESIDENT 常驻）；
+/* 工具组 6 格（r5：原 7 格，"计时器"移"生活"组后正好两行）：媒体/文件为
+ * M2 降级入口（对象仍 RESIDENT 常驻）；
  * v0.10 追加"下载"（ON_DEMAND，UI_APP_ID_DL）；
  * v0.11 追加"备忘录"/"电子书"（ON_DEMAND，UI_APP_ID_MEMO/BOOK）；
- * v0.12 追加"计时器"（ON_DEMAND，UI_APP_ID_KITCHEN，wip_wave3b）；
+ * v0.12 曾追加"计时器"（wip_wave3b），r5 移入"生活"组；
  * r4d 追加"录音机"（ON_DEMAND，UI_APP_ID_RECORDER，相机页录音功能迁出）。
  * 图标：LV_SYMBOL_AUDIO（0xF001）/ LV_SYMBOL_FILE（0xF158）均确认在
  * montserrat_24 的 FontAwesome 区段 unicode 表内（静态核对）；
- * v0.12 的 LV_SYMBOL_BELL（0xF0F3，lv_symbol_def.h:206，到点响铃语义）同区段
- * 已核对（v9 无 LV_SYMBOL_TIMER 字形，备选 REFRESH 语义不合）；
  * r4d 的 LV_SYMBOL_EDIT（0xF304，备忘录新图标）同区段已核对（任务建议的
  * LV_SYMBOL_LIST 实为 0xF00B 也在表内，但九宫格语义弱于"笔"，取 EDIT） */
 static const lch_cell_t k_tool_cells[] = {
@@ -97,15 +98,19 @@ static const lch_cell_t k_tool_cells[] = {
                                                      * lv_font_montserrat_24.c 的
                                                      * unicode_list_1 字形表内） */
     {LV_SYMBOL_FILE,      "电子书", UI_APP_ID_BOOK},
-    {LV_SYMBOL_BELL,      "计时器", UI_APP_ID_KITCHEN},
 };
 
-/* "生活"组：番茄钟 / 留言机 / 睡眠盒（均为 ON_DEMAND）。
+/* "生活"组：番茄钟 / 计时器 / 留言机 / 睡眠盒（均为 ON_DEMAND）。
+ * r5："计时器"（UI_APP_ID_KITCHEN）自"工具"组移入，排"番茄钟"之后——
+ * 语义同类（都是计时/提醒），生活组 4 格；"工具"组收敛为 6 格两行。
  * 图标都取自 montserrat_24 实际编入的 FontAwesome 字形（0xF021 / 0xF0E0 /
  * 0xF027）：番茄钟用循环箭头表"一轮轮专注"；睡眠盒用声音图标表"白噪音"
- * （旧图标分别是 STOP 的实心方块和电源符号，语义都不对） */
+ * （旧图标分别是 STOP 的实心方块和电源符号，语义都不对）；
+ * "计时器"沿用 v0.12 的 LV_SYMBOL_BELL（0xF0F3，lv_symbol_def.h:206，
+ * 到点响铃语义，已核对；v9 无 LV_SYMBOL_TIMER 字形，备选 REFRESH 语义不合） */
 static const lch_cell_t k_life_cells[] = {
     {LV_SYMBOL_REFRESH,    "番茄钟", UI_APP_ID_POMO},
+    {LV_SYMBOL_BELL,       "计时器", UI_APP_ID_KITCHEN},
     {LV_SYMBOL_ENVELOPE,   "留言机", UI_APP_ID_NOTE},
     {LV_SYMBOL_VOLUME_MID, "睡眠盒", UI_APP_ID_SLEEP},
 };

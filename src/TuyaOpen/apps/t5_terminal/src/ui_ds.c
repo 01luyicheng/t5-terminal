@@ -463,6 +463,10 @@ ui_ds_page_t *ui_ds_page_shell(lv_obj_t *parent, const ui_ds_page_cfg_t *cfg)
     pg->body = ds_deco(pg->root, 0, 44, 320, 332);
     pg->status_lbl = ds_label(pg->root, 8, 380, 304,
                               (NULL != cfg->status0) ? cfg->status0 : "", UI_COL_TEXT_LO);
+    /* 高度固定 20（单行）：ds_label 只定宽、高度随内容走，长文案会自动换行
+     * 成两行、第二行掉出屏幕底（页高 412，y380+40 越界，r5b 实测 [8,448
+     * 311,487]）；固定高度后 DOT 截断按宽生效，超长文案一律单行 */
+    lv_obj_set_height(pg->status_lbl, 20);
     return pg;
 }
 

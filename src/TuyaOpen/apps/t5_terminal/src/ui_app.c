@@ -34,7 +34,8 @@
 #include "ui_ebook.h"/* v0.11：电子书页（启动器"工具"组，ON_DEMAND） */
 #include "ui_note.h" /* v0.11：玄关留言机页（启动器"生活"组，ON_DEMAND） */
 #include "ui_sleep.h" /* v0.12：睡眠盒页（启动器"生活"组，ON_DEMAND，wip_wave3b） */
-#include "ui_kitchen.h"/* v0.12：厨房计时页（启动器"工具"组，ON_DEMAND，wip_wave3b） */
+#include "ui_kitchen.h"/* r5：计时器页（启动器"生活"组，ON_DEMAND；原名厨房计时页，
+                        * v0.12 wip_wave3b 引入，r5 更名并移组） */
 #include "ui_recorder.h"/* r4d：录音机页（启动器"工具"组，ON_DEMAND——相机页
                          * 录音/回放/保存功能迁出的独立应用） */
 #include "sleepbox.h" /* v0.12：睡眠盒数据层（P9c 探针；原心跳弹回钩子已迁
@@ -299,8 +300,9 @@ static void build_recorder(lv_obj_t *page)
 
  * name 全部经 lv_font_cjk_16 字表核对（时/钟/终/端/远/程/应/用/配/置/媒/体/
  * 文/件 + v0.10 的 下/载/番/茄/钟 + v0.11 的 备/忘/录/电/子/书/留/言/机 +
- * v0.12 的 睡/眠/厨/房）。legacy_page：>=0 = 占用该 tab；-1 = 纯注册表应用
- * （启动器格子进入）。
+ * v0.12 的 睡/眠 + r5 的 计/时/器——"计时器"原名"厨房"，r5 应用更名，
+ * 三字已在启动器格子文案里核对过）。legacy_page：>=0 = 占用该 tab；-1 = 纯
+ * 注册表应用（启动器格子进入）。
  * 媒体/文件保持 RESIDENT：相机 YUV 双缓冲 230KB 等大块内存"建一次反复显隐"
  * 的语义不可破坏，只是前台入口从 tab 换成了启动器格子。
  * DL/POMO/MEMO/BOOK/NOTE/SLEEP/KITCHEN 为 ON_DEMAND：launch 建、close 销毁；
@@ -339,7 +341,7 @@ static const ui_app_desc_t s_apps[UI_APP_ID_COUNT] = {
                             build_note,     ui_note_on_show,     ui_note_on_hide,    ui_note_destroy},
     [UI_APP_ID_SLEEP]    = {"睡眠", -1,               APP_FLAGS_ON_DEMAND, 260,
                             build_sleep,    ui_sleep_on_show,    ui_sleep_on_hide,   ui_sleep_destroy},
-    [UI_APP_ID_KITCHEN]  = {"厨房", -1,               APP_FLAGS_ON_DEMAND, 120,
+    [UI_APP_ID_KITCHEN]  = {"计时器", -1,             APP_FLAGS_ON_DEMAND, 120,
                             build_kitchen,  ui_kitchen_on_show,  ui_kitchen_on_hide, ui_kitchen_destroy},
     [UI_APP_ID_RECORDER] = {"录音机", -1,             APP_FLAGS_ON_DEMAND, 60,
                             build_recorder, ui_recorder_on_show, ui_recorder_on_hide, ui_recorder_destroy},
