@@ -76,19 +76,26 @@ typedef struct {
     int cell_n;
 } lch_group_t;
 
-/* 工具组 5 格：媒体/文件为 M2 降级入口（对象仍 RESIDENT 常驻）；
+/* 工具组 7 格：媒体/文件为 M2 降级入口（对象仍 RESIDENT 常驻）；
  * v0.10 追加"下载"（ON_DEMAND，UI_APP_ID_DL）；
  * v0.11 追加"备忘录"/"电子书"（ON_DEMAND，UI_APP_ID_MEMO/BOOK）；
- * v0.12 追加"计时器"（ON_DEMAND，UI_APP_ID_KITCHEN，wip_wave3b）。
+ * v0.12 追加"计时器"（ON_DEMAND，UI_APP_ID_KITCHEN，wip_wave3b）；
+ * r4d 追加"录音机"（ON_DEMAND，UI_APP_ID_RECORDER，相机页录音功能迁出）。
  * 图标：LV_SYMBOL_AUDIO（0xF001）/ LV_SYMBOL_FILE（0xF158）均确认在
  * montserrat_24 的 FontAwesome 区段 unicode 表内（静态核对）；
  * v0.12 的 LV_SYMBOL_BELL（0xF0F3，lv_symbol_def.h:206，到点响铃语义）同区段
- * 已核对（v9 无 LV_SYMBOL_TIMER 字形，备选 REFRESH 语义不合） */
+ * 已核对（v9 无 LV_SYMBOL_TIMER 字形，备选 REFRESH 语义不合）；
+ * r4d 的 LV_SYMBOL_EDIT（0xF304，备忘录新图标）同区段已核对（任务建议的
+ * LV_SYMBOL_LIST 实为 0xF00B 也在表内，但九宫格语义弱于"笔"，取 EDIT） */
 static const lch_cell_t k_tool_cells[] = {
     {LV_SYMBOL_IMAGE,     "相机", UI_APP_ID_MEDIA},
+    {LV_SYMBOL_AUDIO,     "录音机", UI_APP_ID_RECORDER}, /* r4d：相机页录音功能迁出为独立应用 */
     {LV_SYMBOL_DIRECTORY, "文件", UI_APP_ID_FILES},
     {LV_SYMBOL_DOWNLOAD,  "下载", UI_APP_ID_DL},
-    {LV_SYMBOL_AUDIO,     "备忘录", UI_APP_ID_MEMO},
+    {LV_SYMBOL_EDIT,      "备忘录", UI_APP_ID_MEMO}, /* r4d：AUDIO 让给录音机，改用 EDIT
+                                                     * （0xF304，笔——记录语义；已核对在
+                                                     * lv_font_montserrat_24.c 的
+                                                     * unicode_list_1 字形表内） */
     {LV_SYMBOL_FILE,      "电子书", UI_APP_ID_BOOK},
     {LV_SYMBOL_BELL,      "计时器", UI_APP_ID_KITCHEN},
 };

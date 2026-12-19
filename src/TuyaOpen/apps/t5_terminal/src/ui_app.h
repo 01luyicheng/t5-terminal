@@ -75,7 +75,9 @@ typedef enum {
                              * wip_wave3b——白噪音/睡前模式/渐亮闹钟） */
     UI_APP_ID_KITCHEN = 13, /* v0.12：厨房多路计时器（启动器"工具"组，ON_DEMAND，
                              * wip_wave3b——3 路并行/响铃排队/常用时长记忆） */
-    UI_APP_ID_COUNT = 14,
+    UI_APP_ID_RECORDER = 14, /* r4d：录音机（启动器"工具"组，ON_DEMAND——相机页
+                              * 录音/回放/保存功能迁出的独立应用） */
+    UI_APP_ID_COUNT = 15,
 } ui_app_id_t;
 
 typedef enum {

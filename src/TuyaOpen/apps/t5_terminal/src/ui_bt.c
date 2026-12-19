@@ -41,6 +41,25 @@ static char s_empty_buf[48];  /* 上次空态文案（没变不重复 set） */
 static bool s_sw_last = false;  /* 上次开关态（变化才改按钮文案/色） */
 static bool s_sw_init = false;
 
+/* r4d P1：最近一次操作（开关/扫描/连接/断开）的同步失败原因。
+ * 底层 bt_app_msg() 多数时候是状态回声（"蓝牙已开启""扫描中…"等），不能
+ * 一律当错误染红；只有操作本身返回非 0 才收消息进 s_err */
+static char s_err[96] = "";
+
+/* 操作结果记账：rt != 0 = 同步失败，收 bt_app_msg() 当错误文案；rt == 0 清空。
+ * 异步报错（连接失败/扫描启动失败等沿）不在本函数职责内，
+ * 由 bt_refresh 状态行优先级 2 承接 */
+static void op_result(int rt)
+{
+    const char *msg = bt_app_msg();
+
+    if (0 != rt && NULL != msg && '\0' != msg[0]) {
+        snprintf(s_err, sizeof(s_err), "%s", msg);
+    } else {
+        s_err[0] = '\0';
+    }
+}
+
 /* 页头"扫描"：蓝牙未开启什么都不做（状态行由定时器维持"蓝牙未开启"）；
  * 正在扫描 → 停止；否则 → 开始 */
 static void scan_toggle_cb(void)
@@ -48,14 +67,14 @@ static void scan_toggle_cb(void)
     if (!bt_app_enabled()) {
         return;
     }
-    (void)bt_app_scan(BT_APP_SCANNING != bt_app_state());
+    op_result(bt_app_scan(BT_APP_SCANNING != bt_app_state()));
 }
 
 /* 开关行右侧按钮：开↔关（关闭时底层先停扫描并断开） */
 static void power_toggle_cb(void *ud)
 {
     (void)ud;
-    (void)bt_app_enable(!bt_app_enabled());
+    op_result(bt_app_enable(!bt_app_enabled()));
 }
 
 /* 点设备行：点的是当前已连接的对端 → 断开；否则 → 连接。
@@ -73,9 +92,9 @@ static void list_click_cb(const ui_ds_list_item_t *it)
     idx = (int)(intptr_t)it->ud;
     if (BT_APP_CONNECTED == bt_app_state() && '\0' != bt_app_peer_name()[0] &&
         bt_app_dev_get(idx, &dev) && 0 == strcmp(dev.name, bt_app_peer_name())) {
-        (void)bt_app_disconnect();
+        op_result(bt_app_disconnect());
     } else {
-        (void)bt_app_connect(idx);
+        op_result(bt_app_connect(idx));
     }
 }
 
@@ -105,44 +124,62 @@ static void bt_refresh(void)
         ui_ds_btn_set_style(s_sw_btn, on ? UI_DS_BTN_SUCCESS : UI_DS_BTN_SECONDARY);
     }
 
-    /* ---- 页壳状态行：底层报错优先（ERR），其次按状态给语义色 ---- */
-    if (NULL != msg && '\0' != msg[0]) {
-        snprintf(buf, sizeof(buf), "%s", msg);
-    } else {
-        switch (st) {
-        case BT_APP_IDLE:
-            snprintf(buf, sizeof(buf), "已开启，未连接");
-            break;
-        case BT_APP_SCANNING:
-            snprintf(buf, sizeof(buf), "扫描中…（%d 台），再点「扫描」停止", n);
-            break;
-        case BT_APP_LINKING:
-            snprintf(buf, sizeof(buf), "正在连接 …");
-            break;
-        case BT_APP_CONNECTED:
-            snprintf(buf, sizeof(buf), "已连接 %s", (NULL != peer) ? peer : "");
-            break;
-        case BT_APP_OFF:
-        default:
-            snprintf(buf, sizeof(buf), "蓝牙未开启");
-            break;
-        }
-    }
-    if (0 != strcmp(buf, s_status_buf)) {
+    /* ---- 页壳状态行（r4d P1 优先级）：1 同步操作失败 s_err（ERR）；
+     * 2 异步报错（底层消息以"连接失败/蓝牙初始化失败/扫描启动失败"开头，
+     * ERR）；3 断开后的"已断开（原因…）"回声（WARN）；4 状态回声（按状态
+     * 给语义色）。注意"蓝牙未开启""扫描中…"等回声不再一律染红 ---- */
+    {
         ui_ds_st_t stx = UI_DS_ST_INFO;
 
-        if (NULL != msg && '\0' != msg[0]) {
+        if ('\0' != s_err[0]) {
+            snprintf(buf, sizeof(buf), "%s", s_err);
             stx = UI_DS_ST_ERR;
-        } else if (BT_APP_CONNECTED == st) {
-            stx = UI_DS_ST_OK;
-        } else if (BT_APP_SCANNING == st || BT_APP_LINKING == st) {
+        } else if (NULL != msg && (0 == strncmp(msg, "连接失败", 12) ||
+                 0 == strncmp(msg, "蓝牙初始化失败", 21) ||
+                 0 == strncmp(msg, "扫描启动失败", 18))) {
+            snprintf(buf, sizeof(buf), "%s", msg);
+            stx = UI_DS_ST_ERR;
+        } else if (BT_APP_IDLE == st && NULL != msg && 0 == strncmp(msg, "已断开", 9)) {
+            snprintf(buf, sizeof(buf), "%s", msg); /* 如"已断开（原因 0x..）" */
             stx = UI_DS_ST_WARN;
+        } else {
+            switch (st) {
+            case BT_APP_IDLE:
+                snprintf(buf, sizeof(buf), "已开启，未连接");
+                stx = UI_DS_ST_INFO;
+                break;
+            case BT_APP_SCANNING:
+                snprintf(buf, sizeof(buf), "扫描中…（%d 台），再点「扫描」停止", n);
+                stx = UI_DS_ST_WARN;
+                break;
+            case BT_APP_LINKING:
+                snprintf(buf, sizeof(buf), "正在连接 …");
+                stx = UI_DS_ST_WARN;
+                break;
+            case BT_APP_CONNECTED:
+                snprintf(buf, sizeof(buf), "已连接 %s", (NULL != peer) ? peer : "");
+                stx = UI_DS_ST_OK;
+                break;
+            case BT_APP_OFF:
+            default:
+                snprintf(buf, sizeof(buf), "蓝牙未开启");
+                stx = UI_DS_ST_INFO;
+                break;
+            }
         }
-        snprintf(s_status_buf, sizeof(s_status_buf), "%s", buf);
-        ui_ds_page_status(s_pg, s_status_buf, stx);
+        if (0 != strcmp(buf, s_status_buf)) {
+            snprintf(s_status_buf, sizeof(s_status_buf), "%s", buf);
+            ui_ds_page_status(s_pg, s_status_buf, stx);
+        }
     }
 
-    /* ---- 设备列表（状态/数量任一变化才重建；rssi 过期按规格不追刷）---- */
+    /* ---- 设备列表（状态/数量任一变化才重建；rssi 过期按规格不追刷）----
+     * r4d P2：蓝牙未开启时显示用的设备数量当 0——关闭后之前扫到的设备行
+     * 不再残留（列表清空 + 空态"蓝牙未开启"）。放在提前返回判断之前，
+     * 保证 OFF 态下 n 压 0 也能触发一次重建 */
+    if (!on) {
+        n = 0;
+    }
     if (st == s_last_st && n == s_last_n) {
         s_prev_st = st;
         return;

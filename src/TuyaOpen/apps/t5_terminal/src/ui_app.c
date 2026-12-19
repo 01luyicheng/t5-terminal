@@ -1,6 +1,6 @@
 /**
  * @file ui_app.c
- * @brief M2 主界面：状态栏 / 5 固定标签栏 / 14 应用注册表 / 启动器 / 自测
+ * @brief M2 主界面：状态栏 / 5 固定标签栏 / 15 应用注册表 / 启动器 / 自测
  * （v0.12：注册表追加 睡眠盒/厨房计时器 2 个 ON_DEMAND（wip_wave3b）。
  *   波 1（UI 打磨）：v0.12 的 sleepbox 专用响铃弹回钩子迁入全局提示层
  *   ui_notify（__ui_1s_cb 消费事件：RING/ALARM 亮屏+弹回，见 ui_notify.c）；
@@ -35,6 +35,8 @@
 #include "ui_note.h" /* v0.11：玄关留言机页（启动器"生活"组，ON_DEMAND） */
 #include "ui_sleep.h" /* v0.12：睡眠盒页（启动器"生活"组，ON_DEMAND，wip_wave3b） */
 #include "ui_kitchen.h"/* v0.12：厨房计时页（启动器"工具"组，ON_DEMAND，wip_wave3b） */
+#include "ui_recorder.h"/* r4d：录音机页（启动器"工具"组，ON_DEMAND——相机页
+                         * 录音/回放/保存功能迁出的独立应用） */
 #include "sleepbox.h" /* v0.12：睡眠盒数据层（P9c 探针；原心跳弹回钩子已迁
                        * ui_notify——sleepbox.c __goto_ring 置沿 post ALARM） */
 #include "kitchen.h"  /* v0.12：厨房计时数据层（P9d 探针，stats_mute 包裹） */
@@ -288,6 +290,11 @@ static void build_kitchen(lv_obj_t *page)
     ui_kitchen_create(page);
 }
 
+static void build_recorder(lv_obj_t *page)
+{
+    ui_recorder_create(page);
+}
+
 /* ---------- 应用注册表（M2 7 应用 + v0.10 DL/POMO + v0.11 MEMO/BOOK/NOTE + v0.12 SLEEP/KITCHEN） ----------
 
  * name 全部经 lv_font_cjk_16 字表核对（时/钟/终/端/远/程/应/用/配/置/媒/体/
@@ -334,6 +341,8 @@ static const ui_app_desc_t s_apps[UI_APP_ID_COUNT] = {
                             build_sleep,    ui_sleep_on_show,    ui_sleep_on_hide,   ui_sleep_destroy},
     [UI_APP_ID_KITCHEN]  = {"厨房", -1,               APP_FLAGS_ON_DEMAND, 120,
                             build_kitchen,  ui_kitchen_on_show,  ui_kitchen_on_hide, ui_kitchen_destroy},
+    [UI_APP_ID_RECORDER] = {"录音机", -1,             APP_FLAGS_ON_DEMAND, 60,
+                            build_recorder, ui_recorder_on_show, ui_recorder_on_hide, ui_recorder_destroy},
 };
 
 /* 编译期锁定两套索引的取值布局（M1 教训：值错位只有运行时断言才发现）：
@@ -341,7 +350,7 @@ static const ui_app_desc_t s_apps[UI_APP_ID_COUNT] = {
  * VNC 常驻，下载等按需）都从启动器进入。结构映射（每个 tab 恰有一个归属应用、
  * 顺序与标签栏一致）在 P8 自测段做运行时断言。 */
 typedef char __ui_page_cnt_check[(UI_PAGE_COUNT == 3) ? 1 : -1];
-typedef char __ui_app_cnt_check[(UI_APP_ID_COUNT == 14) ? 1 : -1];
+typedef char __ui_app_cnt_check[(UI_APP_ID_COUNT == 15) ? 1 : -1];
 typedef char __ui_tab_clock_check[(UI_PAGE_CLOCK == 0) ? 1 : -1];
 typedef char __ui_tab_lch_check[(UI_PAGE_LAUNCHER == 1) ? 1 : -1];
 typedef char __ui_tab_set_check[(UI_PAGE_SETTINGS == 2) ? 1 : -1];
@@ -1500,7 +1509,7 @@ void ui_selftest(void)
          * kitchen_deinit 释放铃缓冲、重建时重分配（差值 ≈0） */
         {
             static const int od_ids[] = {UI_APP_ID_MEMO, UI_APP_ID_BOOK, UI_APP_ID_NOTE,
-                                         UI_APP_ID_SLEEP, UI_APP_ID_KITCHEN};
+                                         UI_APP_ID_SLEEP, UI_APP_ID_KITCHEN, UI_APP_ID_RECORDER};
             int i;
 
             for (i = 0; i < (int)(sizeof(od_ids) / sizeof(od_ids[0])); i++) {
