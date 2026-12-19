@@ -9,8 +9,9 @@
  *   回调传 item 指针（禁 index，G2 教训组件化）；播放高亮经 set_active；
  * - 弹窗：ui_ds_modal×2——删除确认（danger 型）与录音挽留（back_gate 拦截
  *   返回键 + danger 弹窗），遮罩/面板/按钮几何组件内定，挂 pg 根（M1 规矩）；
- * - 按钮：ui_ds_btn_at 3 键（录音 DANGER / 停止 SECONDARY / 刷新 SECONDARY），
- *   停止禁用态经 ui_ds_btn_set_enabled（沿触发）；
+ * - 按钮（r7a 精简）：主钮录音/停止一体（DANGER↔MUTED）+ 播放/转写/朗读
+ *   一行三键（"播放"钮兼停回放/停 TTS），"刷新"上收页头主操作槽；
+ *   按钮形态 timer 沿触发同步（缓存比较）；
  * - 状态行：ui_ds_page_status（shell 拥有，y=380 底部，位置按模板收敛）。
  *
  * 保留的既有修复（M2/M2b/wave3 成果，一条不丢）：
@@ -34,8 +35,8 @@
  *
  * v0.13 网关交互（ECS 服务网关：G1 TTS 朗读 + G2 ASR 转文字，设计 §5.3/§6/§7）：
  * - 交互形态取舍：行内右端已有"删"钮，再塞"转/读"两个 32+px 钮会挤爆 320px
- *   （行副文本"时长"需保留）。故采用【底部动作行】方案——在既有 3 键行
- *   （录音/停止/刷新）下方新增第 2 行 4 键（播放/转写/朗读/停止），每键 72x40
+ *   （行副文本"时长"需保留）。故采用【底部动作行】方案——r7a 精简后为
+ *   主钮（录音/停止一体）+ 一行 3 键（播放/转写/朗读），每键 92x40
  *   达 M1/M3 触控下限；列表行本体、行内删钮、播放/删除/录音挽留/假边沿守卫
  *   逻辑一律不动。播放/删除在动作行复用 row_click_cb/row_del_cb 通路（按当前
  *   选中行名走同一确认与状态分支），避免双份逻辑漂移。
@@ -85,14 +86,12 @@ static void gw_release_inflight(void); /* 页面不可见/销毁：停轮询+释
 static ui_ds_page_t *s_pg = NULL;    /* 页骨架（shell） */
 static ui_ds_list_t *s_list = NULL;  /* 列表组件 */
 static lv_obj_t *s_bar = NULL;       /* 回放进度条（body 内自摆） */
-static lv_obj_t *s_stop_btn = NULL;  /* 停止按钮（禁用态翻转沿用） */
-static bool s_stop_disabled = true;  /* 停止按钮禁用态缓存（沿触发刷组件态） */
-
-/* v0.13 网关动作行：播放/转写/朗读/停止（灰置态由 timer 按 gw_available 切） */
-static lv_obj_t *s_btn_play = NULL;
-static lv_obj_t *s_btn_asr = NULL;
-static lv_obj_t *s_btn_tts = NULL;
-static lv_obj_t *s_btn_stop2 = NULL;
+static lv_obj_t *s_btn_rec = NULL;   /* 主按钮：录音/停止一体（按态分流） */
+static lv_obj_t *s_btn_play = NULL;  /* "播放"按钮：播放/停止一体（按态分流） */
+static lv_obj_t *s_btn_asr = NULL;   /* 转写（灰置态由 timer 按 gw_available 切） */
+static lv_obj_t *s_btn_tts = NULL;   /* 朗读（同上） */
+static bool s_btn_rec_stop = false;  /* 主按钮形态缓存（true=呈"停止"，沿触发） */
+static bool s_btn_play_stop = false; /* 播放按钮形态缓存（true=呈"停止"，沿触发） */
 
 /* ---------- 数据 ---------- */
 
@@ -386,7 +385,7 @@ static void row_asr_cb(void *ud)
         return;
     }
     if (!g_avail) {
-        ui_ds_page_status(s_pg, "网关不可用，请先到配置页测连", UI_DS_ST_WARN);
+        ui_ds_page_status(s_pg, "网关不可用，请先到设置页测连", UI_DS_ST_WARN);
         return;
     }
     if (voice_memo_recording()) {
@@ -418,7 +417,7 @@ static void row_asr_cb(void *ud)
             ui_ds_page_status(s_pg, "转写中…", UI_DS_ST_ACCENT);
             action_btns_sync();
         } else if (-2 == rt) {
-            ui_ds_page_status(s_pg, "请先在配置页填网关地址", UI_DS_ST_WARN);
+            ui_ds_page_status(s_pg, "请先在设置页填网关地址", UI_DS_ST_WARN);
         } else { /* -1：忙（并发兜底，理论已被 g_kind 拦住） */
             ui_ds_page_status(s_pg, "网关忙，稍后再试", UI_DS_ST_WARN);
         }
@@ -434,7 +433,7 @@ static void row_tts_cb(void *ud)
         return;
     }
     if (!g_avail) {
-        ui_ds_page_status(s_pg, "网关不可用，请先到配置页测连", UI_DS_ST_WARN);
+        ui_ds_page_status(s_pg, "网关不可用，请先到设置页测连", UI_DS_ST_WARN);
         return;
     }
     if ('\0' == s_sel_name[0]) {
@@ -464,14 +463,14 @@ static void row_tts_cb(void *ud)
             ui_ds_page_status(s_pg, "生成语音中…", UI_DS_ST_ACCENT);
             action_btns_sync();
         } else if (-2 == rt) {
-            ui_ds_page_status(s_pg, "请先在配置页填网关地址", UI_DS_ST_WARN);
+            ui_ds_page_status(s_pg, "请先在设置页填网关地址", UI_DS_ST_WARN);
         } else { /* -1：文本过长/忙 */
             ui_ds_page_status(s_pg, "文本过长或网关忙", UI_DS_ST_WARN);
         }
     }
 }
 
-/* 动作行"停止"：停备忘录回放 + 停 TTS 在播 PCM（两路都停） */
+/* "播放"钮的停止形态（r7a 并钮）：停备忘录回放 + 停 TTS 在播 PCM（两路都停） */
 static void row_stop2_cb(void *ud)
 {
     (void)ud;
@@ -706,7 +705,7 @@ static void rec_cb(void *user_data)
     (void)user_data;
 
     if (FS_APP_STORAGE_TF != fs_app_storage()) {
-        ui_ds_page_status(s_pg, "未插 TF 卡，录音只在内存里", UI_DS_ST_WARN);
+        ui_ds_page_status(s_pg, "未插 TF 卡，无法保存录音", UI_DS_ST_WARN);
         return;
     }
     if (voice_memo_recording()) {
@@ -758,11 +757,34 @@ static void stop_rec_cb(void *user_data)
     }
 }
 
-static void refresh_btn_cb(void *user_data)
+/* 页头主操作槽"刷新"（primary_cb 签名 void(*)(void)）：转发 refresh_list 并置
+ * 状态行，行为与原按钮行"刷新"一致 */
+static void primary_refresh_cb(void)
 {
-    (void)user_data;
     refresh_list();
     ui_ds_page_status(s_pg, "已刷新", UI_DS_ST_DIM);
+}
+
+/* 主按钮"录音/停止"一体：按录音态分流（录音中=停录落盘，否则=起录） */
+static void rec_main_cb(void *user_data)
+{
+    (void)user_data;
+    if (voice_memo_recording()) {
+        stop_rec_cb(NULL);
+    } else {
+        rec_cb(NULL);
+    }
+}
+
+/* "播放"按钮一体：回放或 TTS 在播时是"停止"（停回放+释放 TTS），否则"播放" */
+static void play_main_cb(void *user_data)
+{
+    (void)user_data;
+    if (voice_memo_play_active() || NULL != g_pcm) {
+        row_stop2_cb(NULL);
+    } else {
+        row_play_cb(NULL);
+    }
 }
 
 /* ---------- 周期任务 ---------- */
@@ -978,14 +1000,22 @@ static void memo_timer_cb(lv_timer_t *t)
         s_rec_prev = st;
     }
 
-    /* 波 2a：停止按钮禁用态（只在翻转沿切组件态，非录音时不可点感的灰 +
-     * 守卫兜底，消除"可点但无效"；200ms 轮询但不重刷样式） */
+    /* 按钮形态同步（只在变化沿 set，文案+样式都相同时不重复刷组件）：
+     * 主按钮 录音(DANGER)↔停止(MUTED)；"播放"钮 播放(SECONDARY)↔停止(MUTED)。
+     * 两"停止"不会同时出现（录音时不能播放、播放时不能录音），无需互斥处理 */
     {
-        bool off = !voice_memo_recording();
+        bool rec_stop = voice_memo_recording();
+        bool play_stop = (voice_memo_play_active() || NULL != g_pcm);
 
-        if (off != s_stop_disabled) {
-            s_stop_disabled = off;
-            ui_ds_btn_set_enabled(s_stop_btn, !off);
+        if (rec_stop != s_btn_rec_stop) {
+            s_btn_rec_stop = rec_stop;
+            ui_ds_btn_set_text(s_btn_rec, rec_stop ? "停止" : "录音");
+            ui_ds_btn_set_style(s_btn_rec, rec_stop ? UI_DS_BTN_MUTED : UI_DS_BTN_DANGER);
+        }
+        if (play_stop != s_btn_play_stop) {
+            s_btn_play_stop = play_stop;
+            ui_ds_btn_set_text(s_btn_play, play_stop ? "停止" : "播放");
+            ui_ds_btn_set_style(s_btn_play, play_stop ? UI_DS_BTN_MUTED : UI_DS_BTN_SECONDARY);
         }
     }
 
@@ -1037,47 +1067,46 @@ void ui_memo_create(lv_obj_t *parent)
     page_cfg.back = UI_DS_BACK_LAUNCHER;
     page_cfg.back_gate = back_gate_cb;
     page_cfg.status0 = "空闲  最长 10 秒";
+    page_cfg.primary_text = "刷新"; /* 页头主操作槽：原按钮行"刷新"上收（r7a） */
+    page_cfg.primary_cb = primary_refresh_cb;
     s_pg = ui_ds_page_shell(parent, &page_cfg);
     body = ui_ds_page_body(s_pg);
 
     /* 列表：行高/按下态/空态/行内删钮/副头行（容量头）组件化。
-     * 几何按列表型模板：body(320x332) 内 (8,0,304,236)，可见约 6 行 */
+     * 几何（r7a）：body(320x332) 内 (12,0,296,204)，可见约 6 行 */
     list_cfg.empty_text = "暂无录音，点「录音」开始";
     list_cfg.head_text = "共 0 条 · 0K";
-    /* 列表几何按列表型模板（body 320x332）。自上而下：列表 0..204、进度条
-     * 212..224、动作行 236..276、网关动作行 280..320——两行按钮都必须整行落在
-     * body 的 332 以内（旧布局第二行在 312..352，真机上只露出顶上一条边） */
+    /* 列表几何（body 320x332）。自上而下：列表 0..204、进度条 212..224、
+     * 主按钮 236..276、动作行 284..324——整行落在 body 的 332 以内；
+     * "刷新"已上收页头主操作槽，原两行 7 键收敛为 1 主钮 + 1 行 3 键 */
     list_cfg.on_click = row_click_cb;
     list_cfg.on_del = row_del_cb;
-    s_list = ui_ds_list(s_pg, body, 8, 0, 304, 204, &list_cfg);
+    s_list = ui_ds_list(s_pg, body, 12, 0, 296, 204, &list_cfg);
 
     /* 回放进度条（body 内自摆，只读） */
     s_bar = lv_bar_create(body);
-    lv_obj_set_pos(s_bar, 8, 212);
-    lv_obj_set_size(s_bar, 304, 12);
+    lv_obj_set_pos(s_bar, 12, 212);
+    lv_obj_set_size(s_bar, 296, 12);
     lv_bar_set_range(s_bar, 0, 100);
     lv_bar_set_value(s_bar, 0, LV_ANIM_OFF);
     lv_obj_set_style_bg_color(s_bar, lv_color_hex(UI_COL_CARD), 0);
     lv_obj_set_style_bg_color(s_bar, lv_color_hex(UI_COL_PRIMARY), LV_PART_INDICATOR);
 
-    /* 按钮行 3 键（波 2a 收敛后形态，组件化）：录音 DANGER / 停止 SECONDARY /
-     * 刷新 SECONDARY，高度 40 触控达标；停止初始禁用（未录音），timer 按翻转
-     * 沿切组件态 */
-    (void)ui_ds_btn_at(body, 8, 236, 96, "录音", UI_DS_BTN_DANGER, rec_cb);
-    s_stop_btn = ui_ds_btn_at(body, 112, 236, 96, "停止", UI_DS_BTN_SECONDARY, stop_rec_cb);
-    ui_ds_btn_set_enabled(s_stop_btn, false);
-    (void)ui_ds_btn_at(body, 216, 236, 96, "刷新", UI_DS_BTN_SECONDARY, refresh_btn_cb);
+    /* 主按钮（r7a 精简）：未录音呈"录音" DANGER，录音中切"停止" MUTED，
+     * 一体一回调（rec_main_cb 按态分流）；形态由 on_show 首帧 + timer 沿触发
+     * 维护（缓存比较，没变不重刷组件） */
+    s_btn_rec = ui_ds_btn_at(body, 12, 236, 296, "录音", UI_DS_BTN_DANGER, rec_main_cb);
 
-    /* v0.13 网关动作行 4 键（y=280，body 内第 2 行；72x40 达触控下限）：
-     * 播放 / 转写 / 朗读 / 停止——对选中行(s_sel_name)操作。转写/朗读按
-     * gw_available + 在途任务灰置（action_btns_sync，timer 维护）；播放/停止
-     * 恒可用（本地播放不依赖网关） */
-    s_btn_play = ui_ds_btn_at(body, 8, 280, 72, "播放", UI_DS_BTN_SECONDARY, row_play_cb);
-    s_btn_asr = ui_ds_btn_at(body, 84, 280, 72, "转写", UI_DS_BTN_SECONDARY, row_asr_cb);
+    /* 动作行 3 键（y=284，92x40 达触控下限）：播放 / 转写 / 朗读——对选中行
+     * (s_sel_name)操作。转写/朗读按 gw_available + 在途任务灰置
+     * （action_btns_sync，timer 维护）；"播放"钮在回放/TTS 在播时切"停止"
+     * MUTED（play_main_cb 分流），原第二个"停止"钮并入（r7a），恒可点
+     * （本地播放不依赖网关） */
+    s_btn_play = ui_ds_btn_at(body, 12, 284, 92, "播放", UI_DS_BTN_SECONDARY, play_main_cb);
+    s_btn_asr = ui_ds_btn_at(body, 114, 284, 92, "转写", UI_DS_BTN_SECONDARY, row_asr_cb);
     ui_ds_btn_set_enabled(s_btn_asr, false); /* 初始网关未探测：灰置 */
-    s_btn_tts = ui_ds_btn_at(body, 160, 280, 72, "朗读", UI_DS_BTN_SECONDARY, row_tts_cb);
+    s_btn_tts = ui_ds_btn_at(body, 216, 284, 92, "朗读", UI_DS_BTN_SECONDARY, row_tts_cb);
     ui_ds_btn_set_enabled(s_btn_tts, false);
-    s_btn_stop2 = ui_ds_btn_at(body, 236, 280, 76, "停止", UI_DS_BTN_WARN, row_stop2_cb);
 
     s_timer = lv_timer_create(memo_timer_cb, 200, NULL);
 
@@ -1093,10 +1122,15 @@ void ui_memo_on_show(void)
      * 键盘 unbind 义务由 shell on_hide 兜底） */
     ui_ds_page_on_show(s_pg);
 
-    /* 波 2a：进页同步停止按钮禁用态（on_hide 已停录音，缓存可能停在可点态；
-     * 直接应用组件态，消除 timer 首拍前的 200ms 空窗） */
-    s_stop_disabled = !voice_memo_recording();
-    ui_ds_btn_set_enabled(s_stop_btn, !s_stop_disabled);
+    /* 进页立即同步两按钮首帧形态（不等 timer 首拍，消除 200ms 空窗）：
+     * on_hide 已停录音/回放，常态应回到"录音"/"播放"；若异常仍录音在途
+     * 则呈"停止" */
+    s_btn_rec_stop = voice_memo_recording();
+    s_btn_play_stop = (voice_memo_play_active() || NULL != g_pcm);
+    ui_ds_btn_set_text(s_btn_rec, s_btn_rec_stop ? "停止" : "录音");
+    ui_ds_btn_set_style(s_btn_rec, s_btn_rec_stop ? UI_DS_BTN_MUTED : UI_DS_BTN_DANGER);
+    ui_ds_btn_set_text(s_btn_play, s_btn_play_stop ? "停止" : "播放");
+    ui_ds_btn_set_style(s_btn_play, s_btn_play_stop ? UI_DS_BTN_MUTED : UI_DS_BTN_SECONDARY);
 
     /* wave3 增量（目录参数化配套，见 wip_wave3/INTEGRATION.md §3.4）：留言机
      * （family_note）与本页共用 voice_memo 目录上下文，该状态是跨页持久的
@@ -1172,8 +1206,9 @@ void ui_memo_destroy(void)
     s_pg = NULL;
     s_list = NULL;
     s_bar = NULL;
-    s_stop_btn = NULL;
-    s_stop_disabled = true; /* 与初始建页态一致（未录音 = 禁用） */
+    s_btn_rec = NULL;
+    s_btn_rec_stop = false;  /* 与初始建页态一致（未录音 = "录音"形态） */
+    s_btn_play_stop = false;
     memset(s_rows_ui, 0, sizeof(s_rows_ui));
     s_count = 0;
     s_playing_name[0] = '\0';
@@ -1188,7 +1223,6 @@ void ui_memo_destroy(void)
     s_btn_play = NULL;
     s_btn_asr = NULL;
     s_btn_tts = NULL;
-    s_btn_stop2 = NULL;
 
     voice_memo_deinit(); /* 停播 + 释放回放 PCM 缓冲 */
 

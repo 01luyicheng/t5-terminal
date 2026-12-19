@@ -262,7 +262,7 @@ static void go_cb(void *user_data)
             return;
         }
         if (NET_APP_ONLINE != net_app_state()) {
-            ui_ds_page_status(s_pg, "Wi-Fi 未连接，先去配置页联网", UI_DS_ST_WARN);
+            ui_ds_page_status(s_pg, "Wi-Fi 未连接，先去设置页联网", UI_DS_ST_WARN);
             return;
         }
         if (FS_APP_STORAGE_TF != fs_app_storage()) {

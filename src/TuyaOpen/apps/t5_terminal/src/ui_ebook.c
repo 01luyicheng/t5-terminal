@@ -15,7 +15,7 @@
  *   由页头统一返回键 (252,0) 60x40 承接——back_gate 在阅读态拦截默认导航
  *   改为"回书库"（存进度不关书），书库态放行回启动器；
  * - 标题动态：阅读态页头 = 书名（ui_ds_page_set_title，原阅读视图内书名
- *   label 删除），书库态 = "书库"；
+ *   label 删除），书库态 = "电子书"（r7a 由"书库"改名）；
  * - 打开进度占位：ebook 引擎异步扫大书（秒级），受理后在书库视图挂
  *   ui_ds_loading（"…"呼吸），timer 收尾沿摘除；
  * - 书库状态反馈（打开失败/编码不支持/共 N 本）迁 shell 状态行。
@@ -230,7 +230,8 @@ static void show_view(bool read)
     s_in_read = read;
 
     /* 页头标题动态：阅读态=书名（原阅读视图内书名 label 迁到 shell 页头），
-     * 书库态="书库"。书名取引擎快照（未 READY 时兜底"阅读"） */
+     * 书库态="电子书"（r7a：与启动器格子/注册表同名，原"书库"废止）。
+     * 书名取引擎快照（未 READY 时兜底"阅读"） */
     if (read) {
         char nm[64];
 
@@ -240,7 +241,7 @@ static void show_view(bool read)
             ui_ds_page_set_title(s_pg, "阅读");
         }
     } else {
-        ui_ds_page_set_title(s_pg, "书库");
+        ui_ds_page_set_title(s_pg, "电子书");
     }
 }
 
@@ -478,7 +479,7 @@ void ui_ebook_create(lv_obj_t *parent)
 
     /* 页骨架：标题/右上返回/内容区/底部状态行全部组件拥有。
      * back_gate 承接"阅读态返回=回书库"（书库态返回=启动器） */
-    page_cfg.title = "书库";
+    page_cfg.title = "电子书";
     page_cfg.back = UI_DS_BACK_LAUNCHER;
     page_cfg.back_gate = back_gate_cb;
     page_cfg.status0 = "";

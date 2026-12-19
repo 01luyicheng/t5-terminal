@@ -328,7 +328,7 @@ UI_SESS_CTX *ui_sessions_attach(lv_obj_t *page, const UI_SESS_CB_T *cb)
     c->hint = label_new(c->ov, "长按会话行可删除", UI_COL_TEXT_LO);
     lv_obj_align(c->hint, LV_ALIGN_TOP_RIGHT, -2, 6);
 
-    c->empty = label_new(c->ov, "暂无会话\n先在配置页填好主机，再点「存当前」", UI_COL_TEXT_MID);
+    c->empty = label_new(c->ov, "暂无会话\n先在设置页填好主机，再点「存当前」", UI_COL_TEXT_MID);
     lv_obj_set_pos(c->empty, 12, 150);
     lv_obj_set_width(c->empty, 280);
     lv_obj_set_style_text_align(c->empty, LV_TEXT_ALIGN_CENTER, 0);
