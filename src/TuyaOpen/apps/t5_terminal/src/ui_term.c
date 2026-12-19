@@ -235,7 +235,7 @@ static void idle_refresh(void)
     if (no_host) {
         snprintf(desc, sizeof(desc), "请到设置页填写主机、端口和用户名");
     } else {
-        snprintf(desc, sizeof(desc), "端口 %u · 使用设置页里保存的连接信息", (unsigned)port);
+        snprintf(desc, sizeof(desc), "端口 %u · 连接信息来自设置页", (unsigned)port);
     }
     if (!s_desc_valid || 0 != strcmp(s_desc_last, desc)) {
         snprintf(s_desc_last, sizeof(s_desc_last), "%s", desc);

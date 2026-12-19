@@ -1,29 +1,42 @@
 /**
  * @file ui_vnc.c
- * @brief P5 VNC 页：远端画面 + 触屏指针 + 软键盘转发 + 配置覆盖层
+ * @brief P5 VNC 页（r3b 页壳化改造）：远端画面 + 触屏指针 + 软键盘转发 + 配置覆盖层
  *
  * 线程约定：网络线程只写 PSRAM 帧缓冲；LVGL 定时器里 take_frame 拷进 canvas。
  *
- * M3.3 会话型迁移（设计系统 v2 §4.1/§5.1）：
- * - 按钮：信息条"会话/配置/连接"（46/42/50x32）与底部键条 9 键（34x32）迁
- *   ui_ds_btn_bar_at（ui_ds_btn_at 的 32 高豁免变体：信息条 32 高规范内嵌
- *   按钮与键条键帽为既有批准豁免口径，豁免注释见 ui_ds.h）；配置面板三钮
- *   （140/140/296x40）迁 ui_ds_btn_at。键帽=CARD、KBD=TEAL、连接/保存并连接
- *   =PRIMARY、会话/配置/关闭=SECONDARY、协议钮=TEAL/PURPLE 运行时切——
- *   原字面量底色一一同值收编，btn_new 私有工厂删除。
- * - 信息条状态行迁 ui_ds_status_line/set（DOT+语义色内建）；label_new 收敛
- *   为令牌色签名；配置 overlay 色值并入令牌（满屏底 0x0f172a=UI_COL_BG、
- *   标题 0x7dd3fc=ACCENT、说明 0x94a3b8=TEXT_MID、弱提示 0x64748b=TEXT_LO）。
- * - VNC 画布 + 触摸指针手势（长按右键/拖动）+ 键盘 RFB 转发是核心资产，
- *   保留手写不动；vnc_client 协议层、断线重试（RETRYING 3 次）、帧拷链路
- *   全部不碰。hint 行因需要 WRAP 多行居中（组件 status_line 为单行 DOT）
- *   保留手写 label，色走令牌。
- * - workspace 取舍：不调用 ui_ds_page_workspace(true)。理由同 ui_term（本页
- *   是 RESIDENT tab 页、无 shell header/status 可隐藏），另有 vnc 特有约束：
- *   信息条常显承载 分辨率/fps/速率/重试计数 实时数据（连接后恰是数据峰值
- *   期），键条是远端控制键唯一入口；canvas 缓冲 320x334 固定，body 铺满
- *   不增有效面积。满页"信息条(32)+canvas(334)+hint/键条"即工作区形态，
- *   以现有交互为准做最小迁移。
+ * r3b 形态化改造（设计系统 v2 §3.1 页壳 / §会话型 workspace，照 ui_term r3a 同款）：
+ * - 页壳：ui_ds_page_shell(BACK_LAUNCHER, primary="配置")——标题"VNC 远程"、
+ *   返回键（回启动器，连接不断）、页头"配置"打开配置面板（覆盖层改挂页根，
+ *   盖住页头）、内容区、底部状态行（主机为空=WARN"未配置主机：点右上角
+ *   「配置」填写"、就绪=INFO；文案与颜色都没变不重复 set）。
+ * - 未连接形态（客户端状态=IDLE 或 ERROR；r3b2：出错归入未连接，看完原因
+ *   直接点"连接"重试）：页壳普通形态，body 里 目标行(12,36,296) 24px 居中
+ *   "主机[:端口]"（动态内容只放数字字母与 : . - _，主机为空降级 16px"未配置
+ *   主机"）/ 说明行(12,76,296) "协议 VNC|RDP · 右上角「配置」里修改" /
+ *   "连接"主按钮(12,136) 296x40 / "会话"次按钮(12,188) 296x40 / 提示(12,240,
+ *   296) 可换行。出错/断开残留（初始建连失败停在 ERROR、last_error 有因；
+ *   曾就绪后重试耗尽回 IDLE、notice 有因——见 vnc_client.c 自愈逻辑）：页壳
+ *   状态行显示原因（ERR，复用 info_refresh 既有文案），提示行换"…点「连接」
+ *   重试"。
+ * - 连接形态（连接中/握手/已连接/重试中）：
+ *   ui_ds_page_workspace(true) 沉浸（页头/状态行隐、body 铺满 412），全部
+ *   控件收进透明容器 s_conn_box（挂 body (0,0) 320x412、不可滚不可点）：
+ *   信息条 (0,0) 320x32 = 状态字 (4,0,224) + "断开"(228,0,92x32)；canvas
+ *   (0,34) 320x334（尺寸=发服务端的缩放目标，不动）；键条 9 键 y=378；
+ *   提示 (8,150) 宽 304——容器内几何与改造前的页布局逐像素一致。未连接
+ *   形态五个控件随之隐藏。
+ * - 形态切换：50 ms 定时器读 vnc_client_state()，"是否在会话中"（非空闲且
+ *   非出错）与上次比较，翻转即切（form_apply）；on_show 立即同步一次。
+ * - 键盘让位（仅连接形态）：软键盘占屏幕 y>=284，页面顶在 y=68 → 键盘顶在
+ *   页内 y=216；50 ms 定时器轮询 ui_kbd_is_visible()，弹出时把 s_conn_box
+ *   移到 y=216-412=-196（键条贴键盘上沿，canvas 露底部），收起复位。配置
+ *   面板挂页根、不在连接容器里，其输入框键盘不受影响。
+ * - "断开"（信息条 228,0,92x32）：vnc_client_close（原二态按钮的断开分支）；
+ *   客户端状态回 IDLE 后形态由定时器切回。二态钮的"连接"分支迁未连接 body
+ *   主按钮，信息条原"会话/配置/连接"三钮撤除（会话→未连接 body，配置→页头）。
+ * - VNC 画布 + 触摸指针手势（长按右键/拖动）+ 键盘 RFB 转发、键条键值、
+ *   vnc_client 协议层、断线重试（RETRYING 3 次）、帧拷链路、配置面板内部
+ *   （布局/回填/保存/协议钮）、会话覆盖层业务行为全部不碰。
  */
 
 #include "ui_vnc.h"
@@ -53,6 +66,10 @@
 #define KEY_GAP      1
 #define KEY_NUM      9
 #define PANEL_H      412
+
+/* 键盘让位：软键盘占屏幕 y>=284，页面容器顶在 y=68 → 键盘顶在页内 y=216 */
+#define VNC_KBD_TOP     216
+#define VNC_KBD_SHIFT_Y (VNC_KBD_TOP - PANEL_H) /* 键盘弹出时 s_conn_box 让位 y=-196 */
 
 #define KV_HOST      "vnc_host"
 #define KV_PASS      "vnc_pass"
@@ -92,6 +109,32 @@ static char s_pass[32] = "";
 /* 页面目标协议：VNC 或 RDP（RDP 经 xrdp 的 VNC 后端接入，客户端仍是 RFB） */
 static uint8_t s_proto = SESSION_PROTO_VNC;
 static lv_obj_t *s_proto_btn = NULL;
+
+/* r3b 页壳与双形态 */
+static ui_ds_page_t *s_pg = NULL;     /* 页壳 */
+static lv_obj_t *s_conn_box = NULL;   /* 连接形态容器（挂 body (0,0) 320x412） */
+static lv_obj_t *s_lbl_target = NULL; /* 未连接：目标行 */
+static lv_obj_t *s_lbl_desc = NULL;   /* 未连接：说明行 */
+static lv_obj_t *s_btn_conn = NULL;   /* 未连接："连接"主按钮 */
+static lv_obj_t *s_btn_sess = NULL;   /* 未连接："会话"次按钮 */
+static lv_obj_t *s_lbl_idle = NULL;   /* 未连接：提示行 */
+
+static bool s_conn_form = false; /* 当前形态：false=未连接 true=连接（沉浸） */
+static bool s_kbd_shift = false; /* 键盘弹出、s_conn_box 已让位 */
+
+/* 页壳状态行缓存：文案+语义色都没变就不重复 set */
+static char s_pstat[96];
+static ui_ds_st_t s_pstat_st = UI_DS_ST_INFO;
+static bool s_pstat_valid = false;
+
+/* 未连接态文案缓存：目标行/说明行变更才 set（避免 50 ms 轮询无效重绘） */
+static char s_tgt_last[96];
+static bool s_tgt_valid = false;
+static bool s_tgt_big = false; /* 目标行当前是否 24px 标题字体 */
+static char s_desc_last[64];
+static bool s_desc_valid = false;
+static char s_idle_hint_last[128];
+static bool s_idle_hint_valid = false;
 
 static uint32_t s_fps = 0;
 static uint32_t s_fps_cnt = 0;
@@ -396,30 +439,207 @@ static void info_refresh(void)
     }
 }
 
-/* ---------- 事件 ---------- */
+/* ---------- 页壳状态行 ---------- */
 
-static void conn_cb(void *ud)
+static void page_status_set(const char *text, ui_ds_st_t st)
+{
+    if (NULL == s_pg) {
+        return;
+    }
+    if (s_pstat_valid && s_pstat_st == st && 0 == strcmp(s_pstat, (NULL != text) ? text : "")) {
+        return;
+    }
+    snprintf(s_pstat, sizeof(s_pstat), "%s", (NULL != text) ? text : "");
+    s_pstat_st = st;
+    s_pstat_valid = true;
+    ui_ds_page_status(s_pg, s_pstat, st);
+}
+
+/* on_show 复位：状态行已被页壳清空，强制下次重写 */
+static void page_status_reset(void)
+{
+    s_pstat_valid = false;
+}
+
+/* ---------- 未连接形态刷新 ---------- */
+
+static void idle_refresh(void)
+{
+    char tgt[96];
+    char desc[64];
+    char reason[128];
+    char hb[128];
+    bool no_host = ('\0' == s_host[0]);
+    bool want_big;
+    bool aftermath;
+
+    if (NULL == s_lbl_target || NULL == s_lbl_desc) {
+        return;
+    }
+
+    /* r3b2：上一次连接的出错/断开残留——初始建连失败停在 ERROR（last_error
+     * 有因）；曾就绪后重试耗尽回 IDLE（notice 有因，见 vnc_client.c 自愈）。
+     * 状态行显示原因（ERR，复用 info_refresh 既有文案），提示行给"点「连接」
+     * 重试"，用户直接点"连接"即可重试 */
+    if (VNC_ST_ERROR == vnc_client_state() && '\0' != vnc_client_last_error()[0]) {
+        snprintf(reason, sizeof(reason), "VNC 错误: %s", ui_text_err(vnc_client_last_error()));
+        snprintf(hb, sizeof(hb), "错误: %s，点「连接」重试", ui_text_err(vnc_client_last_error()));
+        aftermath = true;
+    } else if ('\0' != vnc_client_notice()[0]) {
+        snprintf(reason, sizeof(reason), "VNC 已断开：%s", vnc_client_notice());
+        snprintf(hb, sizeof(hb), "%s，点「连接」重试", vnc_client_notice());
+        aftermath = true;
+    } else {
+        aftermath = false;
+    }
+
+    /* 提示行：出错残留时换"重试"指引，否则保持默认提示（变更才 set） */
+    {
+        const char *hint_want =
+            aftermath ? hb : "连上后进入全屏，触摸和按键发往远端；要换主机先断开";
+
+        if (!s_idle_hint_valid || 0 != strcmp(s_idle_hint_last, hint_want)) {
+            snprintf(s_idle_hint_last, sizeof(s_idle_hint_last), "%s", hint_want);
+            s_idle_hint_valid = true;
+            lv_label_set_text(s_lbl_idle, s_idle_hint_last);
+        }
+    }
+
+    /* 目标行：主机非空=24px 居中"主机[:端口]"（动态内容只含数字字母与
+     * : . - _）；主机为空=16px 常规字体"未配置主机"（cjk_24 不放中文字样，
+     * 字表原因，与 ui_term 同口径） */
+    if (no_host) {
+        snprintf(tgt, sizeof(tgt), "未配置主机");
+    } else {
+        snprintf(tgt, sizeof(tgt), "%s", s_host);
+    }
+    want_big = !no_host;
+    if (!s_tgt_valid || s_tgt_big != want_big || 0 != strcmp(s_tgt_last, tgt)) {
+        snprintf(s_tgt_last, sizeof(s_tgt_last), "%s", tgt);
+        s_tgt_big = want_big;
+        s_tgt_valid = true;
+        lv_obj_set_style_text_font(s_lbl_target, s_tgt_big ? UI_FONT_TITLE : UI_FONT_BODY, 0);
+        lv_label_set_text(s_lbl_target, s_tgt_last);
+    }
+
+    /* 说明行：协议与修改入口 */
+    snprintf(desc, sizeof(desc), "协议 %s · 右上角「配置」里修改",
+             (SESSION_PROTO_RDP == s_proto) ? "RDP" : "VNC");
+    if (!s_desc_valid || 0 != strcmp(s_desc_last, desc)) {
+        snprintf(s_desc_last, sizeof(s_desc_last), "%s", desc);
+        s_desc_valid = true;
+        lv_label_set_text(s_lbl_desc, s_desc_last);
+    }
+
+    /* 页壳状态行：出错/断开残留（ERR）> 未配置主机（WARN）> 就绪（INFO） */
+    if (aftermath) {
+        page_status_set(reason, UI_DS_ST_ERR);
+    } else if (no_host) {
+        page_status_set("未配置主机：点右上角「配置」填写", UI_DS_ST_WARN);
+    } else {
+        page_status_set("就绪", UI_DS_ST_INFO);
+    }
+}
+
+/* ---------- 形态切换 ---------- */
+
+/* r3b2：会话进行中=非空闲且非出错——ERROR 归未连接形态（初始建连失败停在
+ * ERROR 不自动重试；重试环内的瞬态 ERROR 窗口远小于一个定时器 tick），用户
+ * 看到错误直接点"连接"重试 */
+static bool vnc_in_session(void)
 {
     VNC_STATE_E st = vnc_client_state();
 
+    return (VNC_ST_IDLE != st && VNC_ST_ERROR != st);
+}
+
+/* "是否在会话中"翻转时调用（50 ms 定时器/on_show）：未连接=页壳普通
+ * 形态+body 五控件；连接=页壳沉浸（header/status 隐、body 铺满 412）+
+ * s_conn_box 上屏（键盘已弹则带着让位） */
+static void form_apply(void)
+{
+    bool conn = vnc_in_session();
+
+    if (conn == s_conn_form || NULL == s_conn_box || NULL == s_pg) {
+        return;
+    }
+    s_conn_form = conn;
+    if (conn) {
+        /* 未连接控件先隐，页壳进沉浸，连接容器上屏 */
+        lv_obj_add_flag(s_lbl_target, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(s_lbl_desc, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(s_btn_conn, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(s_btn_sess, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(s_lbl_idle, LV_OBJ_FLAG_HIDDEN);
+        ui_ds_page_workspace(s_pg, true);
+        s_kbd_shift = ui_kbd_is_visible();
+        lv_obj_set_pos(s_conn_box, 0, s_kbd_shift ? VNC_KBD_SHIFT_Y : 0);
+        lv_obj_remove_flag(s_conn_box, LV_OBJ_FLAG_HIDDEN);
+        PR_NOTICE("VNC form -> connect");
+    } else {
+        /* 连接容器下屏，页壳回普通形态，未连接控件上屏；键盘一并收起 */
+        lv_obj_add_flag(s_conn_box, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_pos(s_conn_box, 0, 0);
+        s_kbd_shift = false;
+        if (ui_kbd_is_visible()) {
+            ui_kbd_hide();
+        }
+        ui_ds_page_workspace(s_pg, false);
+        lv_obj_remove_flag(s_lbl_target, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(s_lbl_desc, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(s_btn_conn, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(s_btn_sess, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(s_lbl_idle, LV_OBJ_FLAG_HIDDEN);
+        idle_refresh();
+        PR_NOTICE("VNC form -> idle");
+    }
+}
+
+/* 键盘让位轮询（仅连接形态调用）：键盘顶在页内 y=216，弹出时容器上移到
+ * y=-196（键条贴键盘上沿，canvas 露底部），收起复位 */
+static void kbd_shift_sync(void)
+{
+    bool kbd = ui_kbd_is_visible();
+
+    if (kbd == s_kbd_shift || NULL == s_conn_box) {
+        return;
+    }
+    s_kbd_shift = kbd;
+    lv_obj_set_pos(s_conn_box, 0, kbd ? VNC_KBD_SHIFT_Y : 0);
+}
+
+/* ---------- 事件 ---------- */
+
+/* 未连接形态"连接"：发起连接（原二态按钮的未连接分支；点后客户端状态离开
+ * IDLE，形态切换由 50 ms 定时器执行） */
+static void conn_cb(void *ud)
+{
+    int rt;
+
     (void)ud;
 
-    if (VNC_ST_READY == st || VNC_ST_CONNECTING == st || VNC_ST_HANDSHAKE == st ||
-        VNC_ST_RETRYING == st) {
-        PR_NOTICE("VNC user disconnect");
-        vnc_client_close();
-    } else {
-        int rt = __connect_host(s_host, s_pass);
-
-        PR_NOTICE("VNC user connect %s -> %d", s_host, rt);
+    if (vnc_in_session()) {
+        return; /* 按钮只在未连接形态可见（空闲/出错都可点），这里兜底防抖 */
     }
+    rt = __connect_host(s_host, s_pass);
+    PR_NOTICE("VNC user connect %s -> %d", s_host, rt);
     info_refresh();
 }
 
-static void cfg_open_cb(void *ud)
+/* 连接形态信息条"断开"：关闭连接（原二态按钮的断开分支）；客户端状态回
+ * IDLE 后形态由 50 ms 定时器切回未连接 */
+static void disconnect_cb(void *ud)
 {
     (void)ud;
 
+    PR_NOTICE("VNC user disconnect");
+    vnc_client_close();
+    info_refresh();
+}
+
+/* 页头"配置"（void 无参版，会话覆盖层的"配置"钮同用） */
+static void cfg_open_cb(void)
+{
     if (NULL == s_overlay) {
         return;
     }
@@ -452,6 +672,7 @@ static void cfg_close_cb(void *ud)
     }
     ui_kbd_hide();
     info_refresh();
+    idle_refresh(); /* 主机/协议可能已变：未连接行的目标/说明/状态行跟着刷 */
 }
 
 /* 协议钮运行时同步：文本随协议切换，style 随协议切 TEAL（VNC）/PURPLE（RDP）
@@ -476,6 +697,7 @@ static void proto_cb(void *ud)
     s_proto = (SESSION_PROTO_RDP == s_proto) ? SESSION_PROTO_VNC : SESSION_PROTO_RDP;
     __kv_write(KV_PROTO, (SESSION_PROTO_RDP == s_proto) ? "rdp" : "vnc");
     __proto_btn_sync();
+    idle_refresh(); /* 未连接形态的说明行显示协议名，跟着切 */
     PR_NOTICE("VNC page proto -> %s", (SESSION_PROTO_RDP == s_proto) ? "RDP(vnc backend)" : "VNC");
 }
 
@@ -493,12 +715,7 @@ static void cfg_save_conn_cb(void *ud)
     ui_kbd_hide();
     (void)__connect_host(s_host, s_pass);
     info_refresh();
-}
-
-/* 会话覆盖层里的"配置"按钮：无事件参数版本 */
-static void sess_open_cfg(void)
-{
-    cfg_open_cb(NULL);
+    idle_refresh();
 }
 
 static void ta_focus_cb(lv_event_t *e)
@@ -673,7 +890,22 @@ static void timer_cb(lv_timer_t *t)
 
     tick++;
 
-    if (s_visible && NULL != s_buf && NULL != s_canvas) {
+    if (!s_visible) {
+        return;
+    }
+
+    /* 形态切换："是否在会话中"（非空闲且非出错）与上次比较，翻转即切 */
+    if (vnc_in_session() != s_conn_form) {
+        form_apply();
+    }
+
+    /* 键盘让位轮询：只在连接形态生效（配置面板挂页根、不在连接容器里，
+     * 其输入框触发的键盘不受影响） */
+    if (s_conn_form) {
+        kbd_shift_sync();
+    }
+
+    if (NULL != s_buf && NULL != s_canvas) {
         if (vnc_client_take_frame(s_buf)) {
             lv_obj_invalidate(s_canvas);
             s_fps_cnt++;
@@ -702,6 +934,11 @@ static void timer_cb(lv_timer_t *t)
             PR_NOTICE("VNC perf: %u fps, %u kB/s, frames=%u, rx=%u kB", (unsigned)s_fps,
                       (unsigned)s_kbs, (unsigned)vnc_client_frames(), (unsigned)(rx_now / 1024));
         }
+    }
+
+    /* 未连接形态：目标/说明行与页壳状态行按保存的连接信息刷新 */
+    if (!s_conn_form) {
+        idle_refresh();
     }
 }
 
@@ -768,36 +1005,67 @@ static void build_overlay(lv_obj_t *page)
 
 lv_obj_t *ui_vnc_create(lv_obj_t *page)
 {
+    ui_ds_page_cfg_t page_cfg = {0};
+    lv_obj_t *body = NULL;
+    lv_obj_t *bar = NULL;
+
+    if (NULL != s_pg) {
+        return s_page; /* 已建（常驻页只建一次） */
+    }
+
     s_page = page;
+    lv_obj_remove_flag(s_page, LV_OBJ_FLAG_SCROLLABLE);
 
     __load_cfg();
 
-    /* 信息条 */
-    lv_obj_t *bar = lv_obj_create(page);
+    /* 页壳：标题"VNC 远程"/返回键（BACK_LAUNCHER，常驻页回启动器、连接不断）/
+     * 页头主操作"配置"/内容区/底部状态行全部组件拥有；status0 留空，状态行
+     * 由页面按主机是否已配置写 */
+    page_cfg.title = "VNC 远程";
+    page_cfg.back = UI_DS_BACK_LAUNCHER;
+    page_cfg.primary_text = "配置";
+    page_cfg.primary_cb = cfg_open_cb;
+    page_cfg.status0 = "";
+    s_pg = ui_ds_page_shell(page, &page_cfg);
+    body = ui_ds_page_body(s_pg);
 
+    /* 连接形态容器：先临时进沉浸形态（body 铺满 412）再建，避免组件越界自检
+     * 把 412 高容器当越界误报；建完退回普通形态并整体隐藏，进入连接形态
+     * （form_apply）时再上屏。容器内几何与改造前的页布局逐像素一致 */
+    ui_ds_page_workspace(s_pg, true);
+
+    s_conn_box = lv_obj_create(body);
+    lv_obj_remove_style_all(s_conn_box);
+    lv_obj_set_pos(s_conn_box, 0, 0);
+    lv_obj_set_size(s_conn_box, VNC_W, PANEL_H);
+    lv_obj_remove_flag(s_conn_box, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(s_conn_box, LV_OBJ_FLAG_CLICKABLE); /* 透明容器自身不可点 */
+
+    /* 顶部信息条：VNC 状态 + "断开"（原"会话"迁未连接 body、"配置"迁页头、
+     * 二态"连接/断开"拆为 未连接"连接"+连接中"断开"） */
+    bar = lv_obj_create(s_conn_box);
     lv_obj_remove_style_all(bar);
     lv_obj_set_size(bar, VNC_W, INFO_H);
     lv_obj_set_pos(bar, 0, 0);
     lv_obj_set_style_bg_opa(bar, LV_OPA_TRANSP, 0);
     lv_obj_remove_flag(bar, LV_OBJ_FLAG_SCROLLABLE);
 
-    /* 状态行：语义色五态 + DOT 截断（主机名/错误原因超长按字素截断）组件内建 */
-    s_info = ui_ds_status_line(bar, 0, 0, 170, "VNC 空闲", UI_DS_ST_INFO);
+    /* 状态行：语义色五态 + DOT 截断（主机名/错误原因超长按字素截断）组件内建；
+     * 状态字加宽 170→224（右让"断开"） */
+    s_info = ui_ds_status_line(bar, 4, 0, 224, "VNC 空闲", UI_DS_ST_INFO);
 
     /* 信息条内嵌按钮：高 = INFO_H 32（信息条 32 高规范内），触控高度豁免
      * （波 2c 审查口径，与 ui_term 信息条同款；豁免口径见 ui_ds.h
      * ui_ds_btn_bar_at 注释） */
-    ui_ds_btn_bar_at(bar, 174, 0, 46, INFO_H, "会话", UI_DS_BTN_SECONDARY, sessions_cb);
-    ui_ds_btn_bar_at(bar, 224, 0, 42, INFO_H, "配置", UI_DS_BTN_SECONDARY, cfg_open_cb);
-    ui_ds_btn_bar_at(bar, 270, 0, 50, INFO_H, "连接", UI_DS_BTN_PRIMARY, conn_cb);
+    ui_ds_btn_bar_at(bar, 228, 0, 92, INFO_H, "断开", UI_DS_BTN_SECONDARY, disconnect_cb);
 
-    /* canvas */
+    /* canvas：缓冲只分配一次（320x334 尺寸同时是发服务端的缩放目标，不动） */
     if (NULL == s_buf) {
         s_buf = (uint16_t *)tal_psram_malloc((size_t)VNC_W * VNC_H * 2);
     }
     if (NULL != s_buf) {
         memset(s_buf, 0, (size_t)VNC_W * VNC_H * 2);
-        s_canvas = lv_canvas_create(page);
+        s_canvas = lv_canvas_create(s_conn_box);
         lv_canvas_set_buffer(s_canvas, s_buf, VNC_W, VNC_H, LV_COLOR_FORMAT_RGB565);
         lv_obj_set_pos(s_canvas, 0, CANVAS_Y);
         lv_obj_set_style_border_width(s_canvas, 0, 0);
@@ -814,22 +1082,22 @@ lv_obj_t *ui_vnc_create(lv_obj_t *page)
     }
 
     /* hint 行保留手写（需 WRAP 多行居中，组件 status_line 为单行 DOT），
-     * 色走令牌（M3.3：0x94a3b8 并入 TEXT_MID） */
-    s_hint = label_new(page, "点「连接」后，触摸和按键发往远端", UI_COL_TEXT_MID);
+     * 色走令牌；改挂连接容器，几何原样 */
+    s_hint = label_new(s_conn_box, "点「连接」后，触摸和按键发往远端", UI_COL_TEXT_MID);
     lv_obj_set_pos(s_hint, 8, 150);
     lv_obj_set_width(s_hint, 304);
     lv_label_set_long_mode(s_hint, LV_LABEL_LONG_WRAP);
     lv_obj_set_style_text_align(s_hint, LV_TEXT_ALIGN_CENTER, 0);
 
     /* 底部特殊键：键帽 32 高键条豁免口径（见 ui_ds.h ui_ds_btn_bar_at 注释）；
-     * 键帽=CARD、KBD 开关=TEAL（原字面量同值收编） */
+     * 键帽=CARD、KBD 开关=TEAL（原字面量同值收编）；改挂连接容器，几何原样 */
     {
         int bar_w = KEY_NUM * KEY_W + (KEY_NUM - 1) * KEY_GAP;
         int start_x = (VNC_W - bar_w) / 2;
 
         for (int i = 0; i < KEY_NUM; i++) {
-            lv_obj_t *btn = ui_ds_btn_bar_at(page, start_x + i * (KEY_W + KEY_GAP), KEYS_Y + 2,
-                                             KEY_W, KEYS_H - 4, s_key_labels[i],
+            lv_obj_t *btn = ui_ds_btn_bar_at(s_conn_box, start_x + i * (KEY_W + KEY_GAP),
+                                             KEYS_Y + 2, KEY_W, KEYS_H - 4, s_key_labels[i],
                                              (KEY_NUM - 1 == i) ? UI_DS_BTN_TEAL : UI_DS_BTN_CARD,
                                              key_bar_cb);
 
@@ -839,21 +1107,57 @@ lv_obj_t *ui_vnc_create(lv_obj_t *page)
         }
     }
 
-    build_overlay(page);
+    /* 建完退回普通形态，连接容器整体隐藏待命 */
+    ui_ds_page_workspace(s_pg, false);
+    lv_obj_add_flag(s_conn_box, LV_OBJ_FLAG_HIDDEN);
 
-    /* 会话列表覆盖层：与终端页共用实现，配置按钮复用本页 CFG 面板 */
-    {
-        static const UI_SESS_CB_T sess_cb = {vnc_connect_session, vnc_current_session, sess_open_cfg};
+    /* ---- 未连接形态（body 普通形态 320x332，屏幕 y=112 起，坐标相对 body）---- */
 
-        s_sess = ui_sessions_attach(page, &sess_cb);
-    }
+    /* 目标行 (12,36,296)：24px 标题字体水平居中"主机[:端口]"（动态内容只含
+     * 数字字母与 : . - _）；主机为空降级 16px"未配置主机"（见 idle_refresh） */
+    s_lbl_target = lv_label_create(body);
+    lv_label_set_text(s_lbl_target, "");
+    lv_obj_set_pos(s_lbl_target, 12, 36);
+    lv_obj_set_width(s_lbl_target, 296);
+    lv_label_set_long_mode(s_lbl_target, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_align(s_lbl_target, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_color(s_lbl_target, lv_color_hex(UI_COL_TEXT_HI), 0);
+    lv_obj_set_style_text_font(s_lbl_target, UI_FONT_TITLE, 0);
+    lv_obj_remove_flag(s_lbl_target, LV_OBJ_FLAG_CLICKABLE);
+
+    /* 说明行 (12,76,296)：居中二级字色（UI_DS_ST_INFO=TEXT_MID） */
+    s_lbl_desc = ui_ds_status_line(body, 12, 76, 296, "", UI_DS_ST_INFO);
+    lv_obj_set_style_text_align(s_lbl_desc, LV_TEXT_ALIGN_CENTER, 0);
+
+    /* "连接"主按钮 (12,136) 296x40：原二态信息条钮的"连接"分支迁此 */
+    s_btn_conn = ui_ds_btn_at(body, 12, 136, 296, "连接", UI_DS_BTN_PRIMARY, conn_cb);
+
+    /* "会话"次按钮 (12,188) 296x40：打开会话覆盖层（原信息条"会话"迁此） */
+    s_btn_sess = ui_ds_btn_at(body, 12, 188, 296, "会话", UI_DS_BTN_SECONDARY, sessions_cb);
+
+    /* 提示 (12,240,296)：三级字色，允许自动换行 */
+    s_lbl_idle = ui_ds_status_line(body, 12, 240, 296,
+                                   "连上后进入全屏，触摸和按键发往远端；要换主机先断开",
+                                   UI_DS_ST_DIM);
+    lv_label_set_long_mode(s_lbl_idle, LV_LABEL_LONG_WRAP);
 
     info_refresh();
+    idle_refresh();
     lv_timer_create(timer_cb, 50, NULL);
 
-    PR_NOTICE("VNC page: canvas %dx%d, keys=%d, target=%s", VNC_W, VNC_H, KEY_NUM, s_host);
+    /* 配置面板与会话列表覆盖层：改挂页壳页根（320x412，盖住页头/状态行/body），
+     * 内部一切不变；会话"配置"按钮复用本页 CFG 面板 */
+    build_overlay(ui_ds_page_root(s_pg));
+    {
+        static const UI_SESS_CB_T sess_cb = {vnc_connect_session, vnc_current_session, cfg_open_cb};
 
-    return page;
+        s_sess = ui_sessions_attach(ui_ds_page_root(s_pg), &sess_cb);
+    }
+
+    PR_NOTICE("VNC page: shell+forms ready, canvas %dx%d, keys=%d, target=%s", VNC_W, VNC_H,
+              KEY_NUM, s_host);
+
+    return s_page;
 }
 
 void ui_vnc_on_show(void)
@@ -863,6 +1167,14 @@ void ui_vnc_on_show(void)
     s_rx_last = vnc_client_rx_bytes();
     ui_kbd_set_raw_cb(__on_kbd_raw);
     vnc_client_set_stream(true);
+
+    /* 页壳生命周期：状态行复位后按当前形态立即同步一次（离开页面连接不断，
+     * 回来还是连接形态）；键盘让位与未连接文案一并刷 */
+    ui_ds_page_on_show(s_pg);
+    page_status_reset();
+    form_apply();
+    kbd_shift_sync();
+    idle_refresh();
     info_refresh();
 }
 
@@ -874,6 +1186,7 @@ void ui_vnc_on_hide(void)
     ui_kbd_set_raw_cb(NULL);
     ui_kbd_hide();
     vnc_client_set_stream(false);
+    ui_ds_page_on_hide(s_pg); /* 页壳统一收尾：清状态行/关弹窗/解绑键盘 */
 }
 
 int ui_vnc_make_cfg(VNC_CFG_T *cfg)

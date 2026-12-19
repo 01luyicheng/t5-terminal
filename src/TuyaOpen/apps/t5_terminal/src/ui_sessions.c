@@ -23,10 +23,9 @@
 #define ROW_X  8
 #define ROW_W  304
 #define ROW_H  38
-#define ROW_GAP 4
+#define ROW_GAP 3 /* r3b2：4→3，行步进 41：第 8 行底沿 359，不压 y=360 的底部按钮 */
 #define ROW_Y  34
-#define BTN_Y  376
-#define BTN_H  30
+#define BTN_Y  360 /* r3b2：368→360（覆盖层 pad 8：屏幕 y=436..475，下沿不再出屏） */
 #define POOL_N 2
 
 struct UI_SESS_CTX {
@@ -60,11 +59,13 @@ static lv_obj_t *label_new(lv_obj_t *parent, const char *text, uint32_t color)
 }
 
 /* 阶段3-B：按钮走 ui_ds 工厂（按下态/白字/字表核对内建）。保持原
- * lv_event_cb_t 回调：cb=NULL 建钮后挂原回调；user_data 仍由调用方另行设置。 */
-static lv_obj_t *btn_new(lv_obj_t *parent, int x, int y, int w, int h, const char *text,
+ * lv_event_cb_t 回调：cb=NULL 建钮后挂原回调；user_data 仍由调用方另行设置。
+ * r3b：底部按钮改 ui_ds_btn_at（高度恒 40，触控标准；原 ui_ds_btn_bar_at
+ * 30 高低于 40 像素触控标准），h 参数随之删除。 */
+static lv_obj_t *btn_new(lv_obj_t *parent, int x, int y, int w, const char *text,
                          ui_ds_btn_style_t style, lv_event_cb_t cb)
 {
-    lv_obj_t *btn = ui_ds_btn_bar_at(parent, x, y, w, h, text, style, NULL);
+    lv_obj_t *btn = ui_ds_btn_at(parent, x, y, w, text, style, NULL);
 
     if (NULL != cb) {
         lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
@@ -328,7 +329,13 @@ UI_SESS_CTX *ui_sessions_attach(lv_obj_t *page, const UI_SESS_CB_T *cb)
     c->hint = label_new(c->ov, "长按会话行可删除", UI_COL_TEXT_LO);
     lv_obj_align(c->hint, LV_ALIGN_TOP_RIGHT, -2, 6);
 
-    c->empty = label_new(c->ov, "暂无会话\n先在设置页填好主机，再点「存当前」", UI_COL_TEXT_MID);
+    /* r3b2：空态副行按页面区分——有"配置"钮的（VNC）主机在本页配置面板填；
+     * 终端那一份保持"设置页"口径不变。r3b3：VNC 副行压到一行放得下（原 16 字
+     * 折行后第三行只剩一个"」"） */
+    c->empty = label_new(c->ov,
+                         (NULL != cb->on_open_cfg) ? "暂无会话\n先点「配置」填好主机，再「存当前」"
+                                                   : "暂无会话\n先在设置页填好主机，再点「存当前」",
+                         UI_COL_TEXT_MID);
     lv_obj_set_pos(c->empty, 12, 150);
     lv_obj_set_width(c->empty, 280);
     lv_obj_set_style_text_align(c->empty, LV_TEXT_ALIGN_CENTER, 0);
@@ -340,16 +347,16 @@ UI_SESS_CTX *ui_sessions_attach(lv_obj_t *page, const UI_SESS_CB_T *cb)
     }
 
     if (NULL != cb->on_open_cfg) {
-        lv_obj_t *b1 = btn_new(c->ov, 0, BTN_Y, 96, BTN_H, "存当前", UI_DS_BTN_PRIMARY, save_cb);
-        lv_obj_t *b2 = btn_new(c->ov, 104, BTN_Y, 92, BTN_H, "配置", UI_DS_BTN_SECONDARY, cfg_cb);
-        lv_obj_t *b3 = btn_new(c->ov, 204, BTN_Y, 100, BTN_H, "关闭", UI_DS_BTN_SECONDARY, close_cb);
+        lv_obj_t *b1 = btn_new(c->ov, 0, BTN_Y, 96, "存当前", UI_DS_BTN_PRIMARY, save_cb);
+        lv_obj_t *b2 = btn_new(c->ov, 104, BTN_Y, 92, "配置", UI_DS_BTN_SECONDARY, cfg_cb);
+        lv_obj_t *b3 = btn_new(c->ov, 204, BTN_Y, 100, "关闭", UI_DS_BTN_SECONDARY, close_cb);
 
         lv_obj_set_user_data(b1, c);
         lv_obj_set_user_data(b2, c);
         lv_obj_set_user_data(b3, c);
     } else {
-        lv_obj_t *b1 = btn_new(c->ov, 0, BTN_Y, 148, BTN_H, "存当前", UI_DS_BTN_PRIMARY, save_cb);
-        lv_obj_t *b2 = btn_new(c->ov, 156, BTN_Y, 148, BTN_H, "关闭", UI_DS_BTN_SECONDARY, close_cb);
+        lv_obj_t *b1 = btn_new(c->ov, 0, BTN_Y, 148, "存当前", UI_DS_BTN_PRIMARY, save_cb);
+        lv_obj_t *b2 = btn_new(c->ov, 156, BTN_Y, 148, "关闭", UI_DS_BTN_SECONDARY, close_cb);
 
         lv_obj_set_user_data(b1, c);
         lv_obj_set_user_data(b2, c);
