@@ -452,32 +452,32 @@ void ui_dl_create(lv_obj_t *parent)
     s_pg = ui_ds_page_shell(parent, &page_cfg);
     body = ui_ds_page_body(s_pg);
 
-    (void)ui_ds_hint(body, 8, 0, 304, "下载 URL（http://）");
+    (void)ui_ds_hint(body, 12, 0, 296, "下载 URL（http://）");
 
     /* URL 输入框：聚焦自动 bind、on_hide 由 shell 统一 unbind（组件化）。
-     * 全宽 304（原 232+"历史"钮 60 → "历史"进页头主操作槽） */
-    s_ta_url = ui_ds_textfield(s_pg, body, 8, 22, 304, 40, NULL, HTTP_DL_URL_MAX, false);
+     * 全宽 296（r8a：边距 8→12、宽 304→296，与其他页对齐） */
+    s_ta_url = ui_ds_textfield(s_pg, body, 12, 22, 296, 40, NULL, HTTP_DL_URL_MAX, false);
 
     /* 开始/停止双钮显隐（沿切换见 timer_cb）：开始=主操作 PRIMARY，
      * 停止=次操作 SECONDARY（memo 先例），高度 40 触控达标 */
-    s_btn_go = ui_ds_btn_at(body, 8, 70, 148, "开始", UI_DS_BTN_PRIMARY, go_cb);
-    s_btn_stop = ui_ds_btn_at(body, 164, 70, 148, "停止", UI_DS_BTN_SECONDARY, stop_cb);
+    s_btn_go = ui_ds_btn_at(body, 12, 70, 144, "开始", UI_DS_BTN_PRIMARY, go_cb);
+    s_btn_stop = ui_ds_btn_at(body, 164, 70, 144, "停止", UI_DS_BTN_SECONDARY, stop_cb);
     lv_obj_add_flag(s_btn_stop, LV_OBJ_FLAG_HIDDEN); /* 初始空闲：只显开始 */
 
-    s_lbl_file = ui_ds_status_line(body, 8, 118, 304, "", UI_DS_ST_ACCENT);
+    s_lbl_file = ui_ds_status_line(body, 12, 126, 296, "", UI_DS_ST_ACCENT);
 
     s_bar = lv_bar_create(body);
-    lv_obj_set_pos(s_bar, 8, 140);
-    lv_obj_set_size(s_bar, 304, 14);
+    lv_obj_set_pos(s_bar, 12, 150);
+    lv_obj_set_size(s_bar, 296, 14);
     lv_bar_set_range(s_bar, 0, 100);
     lv_bar_set_value(s_bar, 0, LV_ANIM_OFF);
     lv_obj_set_style_bg_color(s_bar, lv_color_hex(UI_COL_CARD), 0);
     lv_obj_set_style_bg_color(s_bar, lv_color_hex(UI_COL_PRIMARY), LV_PART_INDICATOR);
 
-    s_lbl_prog = ui_ds_status_line(body, 8, 160, 304, "", UI_DS_ST_DIM);
+    s_lbl_prog = ui_ds_status_line(body, 12, 170, 296, "", UI_DS_ST_DIM);
 
     /* 三行说明（下载目录/示例/断点续传语义，原样保留；WRAP 多行） */
-    desc = ui_ds_status_line(body, 8, 186, 304,
+    desc = ui_ds_status_line(body, 12, 206, 296,
                              "下载目录 " HTTP_DL_DIR "\n"
                              "例：http://192.0.2.3:8000/file.zip\n"
                              "中断保留 .part；完成后文件页可见",

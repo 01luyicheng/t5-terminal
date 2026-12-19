@@ -258,9 +258,9 @@ static void refresh(const POMO_STATUS_T *st)
         ui_ds_status_line_set(s_lbl_phase, "", UI_DS_ST_WARN);
     }
 
-    /* 时钟：空闲静置显示 25:00（无冒号），运行时冒号每 500ms 闪 */
+    /* 时钟：空闲静置显示 25:00（冒号常亮，r8a），运行/到点冒号每拍闪 */
     if (POMO_ST_IDLE == st->st) {
-        clock_show(POMO_FOCUS_MIN * 60u, false);
+        clock_show(POMO_FOCUS_MIN * 60u, true);
     } else {
         clock_show(st->remain_s, s_blink);
     }

@@ -200,9 +200,10 @@ static void refresh_lib(void)
     }
 }
 
-static void refresh_btn_cb(void *user_data)
+/* 页头主操作槽"刷新"（primary_cb 签名 void(*)(void)，r8a 自底部按钮上收）：
+ * 转发到原刷新逻辑（memo/files 同款转发写法） */
+static void refresh_primary_cb(void)
 {
-    (void)user_data;
     refresh_lib();
 }
 
@@ -482,6 +483,8 @@ void ui_ebook_create(lv_obj_t *parent)
     page_cfg.title = "电子书";
     page_cfg.back = UI_DS_BACK_LAUNCHER;
     page_cfg.back_gate = back_gate_cb;
+    page_cfg.primary_text = "刷新"; /* 页头主操作槽：底部"刷新"钮上收（r8a） */
+    page_cfg.primary_cb = refresh_primary_cb;
     page_cfg.status0 = "";
     s_pg = ui_ds_page_shell(parent, &page_cfg);
     body = ui_ds_page_body(s_pg);
@@ -493,13 +496,11 @@ void ui_ebook_create(lv_obj_t *parent)
     lv_obj_remove_flag(s_view_lib, LV_OBJ_FLAG_SCROLLABLE);
 
     /* 列表：行高/按下态/空态/DOT 截断组件化。
-     * 几何：body(320x332) 内 (8,0,304,282)，可见约 7 行；刷新钮 y290 */
+     * 几何：body(320x332) 内 (8,0,304,320)——r8a 底部"刷新"钮迁页头主操作槽，
+     * 原 y290 钮位让给列表（282→320），内容区底部留 12px */
     list_cfg.empty_text = "暂无书籍";
     list_cfg.on_click = row_click_cb;
-    s_lib = ui_ds_list(s_pg, s_view_lib, 8, 0, 304, 282, &list_cfg);
-
-    (void)ui_ds_btn_at(s_view_lib, 8, 290, 88, "刷新", UI_DS_BTN_SECONDARY,
-                       refresh_btn_cb); /* 原 70x28 → 40 高触控达标 */
+    s_lib = ui_ds_list(s_pg, s_view_lib, 8, 0, 304, 320, &list_cfg);
 
     /* --- 阅读视图（自绘保留，色值并入令牌） ---
      * 布局（body 320x332，16px 字体，推导同原文件头）：

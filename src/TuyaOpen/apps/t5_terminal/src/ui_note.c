@@ -101,7 +101,7 @@ static lv_obj_t *s_list_btn = NULL;    /* "留言列表"入口（组件钮） */
 static lv_obj_t *s_sw_btn2 = NULL;     /* "切换留言"（组件钮） */
 
 /* 留言列表（VIEW_LIST）控件 */
-static lv_obj_t *s_back_btn = NULL;    /* "返回"=回留言视图（组件钮，非页面返回） */
+static lv_obj_t *s_back_btn = NULL;    /* "去留言"=回留言视图（组件钮，非页面返回） */
 
 /* 列表数据（组件化：显示缓冲 + 条目数组 + 按名跟踪播放高亮） */
 static char s_when[NOTE_LIST_MAX][24];
@@ -956,7 +956,7 @@ void ui_note_create(lv_obj_t *parent)
     list_cfg.on_del = row_del_cb;
     s_list = ui_ds_list(s_pg, s_view_list, 8, 0, 304, 236, &list_cfg);
 
-    s_back_btn = ui_ds_btn_at(s_view_list, 90, 244, 140, "返回", UI_DS_BTN_GHOST,
+    s_back_btn = ui_ds_btn_at(s_view_list, 90, 244, 140, "去留言", UI_DS_BTN_GHOST,
                               back_to_rec_cb);
 
     s_timer = lv_timer_create(note_timer_cb, 200, NULL);

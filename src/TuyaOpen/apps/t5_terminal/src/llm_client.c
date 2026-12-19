@@ -625,7 +625,7 @@ static void __job_run(void)
     s_truncated = false;
 
     if (0 != __cfg_load(&cfg)) {
-        __set_error("请先在配置页填写 API Key");
+        __set_error("请先在设置页填写 API Key");
         s_state = LLM_ERROR;
         return;
     }
@@ -662,7 +662,7 @@ static void __job_run(void)
 
             (void)t5_http_tofu_snapshot(LLM_KV_PIN, NULL, 0, &mm);
             if (mm) {
-                __set_error("证书指纹与已记录不一致，已拒绝（换服务端请在配置页重置指纹）");
+                __set_error("证书指纹与已记录不一致，已拒绝（换服务端请在设置页重置指纹）");
             } else if ('\0' != oerr[0] && 0 == strncmp(oerr, "连接", 2)) {
                 __set_error("域名解析失败（检查 Wi-Fi）");
             } else {
@@ -902,7 +902,7 @@ int llm_send(const char *text)
         return OPRT_COM_ERROR;
     }
     if (!llm_has_key()) {
-        __set_error("请先在配置页填写 API Key");
+        __set_error("请先在设置页填写 API Key");
         s_state = LLM_ERROR;
         return OPRT_COM_ERROR;
     }

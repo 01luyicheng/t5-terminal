@@ -681,7 +681,7 @@ static void __run_ping(uint32_t t0)
     c.hc.fd = -1;
 
     if (0 != gw_cfg_load(host, sizeof(host), token, sizeof(token))) {
-        __set_error(-2, "请先在配置页填写网关地址");
+        __set_error(-2, "请先在设置页填写网关地址");
         s_result = GW_RES_NONE;
         goto __done;
     }
@@ -744,7 +744,7 @@ static void __run_tts(uint32_t t0)
     c.hc.fd = -1;
 
     if (0 != gw_cfg_load(host, sizeof(host), token, sizeof(token))) {
-        __set_error(-2, "请先在配置页填写网关地址");
+        __set_error(-2, "请先在设置页填写网关地址");
         goto __done;
     }
     if (!__ep_parse(host, &ep)) {
@@ -889,7 +889,7 @@ static void __run_asr(uint32_t t0)
         goto __done;
     }
     if (0 != gw_cfg_load(host, sizeof(host), token, sizeof(token))) {
-        __set_error(-2, "请先在配置页填写网关地址");
+        __set_error(-2, "请先在设置页填写网关地址");
         goto __done;
     }
     if (!__ep_parse(host, &ep)) {
@@ -1024,7 +1024,7 @@ static void __run_ime(uint32_t t0)
     c.hc.fd = -1;
 
     if (0 != gw_cfg_load(host, sizeof(host), token, sizeof(token))) {
-        __set_error(-2, "请先在配置页填写网关地址");
+        __set_error(-2, "请先在设置页填写网关地址");
         goto __done;
     }
     if (!__ep_parse(host, &ep)) {
