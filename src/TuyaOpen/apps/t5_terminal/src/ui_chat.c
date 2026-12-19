@@ -1,37 +1,44 @@
 /**
  * @file ui_chat.c
- * @brief 大模型对话覆盖层：流式显示、上下文延续、key/服务/模型配置
+ * @brief AI 对话子页（r4a2，原全屏覆盖层改造）：流式显示、上下文延续。
+ *
+ * r4a2 变更：由全屏覆盖层改为设置页子页（ui_ds_page_shell 页壳，形态同
+ * ui_wifi 接入）。键盘让位（本批核心）：聚焦输入框时把 body 的 pad_bottom
+ * 加大到键盘顶之上（弹性列自动把输入行顶到键盘上方 8px、消息区相应缩短），
+ * 100ms 定时器检测键盘收起后恢复 8。配置（key/服务/模型/指纹）整块移出，
+ * 由设置页"AI 配置"子页实现；"清空"同步移出（ui_chat_clear 供其调用）。
+ * 发送/接收/流式/取消的业务逻辑与原 send_cb/stop_cb/clear_cb/tick_cb 一致。
  */
 
 #include "ui_chat.h"
 #include "ui_font.h"
 #include "ui_kbd.h"
-#include "ui_theme.h" /* 波 2c：设计令牌（按钮语义色收编） */
-#include "ui_ds.h"    /* 阶段3-B：标签/文本框/按钮统一走 ui_ds 工厂 */
+#include "ui_theme.h" /* 波 2c：设计令牌 */
+#include "ui_ds.h"    /* 阶段3-B：标签/文本框/按钮/页壳统一走 ui_ds 工厂 */
 #include "llm_client.h"
 #include "tal_api.h"
 
 #include <stdio.h>
 #include <string.h>
 
-#define CHAT_W          320
-#define CHAT_H          480 /* 覆盖层从屏幕顶端铺起，必须盖满整屏（原 412 是内容区高度，
-                             * 底部 68px 会漏出下一层页面） */
 #define CHAT_LOG_MAX    10
-#define CHAT_STATUS_MAX 72
+#define CHAT_KBD_TOP    284 /* 键盘顶（480 - 196，见 ui_kbd.c；同 ui_settings 口径） */
+#define CHAT_BODY_PAD_B 8   /* body 常态底部内边距（弹性列铺满用） */
 
-static lv_obj_t *s_ov = NULL;
-static lv_obj_t *s_log = NULL;
+static ui_ds_page_t *s_pg = NULL;       /* 页壳（根容器常驻，显隐由设置页管） */
+static lv_obj_t *s_log = NULL;          /* 消息区（body 内 flex_grow=1，竖向滚动） */
 static lv_obj_t *s_stream_lbl = NULL;
-static lv_obj_t *s_status_lbl = NULL;
 static lv_obj_t *s_input_ta = NULL;
-static lv_timer_t *s_timer = NULL;
+static lv_obj_t *s_send_btn = NULL;     /* 唯一按钮：空闲"发送"/生成中"停止" */
+static bool s_btn_busy = false;         /* 按钮当前态（没变不重绘） */
+static lv_timer_t *s_timer = NULL;      /* 100ms 流式/状态轮询（on_show 起） */
+static lv_timer_t *s_kbd_timer = NULL;  /* 100ms 键盘收起检测（on_show 起） */
+static bool s_kbd_vis_last = false;     /* 上次键盘可见态（true→false 时回弹） */
+static bool s_entered = false;          /* 首次进入提示只放一次 */
 
 static lv_obj_t *s_log_items[CHAT_LOG_MAX];
 static int s_log_n = 0;
 static bool s_streaming_shown = false;
-
-static lv_obj_t *s_cfg_ov = NULL;
 
 /* ---------- 工具 ---------- */
 
@@ -47,26 +54,33 @@ static lv_obj_t *mk_label(lv_obj_t *parent, const char *text, uint32_t color)
     return lbl;
 }
 
-/* 阶段3-B：按钮走 ui_ds 工厂（按下态/白字/字表核对组件内建）。保持原
- * lv_event_cb_t 回调：cb=NULL 建钮后再挂原回调与 user_data，行为不变。 */
-static lv_obj_t *mk_btn(lv_obj_t *parent, int x, int y, int w, int h, const char *text,
-                        ui_ds_btn_style_t style, lv_event_cb_t cb, void *ud)
+/* 页壳状态行承担原 s_status_lbl：颜色走语义档（对齐原 UI_COL_* 三级灰/绿/
+ * 黄/红用意） */
+static void status_set(const char *text, ui_ds_st_t st)
 {
-    lv_obj_t *btn = ui_ds_btn_bar_at(parent, x, y, w, h, text, style, NULL);
-
-    if (NULL != cb) {
-        lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, ud);
+    if (NULL != s_pg) {
+        ui_ds_page_status(s_pg, text, st);
     }
-    return btn;
 }
 
-static void status_set(const char *text, uint32_t color)
+/* 静态状态（就绪/未配置）：notify_cfg 与 on_show 共用 */
+static void status_refresh(void)
 {
-    if (NULL == s_status_lbl) {
+    status_set(llm_has_key() ? "就绪" : "请先配置 API 密钥",
+               llm_has_key() ? UI_DS_ST_OK : UI_DS_ST_WARN);
+}
+
+/* 唯一按钮按生成态同步：文本没变不重复 set（tick_cb/on_show 调） */
+static void btn_sync(void)
+{
+    bool busy = (LLM_BUSY == llm_state());
+
+    if (NULL == s_send_btn || busy == s_btn_busy) {
         return;
     }
-    lv_label_set_text(s_status_lbl, text);
-    lv_obj_set_style_text_color(s_status_lbl, lv_color_hex(color), 0);
+    s_btn_busy = busy;
+    ui_ds_btn_set_text(s_send_btn, busy ? "停止" : "发送");
+    ui_ds_btn_set_style(s_send_btn, busy ? UI_DS_BTN_DANGER : UI_DS_BTN_PRIMARY);
 }
 
 static void log_scroll_bottom(void)
@@ -94,198 +108,106 @@ static void log_add(const char *who, const char *text, uint32_t color)
 
     snprintf(buf, sizeof(buf), "%s%s", who, text);
     lbl = mk_label(s_log, buf, color);
-    lv_obj_set_width(lbl, 292);
+    lv_obj_set_width(lbl, LV_PCT(100)); /* 消息区 296 宽（body 320 - 左右 12），自动换行 */
     lv_label_set_long_mode(lbl, LV_LABEL_LONG_WRAP);
 
     s_log_items[s_log_n++] = lbl;
     log_scroll_bottom();
 }
 
-/* ---------- 配置覆盖层 ---------- */
+/* ---------- 键盘让位（r4a2 核心） ---------- */
 
-static lv_obj_t *cfg_ta(lv_obj_t *parent, int y, const char *placeholder, bool mask)
+/* 键盘弹出：body 的 pad_bottom 抬到键盘顶上方 8px（body 屏幕底边 443 →
+ * 443-(284-8)=167），弹性列自动把输入行顶到键盘正上方、消息区相应缩短；
+ * 收起：恢复常态 8。body 不可滚动、无锚点滚动，纯 flex 收缩，与设置页
+ * C1-C4 锚点机制互不干扰（kbd_pad_apply 对本子页短路，见 ui_settings.c） */
+static void chat_kbd_pad(bool on)
 {
-    /* 阶段3-B：ui_ds_textfield（PANEL 底/BORDER 描边/聚焦 PRIMARY/字体与
-     * 字表核对内建）。pg=NULL：chat 覆盖层关闭即整层删除，收键盘由
-     * cfg_close/chat_close 显式处理，无需 shell 生命周期。 */
-    lv_obj_t *ta = ui_ds_textfield(NULL, parent, 10, y, 280, 34, placeholder, 0, mask);
-
-    lv_obj_set_style_pad_all(ta, 4, 0); /* 保持迁移前文本内边距 */
-    if (mask) {
-        lv_textarea_set_password_bullet(ta, "*"); /* 保持迁移前掩码字形 */
-    }
-    return ta;
-}
-
-static void cfg_close(void)
-{
-    if (NULL != s_cfg_ov) {
-        lv_obj_delete(s_cfg_ov);
-        s_cfg_ov = NULL;
-    }
-    ui_kbd_hide();
-}
-
-static void cfg_close_cb(lv_event_t *e)
-{
-    (void)e;
-    cfg_close();
-}
-
-static void cfg_reset_pin_cb(lv_event_t *e)
-{
-    (void)e;
-    llm_forget_pin();
-    status_set("证书指纹已清除，下次连接重新信任", UI_COL_WARN);
-}
-
-static void cfg_save_cb(lv_event_t *e)
-{
-    lv_obj_t *panel = (lv_obj_t *)lv_event_get_user_data(e);
-    const char *key = NULL;
-    const char *host = NULL;
-    const char *model = NULL;
-    int rt = 0;
-
-    if (NULL == panel) {
+    if (NULL == s_pg) {
         return;
     }
-    /* 子控件顺序：0 标题、1 key、2 服务、3 模型 */
-    key = lv_textarea_get_text(lv_obj_get_child(panel, 1));
-    host = lv_textarea_get_text(lv_obj_get_child(panel, 2));
-    model = lv_textarea_get_text(lv_obj_get_child(panel, 3));
+    if (on) {
+        lv_area_t a;
 
-    rt = llm_save_cfg(key, host, model);
-
-    if (0 != rt) {
-        status_set("保存失败：存储写入出错", UI_COL_ERR_TEXT);
+        lv_obj_get_coords(ui_ds_page_body(s_pg), &a);
+        lv_obj_set_style_pad_bottom(ui_ds_page_body(s_pg),
+                                    (int)a.y2 - (CHAT_KBD_TOP - 8), 0);
     } else {
-        status_set("已保存（key 留空则保持原值）", UI_COL_OK);
+        lv_obj_set_style_pad_bottom(ui_ds_page_body(s_pg), CHAT_BODY_PAD_B, 0);
     }
-    cfg_close();
 }
 
-static void cfg_open_cb(lv_event_t *e)
+/* 输入框聚焦：ui_ds_textfield 自带 ui_kbd_bind（保留），这里额外加让位 */
+static void ta_focus_pad_cb(lv_event_t *e)
 {
-    lv_obj_t *panel = NULL;
-    lv_obj_t *lbl = NULL;
-    char host[LLM_HOST_MAX + 1] = {0};
-    char key[LLM_KEY_MAX + 1] = {0};
-    char model[LLM_MODEL_MAX + 1] = {0};
-
     (void)e;
-
-    if (NULL != s_cfg_ov) {
-        return;
-    }
-
-    (void)llm_load_cfg(key, sizeof(key), host, sizeof(host), model, sizeof(model));
-
-    s_cfg_ov = lv_obj_create(lv_screen_active());
-    lv_obj_remove_style_all(s_cfg_ov);
-    lv_obj_set_size(s_cfg_ov, CHAT_W, CHAT_H);
-    lv_obj_set_pos(s_cfg_ov, 0, 0);
-    lv_obj_set_style_bg_color(s_cfg_ov, lv_color_hex(UI_COL_MODAL_SCRIM), 0);
-    lv_obj_set_style_bg_opa(s_cfg_ov, LV_OPA_70, 0);
-    lv_obj_add_flag(s_cfg_ov, LV_OBJ_FLAG_CLICKABLE);
-
-    panel = lv_obj_create(s_cfg_ov);
-    lv_obj_remove_style_all(panel);
-    lv_obj_set_size(panel, 300, 340);
-    lv_obj_set_pos(panel, 10, 36);
-    lv_obj_set_style_bg_color(panel, lv_color_hex(UI_COL_BG), 0);
-    lv_obj_set_style_bg_opa(panel, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(panel, UI_RADIUS_MODAL, 0);
-    lv_obj_set_style_border_width(panel, 1, 0);
-    lv_obj_set_style_border_color(panel, lv_color_hex(UI_COL_PRIMARY), 0);
-    lv_obj_set_style_pad_all(panel, 0, 0);
-
-    lbl = mk_label(panel, "AI 配置（key 只写加密 KV，不明文显示）", UI_COL_ACCENT);
-    lv_obj_set_pos(lbl, 10, 8);
-
-    /* 子控件顺序：0 标题、1 key、2 服务、3 模型。回填必须与创建顺序严格对齐：
-     * 历史 bug（审计 06/09 号 P1）把 host 填进 key 框、model 填进服务框，一保存
-     * 就把 KV 里的 key/host 互相覆盖。key 属凭据，按掩码铁律一律不回填（留空=
-     * 保持原值），host/model 是普通配置，回填真值。 */
-    cfg_ta(panel, 40, "API Key（留空=不修改）", true);
-    cfg_ta(panel, 84, "服务地址 https://api.example.com", false);
-    cfg_ta(panel, 128, "模型名 gpt-4o-mini", false);
-    lv_textarea_set_text(lv_obj_get_child(panel, 2), host);
-    lv_textarea_set_text(lv_obj_get_child(panel, 3), model);
-
-    snprintf(host, sizeof(host), "%s", llm_pin_text());
-    lbl = mk_label(panel, (host[0] != '\0') ? host : "指纹未设置", UI_COL_TEXT_MID);
-    lv_obj_set_pos(lbl, 10, 172);
-
-    (void)mk_btn(panel, 10, 200, 130, 34, "重置证书指纹", UI_DS_BTN_WARN, cfg_reset_pin_cb, NULL);
-    (void)mk_btn(panel, 10, 244, 130, 36, "保存", UI_DS_BTN_PRIMARY, cfg_save_cb, panel);
-    (void)mk_btn(panel, 160, 244, 130, 36, "关闭", UI_DS_BTN_SECONDARY, cfg_close_cb, NULL);
+    chat_kbd_pad(true);
 }
 
-/* ---------- 对话 ---------- */
+/* 100ms 键盘收起检测：true→false 时把 pad_bottom 恢复 8（只在 on_show 后
+ * 运行，on_hide 停表）。同款写法见 ui_settings.c kbd_hide_timer_cb */
+static void kbd_timer_cb(lv_timer_t *t)
+{
+    bool vis = ui_kbd_is_visible();
 
-static void send_cb(lv_event_t *e)
+    (void)t;
+    if (s_kbd_vis_last && !vis) {
+        chat_kbd_pad(false);
+    }
+    s_kbd_vis_last = vis;
+}
+
+/* ---------- 对话（发送/停止/清空/流式逻辑与原实现逐字一致，仅状态行换壳） ---------- */
+
+static void send_action(void)
 {
     const char *text = (NULL != s_input_ta) ? lv_textarea_get_text(s_input_ta) : "";
     int rt = 0;
-
-    (void)e;
 
     if (NULL == text || '\0' == text[0]) {
         return;
     }
     if (strlen(text) > LLM_TEXT_MAX) {
-        status_set("内容太长（上限 220 字）", UI_COL_ERR_TEXT);
+        status_set("内容太长（上限 220 字）", UI_DS_ST_ERR);
         return;
     }
     if (LLM_BUSY == llm_state()) {
-        status_set("上一条还在回复，点「停止」可取消", UI_COL_WARN);
+        status_set("上一条还在回复，点「停止」可取消", UI_DS_ST_WARN);
         return;
     }
     if (!llm_has_key()) {
-        status_set("请先点「配置」填写 API Key", UI_COL_WARN);
+        status_set("请先点「配置」填写 API Key", UI_DS_ST_WARN);
         return;
     }
 
-    log_add("我：", text, UI_COL_ACCENT);
+    log_add("我：", text, UI_COL_TEXT_HI); /* r4a2：用户发言=一级文字 */
     lv_textarea_set_text(s_input_ta, "");
 
     rt = llm_send(text);
     if (0 != rt) {
-        status_set("发送失败（检查配置或内存）", UI_COL_ERR_TEXT);
+        status_set("发送失败（检查配置或内存）", UI_DS_ST_ERR);
         return;
     }
 
     s_streaming_shown = false;
-    status_set("回复中…", UI_COL_WARN);
+    status_set("回复中…", UI_DS_ST_WARN);
 }
 
-static void stop_cb(lv_event_t *e)
+static void stop_action(void)
 {
-    (void)e;
     llm_cancel();
-    status_set("正在取消…", UI_COL_WARN);
+    status_set("正在取消…", UI_DS_ST_WARN);
 }
 
-static void clear_cb(lv_event_t *e)
+/* 唯一按钮：空闲=发送（send_cb 原逻辑）、生成中=停止（stop_cb 原逻辑） */
+static void send_btn_cb(lv_event_t *e)
 {
-    int i = 0;
-
     (void)e;
-
     if (LLM_BUSY == llm_state()) {
-        status_set("回复中不能清空", UI_COL_WARN);
-        return;
+        stop_action();
+    } else {
+        send_action();
     }
-    for (i = 0; i < s_log_n; i++) {
-        if (NULL != s_log_items[i]) {
-            lv_obj_delete(s_log_items[i]);
-        }
-    }
-    s_log_n = 0;
-    s_streaming_shown = false;
-    llm_clear_context();
-    status_set("已清空（上下文已重置）", UI_COL_OK);
 }
 
 /* 流式刷新：100 ms 拉一次快照，状态变了才动控件 */
@@ -294,20 +216,21 @@ static void tick_cb(lv_timer_t *t)
     LLM_STATE_E st = llm_state();
 
     (void)t;
+    btn_sync();
 
     if (LLM_BUSY == st) {
         const char *r = llm_reply();
 
         if (NULL != r && '\0' != r[0]) {
             if (!s_streaming_shown) {
-                s_stream_lbl = mk_label(s_log, "", UI_COL_TEXT_HI);
-                lv_obj_set_width(s_stream_lbl, 292);
+                s_stream_lbl = mk_label(s_log, "", UI_COL_TEXT_MID); /* AI 回复=二级文字 */
+                lv_obj_set_width(s_stream_lbl, LV_PCT(100));
                 lv_label_set_long_mode(s_stream_lbl, LV_LABEL_LONG_WRAP);
                 s_streaming_shown = true;
             }
             lv_label_set_text(s_stream_lbl, r);
             log_scroll_bottom();
-            status_set("回复中…", UI_COL_WARN);
+            status_set("回复中…", UI_DS_ST_WARN);
         }
         return;
     }
@@ -324,11 +247,11 @@ static void tick_cb(lv_timer_t *t)
             }
             s_stream_lbl = NULL;
         } else if (NULL != r && '\0' != r[0]) {
-            log_add("AI：", r, UI_COL_TEXT_HI);
+            log_add("AI：", r, UI_COL_TEXT_MID);
         }
         s_streaming_shown = false;
         llm_ack();
-        status_set("完成，可继续追问", UI_COL_OK);
+        status_set("完成，可继续追问", UI_DS_ST_OK);
         log_scroll_bottom();
         return;
     }
@@ -341,15 +264,105 @@ static void tick_cb(lv_timer_t *t)
             s_stream_lbl = NULL;
         }
         s_streaming_shown = false;
-        status_set((NULL != err && '\0' != err[0]) ? err : "请求失败", UI_COL_ERR_TEXT);
+        status_set((NULL != err && '\0' != err[0]) ? err : "请求失败", UI_DS_ST_ERR);
         llm_ack();
     }
 }
 
-static void chat_close_cb(lv_event_t *e)
-{
-    (void)e;
+/* ---------- 生命周期与对外接口 ---------- */
 
+ui_ds_page_t *ui_chat_create(lv_obj_t *parent, ui_chat_cb_t on_back, ui_chat_cb_t on_cfg)
+{
+    ui_ds_page_cfg_t cfg = {0};
+    lv_obj_t *body = NULL;
+    lv_obj_t *row = NULL;
+
+    if (NULL != s_pg) {
+        return s_pg; /* 只建一次 */
+    }
+    cfg.title = "AI 助手";
+    cfg.back = UI_DS_BACK_CB;
+    cfg.on_back = on_back;
+    cfg.primary_text = "配置";
+    cfg.primary_cb = on_cfg;
+    cfg.status0 = NULL; /* 状态行由 on_show 按 llm_has_key() 刷 */
+    s_pg = ui_ds_page_shell(parent, &cfg);
+    lv_obj_add_flag(ui_ds_page_root(s_pg), LV_OBJ_FLAG_HIDDEN);
+
+    body = ui_ds_page_body(s_pg);
+    /* 竖向弹性列：消息区 flex_grow=1 + 输入行 40 高正好填满 332 高 body，
+     * body 本身不可滚动（键盘让位靠 flex 收缩，不走滚动） */
+    lv_obj_set_flex_flow(body, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(body, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_left(body, 12, 0);
+    lv_obj_set_style_pad_right(body, 12, 0);
+    lv_obj_set_style_pad_top(body, 8, 0);
+    lv_obj_set_style_pad_bottom(body, CHAT_BODY_PAD_B, 0);
+    lv_obj_set_style_pad_row(body, 8, 0);
+    lv_obj_remove_flag(body, LV_OBJ_FLAG_SCROLLABLE);
+
+    /* 消息区：竖向滚动 + pad_row 6（沿用原 log 区做法） */
+    s_log = lv_obj_create(body);
+    lv_obj_remove_style_all(s_log);
+    lv_obj_set_width(s_log, LV_PCT(100));
+    lv_obj_set_flex_grow(s_log, 1);
+    lv_obj_set_flex_flow(s_log, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(s_log, 6, 0);
+    lv_obj_set_scroll_dir(s_log, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(s_log, LV_SCROLLBAR_MODE_AUTO);
+
+    /* 输入行：透明容器，输入框 216 + 8 间隙 + 按钮 72 = 296（行宽） */
+    row = lv_obj_create(body);
+    lv_obj_remove_style_all(row);
+    lv_obj_set_size(row, LV_PCT(100), 40);
+    lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+
+    /* pg 传本页页壳：切页时键盘由 shell/ui_settings 的 unbind 路径统一收起。
+     * one_line 模式会把高度改成内容高：重设回 40（同 ui_settings ta_new） */
+    s_input_ta = ui_ds_textfield(s_pg, row, 0, 0, 216, 40, "问点什么…", 0, false);
+    lv_obj_set_height(s_input_ta, 40);
+    lv_obj_set_style_pad_top(s_input_ta, 9, 0);
+    lv_obj_set_style_pad_bottom(s_input_ta, 9, 0);
+    lv_obj_set_style_pad_left(s_input_ta, 4, 0);
+    lv_obj_set_style_pad_right(s_input_ta, 4, 0);
+    lv_obj_add_event_cb(s_input_ta, ta_focus_pad_cb, LV_EVENT_FOCUSED, NULL);
+
+    s_send_btn = ui_ds_btn_at(row, 224, 0, 72, "发送", UI_DS_BTN_PRIMARY, NULL);
+    lv_obj_add_event_cb(s_send_btn, send_btn_cb, LV_EVENT_CLICKED, NULL);
+    s_btn_busy = false;
+
+    return s_pg;
+}
+
+void ui_chat_on_show(void)
+{
+    if (NULL == s_pg) {
+        return;
+    }
+    /* 首次进入放一条系统提示（未配置时引导去"配置"，r4a2 设计变更版） */
+    if (!s_entered) {
+        s_entered = true;
+        if (llm_has_key()) {
+            log_add("", "输入问题后点「发送」。首次使用先点「配置」填 key 与服务地址。",
+                    UI_COL_TEXT_LO);
+        } else {
+            log_add("", "还没有配置 API 密钥，点右上角「配置」填写", UI_COL_TEXT_LO);
+        }
+    }
+    chat_kbd_pad(false); /* 上次键盘态残留的让位 pad 复原（收键盘由设置页统一做） */
+    status_refresh();
+    btn_sync();
+    if (NULL == s_timer) {
+        s_timer = lv_timer_create(tick_cb, 100, NULL);
+    }
+    if (NULL == s_kbd_timer) {
+        s_kbd_timer = lv_timer_create(kbd_timer_cb, 100, NULL);
+    }
+}
+
+void ui_chat_on_hide(void)
+{
+    /* 生成中离开页面：沿用原 chat_close_cb 的处理（取消生成），定时器停掉 */
     if (LLM_BUSY == llm_state()) {
         llm_cancel();
     }
@@ -357,68 +370,35 @@ static void chat_close_cb(lv_event_t *e)
         lv_timer_delete(s_timer);
         s_timer = NULL;
     }
-    ui_kbd_hide();
-    if (NULL != s_ov) {
-        lv_obj_delete(s_ov);
-        s_ov = NULL;
+    if (NULL != s_kbd_timer) {
+        lv_timer_delete(s_kbd_timer);
+        s_kbd_timer = NULL;
     }
-    s_log = NULL;
-    s_stream_lbl = NULL;
-    s_log_n = 0;
-    s_streaming_shown = false;
+    s_kbd_vis_last = false;
 }
 
-void ui_chat_open_cfg(void)
+void ui_chat_notify_cfg(void)
 {
-    ui_chat_open();
-    cfg_open_cb(NULL);
+    status_refresh(); /* 页壳状态行常驻，页面隐藏时刷新同样生效 */
 }
 
-void ui_chat_open(void)
+/* 原 clear_cb 的清空逻辑（配置页"清空对话"确认后调用），业务不变 */
+void ui_chat_clear(void)
 {
-    lv_obj_t *lbl = NULL;
+    int i = 0;
 
-    if (NULL != s_ov) {
+    if (LLM_BUSY == llm_state()) {
+        status_set("回复中不能清空", UI_DS_ST_WARN);
         return;
     }
-
-    s_ov = lv_obj_create(lv_screen_active());
-    lv_obj_remove_style_all(s_ov);
-    lv_obj_set_size(s_ov, CHAT_W, CHAT_H);
-    lv_obj_set_pos(s_ov, 0, 0);
-    lv_obj_set_style_bg_color(s_ov, lv_color_hex(UI_COL_BG), 0);
-    lv_obj_set_style_bg_opa(s_ov, LV_OPA_COVER, 0);
-
-    lbl = mk_label(s_ov, "AI 对话", UI_COL_ACCENT);
-    lv_obj_set_pos(lbl, 8, 6);
-
-    (void)mk_btn(s_ov, 250, 2, 64, 28, "关闭", UI_DS_BTN_SECONDARY, chat_close_cb, NULL);
-
-    s_log = lv_obj_create(s_ov);
-    lv_obj_remove_style_all(s_log);
-    lv_obj_set_pos(s_log, 8, 34);
-    lv_obj_set_size(s_log, 304, 226);
-    lv_obj_set_flex_flow(s_log, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_style_pad_row(s_log, 6, 0);
-    lv_obj_set_scroll_dir(s_log, LV_DIR_VER);
-    lv_obj_set_scrollbar_mode(s_log, LV_SCROLLBAR_MODE_AUTO);
-
-    log_add("", "输入问题后点「发送」。首次使用先点「配置」填 key 与服务地址。", UI_COL_TEXT_MID);
-
-    /* 阶段3-B：输入框走 ui_ds_textfield（聚焦自动 bind 键盘/描边/字体内建） */
-    s_input_ta = ui_ds_textfield(NULL, s_ov, 8, 266, 216, 36, "问点什么…", 0, false);
-    lv_obj_set_style_pad_all(s_input_ta, 4, 0);
-
-    (void)mk_btn(s_ov, 232, 266, 80, 36, "发送", UI_DS_BTN_PRIMARY, send_cb, NULL);
-    (void)mk_btn(s_ov, 8, 306, 70, 30, "配置", UI_DS_BTN_PURPLE, cfg_open_cb, NULL);
-    (void)mk_btn(s_ov, 86, 306, 70, 30, "清空", UI_DS_BTN_MUTED, clear_cb, NULL);
-    (void)mk_btn(s_ov, 164, 306, 70, 30, "停止", UI_DS_BTN_WARN, stop_cb, NULL);
-
-    s_status_lbl = mk_label(s_ov, llm_has_key() ? "就绪" : "请先点「配置」填写 API Key",
-                           UI_COL_TEXT_MID);
-    lv_obj_set_pos(s_status_lbl, 8, 344);
-    lv_obj_set_width(s_status_lbl, 304);
-    lv_label_set_long_mode(s_status_lbl, LV_LABEL_LONG_WRAP);
-
-    s_timer = lv_timer_create(tick_cb, 100, NULL);
+    for (i = 0; i < s_log_n; i++) {
+        if (NULL != s_log_items[i]) {
+            lv_obj_delete(s_log_items[i]);
+        }
+    }
+    s_log_n = 0;
+    s_streaming_shown = false;
+    s_stream_lbl = NULL;
+    llm_clear_context();
+    status_set("已清空（上下文已重置）", UI_DS_ST_OK);
 }

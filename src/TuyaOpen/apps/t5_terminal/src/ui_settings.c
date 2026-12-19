@@ -104,6 +104,13 @@ static lv_obj_t *s_gw_test_btn = NULL;
 static lv_obj_t *s_gw_test_lbl = NULL;
 static bool s_gw_testing = false;       /* 测连进行中（禁用按钮 + 轮询） */
 
+/* ---------- r4a2：AI 配置子页（key/服务/模型 + 指纹重置 + 清空对话/保存）---------- */
+static lv_obj_t *s_ai_key_ta = NULL;    /* API 密钥（掩码，永不回填，留空=不修改） */
+static lv_obj_t *s_ai_host_ta = NULL;
+static lv_obj_t *s_ai_model_ta = NULL;
+static lv_obj_t *s_ai_pin_lbl = NULL;   /* 证书指纹值标签（已固定/未设置） */
+static bool s_ai_cfg_from_chat = false; /* 配置页来源：true=从对话页进入（返回回对话页） */
+
 /* ---------- r3：中心页（hub）+ 子页（shell）导航结构 ----------
  * 控件仍只建一次（ui_settings_create 内），改的是挂载容器与显隐：hub 常驻
  * 分组列表；5 个子页 = ui_ds_page_shell 骨架（back=UI_DS_BACK_CB → sub_close）。
@@ -115,6 +122,8 @@ typedef enum {
     SET_SUB_DISP,
     SET_SUB_ABOUT,
     SET_SUB_WIFI_SCAN, /* r4a1：Wi-Fi 扫描列表（ui_wifi 提供，第 6 子页） */
+    SET_SUB_CHAT,      /* r4a2：AI 助手对话子页（ui_chat 提供页壳，第 7 子页） */
+    SET_SUB_AI_CFG,    /* r4a2：AI 配置子页（本文件表单自建，第 8 子页） */
     SET_SUB_N
 } set_sub_e;
 
@@ -671,6 +680,9 @@ static void sub_close(void)
     if (SET_SUB_WIFI_SCAN == s_sub_cur) {
         ui_wifi_on_hide(); /* r4a1：离开扫描页停 500ms 扫描定时器 */
     }
+    if (SET_SUB_CHAT == s_sub_cur) {
+        ui_chat_on_hide(); /* r4a2：离开对话页停定时器（生成中则取消，同旧 chat_close） */
+    }
     ui_kbd_unbind(); /* 子页输入框可能绑着键盘：回中心页前收起（同 on_hide 口径） */
     kbd_pad_apply(false); /* C4：键盘态加大的底部内边距复原 + body 回顶 */
     lv_obj_set_parent(s_msg_lbl, s_hub); /* 操作结果行挪回中心页底部 */
@@ -701,6 +713,9 @@ static void sub_open(int idx)
     s_sub_cur = idx;
     if (SET_SUB_WIFI_SCAN == idx) {
         ui_wifi_on_show(); /* r4a1：进扫描页刷列表/自动扫描/起定时器 */
+    }
+    if (SET_SUB_CHAT == idx) {
+        ui_chat_on_show(); /* r4a2：进对话页刷状态行/按钮、起 100ms 定时器 */
     }
 }
 
@@ -733,6 +748,9 @@ static void kbd_pad_apply(bool on)
 
     if (idx < 0 || NULL == s_sub_body[idx]) {
         return;
+    }
+    if (SET_SUB_CHAT == idx) {
+        return; /* r4a2：对话页 body 自管键盘让位（flex 收缩），锚点/加 pad 机制不适用 */
     }
     /* 196 = 键盘高度（480 - SET_KBD_TOP_ABS） */
     lv_obj_set_style_pad_bottom(s_sub_body[idx],
@@ -949,15 +967,92 @@ static void forget_cb(lv_event_t *e)
     confirm_show("确认清除 Wi-Fi 凭据？清除后不再自动重连该网络。", "确认忘记", forget_apply);
 }
 
-static void ai_chat_cb(lv_event_t *e)
+/* ---------- r4a2：AI 对话子页接入 + AI 配置子页 ---------- */
+
+/* 对话页"返回" → 设置中心页（shell on_back 直调） */
+static void chat_back_cb(void)
+{
+    sub_close();
+}
+
+/* 对话页页头"配置" → AI 配置子页，记下来源（返回时回对话页） */
+static void chat_cfg_cb(void)
+{
+    s_ai_cfg_from_chat = true;
+    sub_open(SET_SUB_AI_CFG);
+}
+
+/* 配置页"返回"：从对话页进来的回对话页，否则回中心页（进入时置位、返回后清） */
+static void ai_cfg_back_cb(void)
+{
+    if (s_ai_cfg_from_chat) {
+        s_ai_cfg_from_chat = false;
+        sub_open(SET_SUB_CHAT); /* sub_open 内部先 sub_close 当前页，无递归 */
+    } else {
+        sub_close();
+    }
+}
+
+/* 保存：密钥框有内容才用新值，否则沿用已存密钥（密钥框永不回填，留空=不修改） */
+static void ai_save_cb(lv_event_t *e)
+{
+    char key[LLM_KEY_MAX + 1] = {0};
+    char host[LLM_HOST_MAX + 1] = {0};
+    char model[LLM_MODEL_MAX + 1] = {0};
+    const char *new_key = NULL;
+    int rt = 0;
+
+    (void)e;
+    (void)llm_load_cfg(key, sizeof(key), host, sizeof(host), model, sizeof(model));
+
+    new_key = (NULL != s_ai_key_ta) ? lv_textarea_get_text(s_ai_key_ta) : NULL;
+    if (NULL != new_key && '\0' != new_key[0]) {
+        snprintf(key, sizeof(key), "%s", new_key);
+    }
+
+    rt = llm_save_cfg(key,
+                      (NULL != s_ai_host_ta) ? lv_textarea_get_text(s_ai_host_ta) : NULL,
+                      (NULL != s_ai_model_ta) ? lv_textarea_get_text(s_ai_model_ta) : NULL);
+    if (0 != rt) {
+        msg_set("保存失败，请检查服务地址", UI_COL_ERR_TEXT);
+        return;
+    }
+    msg_set("AI 配置已保存", UI_COL_OK);
+    lv_textarea_set_text(s_ai_key_ta, ""); /* 已存 KV，框内不留明文 */
+    lv_textarea_set_placeholder_text(s_ai_key_ta,
+                                     llm_has_key() ? "已配置，留空则不修改" : "尚未配置");
+    ui_chat_notify_cfg(); /* 对话页状态行同步（就绪/请先配置） */
+}
+
+/* 重置指纹执行体：confirm_show 确认后走到这里 */
+static void ai_pin_reset_apply(void)
+{
+    llm_forget_pin();
+    msg_set("证书指纹已重置", UI_COL_WARN);
+    if (NULL != s_ai_pin_lbl) {
+        lv_label_set_text(s_ai_pin_lbl,
+                          ('\0' != llm_pin_text()[0]) ? "已固定" : "未设置");
+    }
+}
+
+static void ai_pin_reset_cb(lv_event_t *e)
 {
     (void)e;
-    /* r3b A3：未配密钥时直接进对话页并展开配置面板，否则进去也用不了 */
-    if (llm_has_key()) {
-        ui_chat_open();
-    } else {
-        ui_chat_open_cfg();
-    }
+    confirm_show("确认重置证书指纹？下次连接将重新固定。", "确认重置", ai_pin_reset_apply);
+}
+
+/* 清空对话执行体：confirm_show 确认后走到这里 */
+static void ai_clear_apply(void)
+{
+    llm_clear_context();
+    ui_chat_clear();
+    msg_set("对话已清空", UI_COL_TEXT_MID);
+}
+
+static void ai_clear_cb(lv_event_t *e)
+{
+    (void)e;
+    confirm_show("确认清空对话记录？", "确认清空", ai_clear_apply);
 }
 
 static void bt_cb(lv_event_t *e)
@@ -1418,14 +1513,15 @@ static lv_obj_t *btn_row_new(lv_obj_t *parent)
 }
 
 /* 建一个子页骨架：ui_ds_page_shell（标题 + 返回键）+ 竖向弹性列 body，
- * 根容器初始隐藏。cfg 字符串为引用语义（字面量常量串） */
-static void sub_shell_new(int idx, lv_obj_t *page, const char *title)
+ * 根容器初始隐藏。cfg 字符串为引用语义（字面量常量串）。
+ * r4a2：on_back 参数化（AI 配置页返回要去向随来源，其余子页固定 sub_close） */
+static void sub_shell_new(int idx, lv_obj_t *page, const char *title, void (*on_back)(void))
 {
     ui_ds_page_cfg_t cfg = {0};
 
     cfg.title = title;
     cfg.back = UI_DS_BACK_CB;
-    cfg.on_back = sub_close;
+    cfg.on_back = on_back;
     s_sub_pg[idx] = ui_ds_page_shell(page, &cfg);
     s_sub_body[idx] = ui_ds_page_body(s_sub_pg[idx]);
 
@@ -1475,9 +1571,10 @@ lv_obj_t *ui_settings_create(lv_obj_t *page)
     lv_obj_set_user_data(s_nav_row[1], (void *)(intptr_t)SET_SUB_SSH);
     s_nav_row[2] = ui_ds_nav_row(card, "服务网关", hub_nav_cb);
     lv_obj_set_user_data(s_nav_row[2], (void *)(intptr_t)SET_SUB_GW);
-    /* AI 助手 / 蓝牙沿用既有回调（全屏覆盖层），组件不接线、自行挂 CLICKED */
-    s_nav_row[3] = ui_ds_nav_row(card, "AI 助手", NULL);
-    lv_obj_add_event_cb(s_nav_row[3], ai_chat_cb, LV_EVENT_CLICKED, NULL);
+    /* r4a2：AI 助手改走统一导航（sub_open(SET_SUB_CHAT)）——未配置时对话页
+     * 内有引导提示 + 页头「配置」按钮，无需跳过子页；蓝牙仍自行挂 CLICKED */
+    s_nav_row[3] = ui_ds_nav_row(card, "AI 助手", hub_nav_cb);
+    lv_obj_set_user_data(s_nav_row[3], (void *)(intptr_t)SET_SUB_CHAT);
     s_nav_row[4] = ui_ds_nav_row(card, "蓝牙", NULL);
     lv_obj_add_event_cb(s_nav_row[4], bt_cb, LV_EVENT_CLICKED, NULL);
 
@@ -1496,18 +1593,25 @@ lv_obj_t *ui_settings_create(lv_obj_t *page)
     lv_label_set_long_mode(s_msg_lbl, LV_LABEL_LONG_DOT);
     msg_clear();
 
-    /* ============ 5 个子页骨架（初始隐藏；shell 根 320x412 挂 tab 页） ============ */
-    sub_shell_new(SET_SUB_WIFI, page, "Wi-Fi");
-    sub_shell_new(SET_SUB_SSH, page, "SSH 连接");
-    sub_shell_new(SET_SUB_GW, page, "服务网关");
-    sub_shell_new(SET_SUB_DISP, page, "显示与声音");
-    sub_shell_new(SET_SUB_ABOUT, page, "关于");
+    /* ============ 子页骨架（初始隐藏；shell 根 320x412 挂 tab 页） ============ */
+    sub_shell_new(SET_SUB_WIFI, page, "Wi-Fi", sub_close);
+    sub_shell_new(SET_SUB_SSH, page, "SSH 连接", sub_close);
+    sub_shell_new(SET_SUB_GW, page, "服务网关", sub_close);
+    sub_shell_new(SET_SUB_DISP, page, "显示与声音", sub_close);
+    sub_shell_new(SET_SUB_ABOUT, page, "关于", sub_close);
+    sub_shell_new(SET_SUB_AI_CFG, page, "AI 配置", ai_cfg_back_cb); /* r4a2：返回随来源 */
 
     /* r4a1：第 6 子页 = Wi-Fi 扫描列表（ui_wifi 提供，形态同 shell 页壳）；
      * 返回/点行经回调切回 Wi-Fi 子页并回填。键盘锚点/隐藏行该下标保持 NULL
      * （扫描页无输入框），显隐由上面 sub_open/sub_close 统一管理 */
     s_sub_pg[SET_SUB_WIFI_SCAN] = ui_wifi_create(page, scan_back_cb, scan_pick_cb);
     s_sub_body[SET_SUB_WIFI_SCAN] = ui_ds_page_body(s_sub_pg[SET_SUB_WIFI_SCAN]);
+
+    /* r4a2：第 7 子页 = AI 助手对话（ui_chat 提供页壳，形态同扫描页接入）。
+     * 键盘让位由对话页自管（body flex 收缩），s_kbd_anchor/hide 该下标保持
+     * NULL（ui_settings 的 kbd_pad_apply 对 SET_SUB_CHAT 短路） */
+    s_sub_pg[SET_SUB_CHAT] = ui_chat_create(page, chat_back_cb, chat_cfg_cb);
+    s_sub_body[SET_SUB_CHAT] = ui_ds_page_body(s_sub_pg[SET_SUB_CHAT]);
 
     /* ---- Wi-Fi 子页：SSID / 密码 两行 + 状态行 + 扫描/保存/忘记 ---- */
     {
@@ -1658,6 +1762,45 @@ lv_obj_t *ui_settings_create(lv_obj_t *page)
         lv_label_set_long_mode(s_mem_lbl, LV_LABEL_LONG_DOT);
     }
 
+    /* ---- r4a2 AI 配置子页：密钥/服务地址/模型 + 指纹行 + 清空对话/保存 ---- */
+    {
+        lv_obj_t *body = s_sub_body[SET_SUB_AI_CFG];
+        char key[LLM_KEY_MAX + 1] = {0};
+        char host[LLM_HOST_MAX + 1] = {0};
+        char model[LLM_MODEL_MAX + 1] = {0};
+
+        form_row(body, "API 密钥", &s_ai_key_ta, true);
+        lv_textarea_set_placeholder_text(s_ai_key_ta,
+                                         llm_has_key() ? "已配置，留空则不修改" : "尚未配置");
+        form_row(body, "服务地址", &s_ai_host_ta, false);
+        form_row(body, "模型", &s_ai_model_ta, false);
+        /* 回填与创建顺序严格对齐：key 属凭据按掩码铁律一律不回填（留空=保持
+         * 原值），host/model 是普通配置回填真值（同旧配置面板口径，防串位） */
+        (void)llm_load_cfg(key, sizeof(key), host, sizeof(host), model, sizeof(model));
+        lv_textarea_set_text(s_ai_host_ta, host);
+        lv_textarea_set_text(s_ai_model_ta, model);
+
+        /* 指纹行：左标签(88) + 值标签(104, MID) + 重置钮(72x40, 危险红, x=224)。
+         * 整行登记为 R1 键盘期隐藏行：弹键盘时收起、给按钮行让出升入键盘上
+         * 方的行程（kbd_pad_apply 统一藏/还原，收键盘后回显） */
+        row = box_new(body, LV_PCT(100), SET_FORM_H);
+        lbl = label_new(row, "证书指纹", UI_COL_TEXT_MID);
+        lv_obj_set_pos(lbl, 0, 16);
+        lv_obj_set_width(lbl, SET_FLBL_W);
+        s_ai_pin_lbl = label_new(row, ('\0' != llm_pin_text()[0]) ? "已固定" : "未设置",
+                                 UI_COL_TEXT_MID);
+        lv_obj_set_pos(s_ai_pin_lbl, SET_FLBL_W + UI_GAP, 16);
+        lv_obj_set_width(s_ai_pin_lbl, 104);
+        lv_label_set_long_mode(s_ai_pin_lbl, LV_LABEL_LONG_DOT);
+        btn_new(row, 224, 4, 72, UI_TOUCH_MIN, "重置", UI_DS_BTN_DANGER, ai_pin_reset_cb);
+        s_kbd_hide[SET_SUB_AI_CFG] = row;
+
+        row = btn_row_new(body);
+        s_kbd_anchor[SET_SUB_AI_CFG] = row; /* C1：锚点 = 末组按钮行 */
+        btn_new(row, 0, 0, 144, UI_TOUCH_MIN, "清空对话", UI_DS_BTN_DANGER, ai_clear_cb);
+        btn_new(row, 152, 0, 144, UI_TOUCH_MIN, "保存", UI_DS_BTN_PRIMARY, ai_save_cb);
+    }
+
     load_wifi_cfg();
     load_ssh_cfg();
     load_gw_cfg();
@@ -1678,6 +1821,10 @@ void ui_settings_on_show(void)
     if (SET_SUB_WIFI_SCAN == s_sub_cur) {
         ui_wifi_on_show();
     }
+    /* r4a2：切回本标签页时若停在对话子页，恢复定时器/状态（与 on_hide 对称） */
+    if (SET_SUB_CHAT == s_sub_cur) {
+        ui_chat_on_show();
+    }
 }
 
 void ui_settings_on_hide(void)
@@ -1686,6 +1833,10 @@ void ui_settings_on_hide(void)
      * 定时器还在刷不可见的列表） */
     if (SET_SUB_WIFI_SCAN == s_sub_cur) {
         ui_wifi_on_hide();
+    }
+    /* r4a2：对话页定时器同理（生成中则取消，同旧 chat_close 口径） */
+    if (SET_SUB_CHAT == s_sub_cur) {
+        ui_chat_on_hide();
     }
 
     /* RESIDENT 页切走只做键盘清理（wave3b 真机修复 §3）：键盘是挂在活动
