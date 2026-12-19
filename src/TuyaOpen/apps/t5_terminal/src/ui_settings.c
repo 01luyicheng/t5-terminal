@@ -114,6 +114,7 @@ typedef enum {
     SET_SUB_GW,
     SET_SUB_DISP,
     SET_SUB_ABOUT,
+    SET_SUB_WIFI_SCAN, /* r4a1：Wi-Fi 扫描列表（ui_wifi 提供，第 6 子页） */
     SET_SUB_N
 } set_sub_e;
 
@@ -315,8 +316,22 @@ static void key_view_cb(lv_event_t *e)
     lv_obj_set_width(lbl, UI_MODAL_PANEL_W - 24);
     lv_label_set_long_mode(lbl, LV_LABEL_LONG_WRAP);
 
-    btn_new(panel, 3, 259, UI_MODAL_PANEL_W - 32, UI_MODAL_BTN_H, "关闭", UI_DS_BTN_PRIMARY,
-            key_view_close_cb);
+    /* r4a1：面板高度随正文自适应（原固定 320 高、正文 140 时空一大块）：
+     * 取正文实际高 h → 关闭钮面板内 y = 44 + h + 16（content 原点偏移 13，
+     * 反算 pos = 47 + h）；面板高 = (44 + h + 16) + 40 + 12 = 112 + h */
+    {
+        lv_area_t ta = {0};
+        int body_h = 0;
+        int close_y = 0;
+
+        lv_obj_update_layout(lbl);
+        lv_obj_get_coords(lbl, &ta);
+        body_h = (int)ta.y2 - (int)ta.y1 + 1;
+        close_y = 47 + body_h;
+        btn_new(panel, 3, close_y, UI_MODAL_PANEL_W - 32, UI_MODAL_BTN_H, "关闭",
+                UI_DS_BTN_PRIMARY, key_view_close_cb);
+        lv_obj_set_size(panel, UI_MODAL_PANEL_W, 112 + body_h);
+    }
 
     lv_obj_move_foreground(scrim);
     s_key_panel = scrim;
@@ -644,9 +659,13 @@ static void sub_close(void)
     if (s_sub_cur < 0 || NULL == s_sub_pg[s_sub_cur]) {
         return;
     }
+    if (SET_SUB_WIFI_SCAN == s_sub_cur) {
+        ui_wifi_on_hide(); /* r4a1：离开扫描页停 500ms 扫描定时器 */
+    }
     ui_kbd_unbind(); /* 子页输入框可能绑着键盘：回中心页前收起（同 on_hide 口径） */
     kbd_pad_apply(false); /* C4：键盘态加大的底部内边距复原 + body 回顶 */
     lv_obj_set_parent(s_msg_lbl, s_hub); /* 操作结果行挪回中心页底部 */
+    lv_obj_set_pos(s_msg_lbl, UI_PAD_PAGE, 391); /* pos 复位（扫描页改过） */
     msg_clear(); /* B1：回中心页不带走子页残留提示 */
     lv_obj_remove_flag(s_hub, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(ui_ds_page_root(s_sub_pg[s_sub_cur]), LV_OBJ_FLAG_HIDDEN);
@@ -662,11 +681,18 @@ static void sub_open(int idx)
         sub_close(); /* 防御：已有子页开着先关（正常只有中心页/一个子页两态） */
     }
     lv_obj_set_parent(s_msg_lbl, s_sub_body[idx]); /* msg 行挪到子页 body 底部 */
+    /* r4a1：扫描页 body 非 flex（ui_ds_list 绝对坐标），msg 行按 body 内
+     * 坐标放底部（body 高 332）；其余子页 flex 接管位置，hub 坐标由
+     * sub_close 复位，此处对 flex 子页设 pos 无副作用 */
+    lv_obj_set_pos(s_msg_lbl, UI_PAD_PAGE, (SET_SUB_WIFI_SCAN == idx) ? 300 : 391);
     msg_clear(); /* B1：进入子页不带上一页残留提示 */
     lv_obj_scroll_to_y(s_sub_body[idx], 0, LV_ANIM_OFF); /* 上次滚动位置复位 */
     lv_obj_add_flag(s_hub, LV_OBJ_FLAG_HIDDEN);
     lv_obj_remove_flag(ui_ds_page_root(s_sub_pg[idx]), LV_OBJ_FLAG_HIDDEN);
     s_sub_cur = idx;
+    if (SET_SUB_WIFI_SCAN == idx) {
+        ui_wifi_on_show(); /* r4a1：进扫描页刷列表/自动扫描/起定时器 */
+    }
 }
 
 /* 中心页导航行回调（ui_ds_btn_cb_t）：user_data = 子页枚举值 */
@@ -765,6 +791,9 @@ static void ta_focus_cb(lv_event_t *e)
     if (NULL == scroller) {
         return;
     }
+    /* r4a1：聚焦先回顶，再让位——"从下面的输入框切到上面的输入框"时不被
+     * 上次滚动量带偏（回顶后 pad 已在上一行 kbd_pad_apply(true) 生效） */
+    lv_obj_scroll_to_y(scroller, 0, LV_ANIM_OFF);
     lv_obj_update_layout(scroller); /* pad 刚变过，取更新后的坐标 */
 
     anchor = (s_sub_cur >= 0 && s_sub_cur < SET_SUB_N) ? s_kbd_anchor[s_sub_cur] : NULL;
@@ -928,10 +957,44 @@ static void bt_cb(lv_event_t *e)
     ui_bt_open();
 }
 
+/* r4a1：扫描页返回 → 切回 Wi-Fi 子页（不是中心页）。扫描页开着时
+ * s_sub_cur == SET_SUB_WIFI_SCAN，sub_open(SET_SUB_WIFI) 走"先 sub_close
+ * 再开"的既有路径，无递归（sub_close 按 s_sub_cur 关当前页，不碰新页） */
+static void scan_back_cb(void)
+{
+    sub_open(SET_SUB_WIFI);
+}
+
+/* 扫描页点结果行：当前已连接的网络不改任何输入框；其余回填 SSID、清空
+ * Wi-Fi 密码框后切回 Wi-Fi 子页（连接动作由用户点"保存"触发，既有逻辑） */
+static void scan_pick_cb(int idx)
+{
+    NET_APP_AP_T ap;
+    char buf[112];
+
+    if (!net_app_scan_get(idx, &ap)) {
+        return; /* 取不到结果：什么都不做 */
+    }
+    if (NET_APP_ONLINE == net_app_state() && 0 == strcmp(ap.ssid, net_app_ssid())) {
+        sub_open(SET_SUB_WIFI);
+        msg_set("已连接到此网络", UI_COL_OK);
+        return;
+    }
+    lv_textarea_set_text(s_ssid_ta, ap.ssid);
+    lv_textarea_set_text(s_wpass_ta, "");
+    sub_open(SET_SUB_WIFI);
+    if (0 == ap.security) {
+        snprintf(buf, sizeof(buf), "已选 %.32s（开放网络），点「保存」即可连接", ap.ssid);
+    } else {
+        snprintf(buf, sizeof(buf), "已选 %.32s，请输入密码后点「保存」", ap.ssid);
+    }
+    msg_set(buf, UI_COL_WARN);
+}
+
 static void wifi_scan_cb(lv_event_t *e)
 {
     (void)e;
-    ui_wifi_open();
+    sub_open(SET_SUB_WIFI_SCAN);
 }
 
 /* 重置密钥的执行体：confirm_show 确认后才走到这里 */
@@ -1424,6 +1487,12 @@ lv_obj_t *ui_settings_create(lv_obj_t *page)
     sub_shell_new(SET_SUB_DISP, page, "显示与声音");
     sub_shell_new(SET_SUB_ABOUT, page, "关于");
 
+    /* r4a1：第 6 子页 = Wi-Fi 扫描列表（ui_wifi 提供，形态同 shell 页壳）；
+     * 返回/点行经回调切回 Wi-Fi 子页并回填。键盘锚点/隐藏行该下标保持 NULL
+     * （扫描页无输入框），显隐由上面 sub_open/sub_close 统一管理 */
+    s_sub_pg[SET_SUB_WIFI_SCAN] = ui_wifi_create(page, scan_back_cb, scan_pick_cb);
+    s_sub_body[SET_SUB_WIFI_SCAN] = ui_ds_page_body(s_sub_pg[SET_SUB_WIFI_SCAN]);
+
     /* ---- Wi-Fi 子页：SSID / 密码 两行 + 状态行 + 扫描/保存/忘记 ---- */
     {
         lv_obj_t *body = s_sub_body[SET_SUB_WIFI];
@@ -1589,10 +1658,20 @@ lv_obj_t *ui_settings_create(lv_obj_t *page)
 void ui_settings_on_show(void)
 {
     status_refresh();
+    /* r4a1：切回本标签页时若停在扫描子页，恢复扫描定时器（与 on_hide 对称） */
+    if (SET_SUB_WIFI_SCAN == s_sub_cur) {
+        ui_wifi_on_show();
+    }
 }
 
 void ui_settings_on_hide(void)
 {
+    /* r4a1：切到别的标签页时必须停掉扫描页 500ms 定时器（页面隐藏后
+     * 定时器还在刷不可见的列表） */
+    if (SET_SUB_WIFI_SCAN == s_sub_cur) {
+        ui_wifi_on_hide();
+    }
+
     /* RESIDENT 页切走只做键盘清理（wave3b 真机修复 §3）：键盘是挂在活动
      * 屏幕根上的全局组件，本页不留 on_hide 时切页后键盘仍显示且 s_ta 悬垂
      * 指向本页输入框——别的页底部被键盘遮挡、按键字符打进隐藏页。unbind
