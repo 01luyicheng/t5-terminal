@@ -37,6 +37,29 @@ static uint32_t s_frames = 0;
 static uint32_t s_cam_retry = 0;
 static char s_shot_text[64] = "拍照：无";
 
+/* r8b：相机标签状态机——"已就绪"必须以真的收到过新帧为准（snapshot 返回 0），
+ * 驱动能打开但不出帧的机器不再误报。状态在 100ms 定时器里判定，
+ * 经 cam_lbl_set 统一出口：状态没变就不重复 set（文案+语义色都不动） */
+typedef enum {
+    CAM_LBL_OFF = 0,   /* 相机已关（离开页面） */
+    CAM_LBL_STARTING,  /* 正在启动相机…（start 刚成功） */
+    CAM_LBL_READY,     /* 相机已就绪（收到过新帧） */
+    CAM_LBL_NOFRAME,   /* 相机无画面（启动 3s 仍一帧未收） */
+    CAM_LBL_ERROR,     /* 相机出错（snapshot 返回负值） */
+    CAM_LBL_UNAVAIL,   /* 相机不可用（start 失败） */
+} cam_lbl_st_t;
+
+static cam_lbl_st_t s_cam_state = CAM_LBL_OFF;
+static uint32_t s_cam_start_ms = 0;  /* camera_app_start 成功时刻（3s 判定基准） */
+static bool s_cam_got_frame = false; /* 本轮启动后 snapshot 返回过 0 */
+static bool s_cam_err = false;       /* 本轮启动后 snapshot 返回过负值 */
+static bool s_page_noframe = false;  /* 页壳状态行当前挂着"无画面"排线提示 */
+
+/* r8b：拍照超时——shoot 只是把请求挂起，结果靠轮询；5s 取不到就明示失败。
+ * 底层没有取消接口，挂起请求由离开页面时底层自行清理，UI 只清自己的等待标记 */
+static bool s_shot_wait = false;     /* 有拍照请求在等结果 */
+static uint32_t s_shot_req_ms = 0;   /* 拍照请求发出时刻 */
+
 /* 存储标签跟随热插拔变化：插卡后点亮为 TF，拔卡回落为 NONE */
 static FS_APP_STORAGE_E s_store_shown = FS_APP_STORAGE_NONE;
 
@@ -44,6 +67,16 @@ static FS_APP_STORAGE_E s_store_shown = FS_APP_STORAGE_NONE;
 static void shot_status(ui_ds_st_t st)
 {
     ui_ds_page_status(s_pg, s_shot_text, st);
+}
+
+/* 相机标签统一出口：状态没变（等价于文案和颜色都没变）就不重复 set */
+static void cam_lbl_set(cam_lbl_st_t st, const char *text, ui_ds_st_t color)
+{
+    if (s_cam_state == st) {
+        return;
+    }
+    s_cam_state = st;
+    ui_ds_status_line_set(s_cam_lbl, text, color);
 }
 
 /* ---------- 按钮回调（ui_ds_btn_cb_t: void(*)(void*) 统一签名） ---------- */
@@ -62,6 +95,8 @@ static void shot_cb(void *ud)
     } else {
         snprintf(s_shot_text, sizeof(s_shot_text), "正在拍照…");
         shot_status(UI_DS_ST_INFO);
+        s_shot_wait = true;
+        s_shot_req_ms = (uint32_t)tal_system_get_millisecond();
     }
 }
 
@@ -125,29 +160,58 @@ static void media_timer_cb(lv_timer_t *t)
         if (rt != 0) {
             s_cam_retry++;
             s_next_cam_try_ms = now + ((s_cam_retry < 3) ? 2000 : 60000);
-            lv_label_set_text(s_cam_lbl, "相机不可用");
+            cam_lbl_set(CAM_LBL_UNAVAIL, "相机不可用", UI_DS_ST_DIM);
             PR_ERR("camera start failed: %d (retry %u)", rt, (unsigned)s_cam_retry);
         } else {
             s_cam_retry = 0;
             s_next_cam_try_ms = now + 2000;
-            lv_label_set_text(s_cam_lbl, "相机已就绪");
+            /* start 返回 0 只是驱动打开成功：先报"正在启动"，帧到了才升"已就绪" */
+            s_cam_start_ms = now;
+            s_cam_got_frame = false;
+            s_cam_err = false;
+            cam_lbl_set(CAM_LBL_STARTING, "正在启动相机…", UI_DS_ST_INFO);
         }
     }
 
     if (camera_app_ready() && s_canvas_buf != NULL) {
         uint32_t seq = 0;
         uint32_t conv_ms = 0;
+        int snap = camera_app_snapshot(s_canvas_buf, CAMERA_APP_W, CAMERA_APP_H, &seq, &conv_ms);
 
-        if (0 == camera_app_snapshot(s_canvas_buf, CAMERA_APP_W, CAMERA_APP_H, &seq, &conv_ms)) {
+        if (0 == snap) {
             lv_obj_invalidate(s_canvas);
             s_frames++;
+            s_cam_got_frame = true;
+        } else if (snap < 0) {
+            s_cam_err = true;
         }
 
-        /* 波 2b：帧率调试信息移出 UI（只留日志）；标签保持"相机已就绪"静态文案 */
+        /* 波 2b：帧率调试信息移出 UI（只留日志）；标签文案见下方状态机 */
         if (now - s_last_fps_log_ms >= 5000) {
             s_last_fps_log_ms = now;
             PR_NOTICE("camera fps=%u, convert=%ums, first=%ums", (unsigned)camera_app_preview_fps(),
                       (unsigned)conv_ms, (unsigned)camera_app_first_frame_ms());
+        }
+    }
+
+    /* r8b 相机标签状态机：帧 > 出错 > 3s 无帧。
+     * "无画面"→"有画面"沿上把页壳状态行的排线提示清空 */
+    if (camera_app_ready()) {
+        if (s_cam_got_frame) {
+            if (s_page_noframe) {
+                s_page_noframe = false;
+                ui_ds_page_status(s_pg, "", UI_DS_ST_INFO);
+            }
+            cam_lbl_set(CAM_LBL_READY, "相机已就绪", UI_DS_ST_OK);
+        } else if (s_cam_err) {
+            cam_lbl_set(CAM_LBL_ERROR, "相机出错", UI_DS_ST_ERR);
+        } else if (now - s_cam_start_ms >= 3000) {
+            if (!s_page_noframe) {
+                s_page_noframe = true;
+                ui_ds_page_status(s_pg, "相机没有送出画面，请检查排线后重新进入",
+                                  UI_DS_ST_WARN);
+            }
+            cam_lbl_set(CAM_LBL_NOFRAME, "相机无画面", UI_DS_ST_WARN);
         }
     }
 
@@ -165,6 +229,17 @@ static void media_timer_cb(lv_timer_t *t)
                  (unsigned)(ms / 1000), (unsigned)((ms / 100) % 10),
                  (unsigned)camera_app_rec_frames());
         shot_status(UI_DS_ST_INFO);
+    }
+
+    /* r8b 拍照超时：请求发出 5s 仍未取到结果 → 清等待标记并明示失败。
+     * 不调任何取消接口（底层没有），挂起请求由离开页面时底层自行清理；
+     * 若结果随后又到，由下方 take_result 轮询按原成功/失败文案覆盖显示 */
+    if (s_shot_wait && now - s_shot_req_ms >= 5000) {
+        s_shot_wait = false;
+        snprintf(s_shot_text, sizeof(s_shot_text),
+                 "拍照失败：相机没有送出画面，请退出重进");
+        shot_status(UI_DS_ST_ERR);
+        PR_WARN("shot timeout: no encoded frame in 5s");
     }
 
     /* 拍照结果 */
@@ -268,8 +343,12 @@ void ui_media_on_hide(void)
 
     s_visible = false;
     s_cam_retry = 0;
+    s_cam_got_frame = false;
+    s_cam_err = false;
+    s_page_noframe = false;
+    s_shot_wait = false;
     camera_app_stop();
-    lv_label_set_text(s_cam_lbl, "相机已关");
+    cam_lbl_set(CAM_LBL_OFF, "相机已关", UI_DS_ST_DIM);
 
     ui_ds_page_on_hide(s_pg);
 }
