@@ -41,7 +41,9 @@
 #define WEATHER_CONNECT_TIMEOUT_MS 12000
 #define WEATHER_READ_TIMEOUT_MS    8000
 #define WEATHER_TOTAL_TIMEOUT_MS   20000
-#define WEATHER_THREAD_STACK       (1024 * 8) /* 与 llm_client 相同：PSRAM 栈跑 mbedtls 握手已验证 */
+/* 12KB：线程栈上有 1280 字节的响应头缓冲（__fetch_once 的 hdr），还要跑 mbedtls
+ * 握手链，8KB 余量偏紧；项目里出现过一次原因未确认的重启，加栈排除栈溢出嫌疑 */
+#define WEATHER_THREAD_STACK       (1024 * 12)
 
 #define WEATHER_BODY_CAP (8 * 1024) /* Open-Meteo 3 天参数响应 < 2KB，8KB 富余 */
 #define WEATHER_PATH_MAX 256
@@ -848,6 +850,7 @@ static void __work_tick(void)
         note[0] = '\0';
         PR_DEBUG("weather: fetch begin"); /* 卡死排障：有 begin 没结果 = 卡在拉取里 */
         __fetch_once(note, sizeof(note));
+        PR_DEBUG("weather: fetch done (%s)", ('\0' == note[0]) ? "ok" : note); /* 对账：与 begin 配对，卡死时只缺 done */
         s_fetch_ok_last = ('\0' == note[0]); /* 约定：成功=空 note */
         if ('\0' != note[0]) {
             PR_WARN("weather: fetch failed (%s), retry in %us", note,

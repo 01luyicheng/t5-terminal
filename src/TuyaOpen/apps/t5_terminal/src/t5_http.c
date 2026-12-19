@@ -307,16 +307,37 @@ static int __bio_send(void *ctx, const unsigned char *buf, size_t len)
     return (n < 0) ? MBEDTLS_ERR_NET_SEND_FAILED : n;
 }
 
-/* 0 多为读超时（设了 SO_RCVTIMEO），交上层按截止时间重试 */
+/* TLS BIO 读：先 200ms select 门控再 recv。tkl_net_recv 对阻塞 socket 先
+ * select(NULL) 无限等可读，SO_RCVTIMEO 管不到那一步，不经门控时 mbedtls 握手/
+ * 读会在"TCP 连上但对端不出数据/链路静默丢失"里永久阻塞（门控写法与明文分支
+ * 一致，见 __recv_once）。门控超时返回 WANT_READ，交上层握手循环/__recv_once
+ * 按各自截止时间重试；select 报可读后 recv 却得 0 字节 = 对端关闭，按
+ * NET_CONN_RESET 报错（返回 0 会被 mbedtls 按 EOF 语义转成 CONN_EOF，此处按
+ * 传输故障上报，失败原因更直观）。 */
 static int __bio_recv(void *ctx, unsigned char *buf, size_t len)
 {
     t5_http_conn_t *c = (t5_http_conn_t *)ctx;
-    int n = tal_net_recv(c->fd, (void *)buf, (uint32_t)len);
+    TUYA_FD_SET_T rf;
+    int sel;
+    int n;
 
+    tal_net_fd_zero(&rf);
+    tal_net_fd_set(c->fd, &rf);
+    sel = tal_net_select(c->fd + 1, &rf, NULL, NULL, T5_HTTP_SELECT_MS);
+    if (sel < 0) {
+        return MBEDTLS_ERR_NET_RECV_FAILED;
+    }
+    if (0 == sel) {
+        return MBEDTLS_ERR_SSL_WANT_READ; /* 200ms 没数据：交上层按截止时间重试 */
+    }
+    n = tal_net_recv(c->fd, (void *)buf, (uint32_t)len);
     if (n < 0) {
         return MBEDTLS_ERR_NET_RECV_FAILED;
     }
-    return (0 == n) ? MBEDTLS_ERR_SSL_WANT_READ : n;
+    if (0 == n) {
+        return MBEDTLS_ERR_NET_CONN_RESET; /* select 报可读却 0 字节 = 对端关闭 */
+    }
+    return n;
 }
 
 /* ============================ 取消钩子 ============================ */
