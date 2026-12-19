@@ -13,9 +13,9 @@
  *   删页前必须先摘掉弹窗的 pg 反向引用（见 ui_ds_page_delete / 
  *   page_detach_modal），否则 scrim 的 DELETE 回调会写已释放的 pg；
  * - 弹窗挂 pg->root（M1"按需页弹层只挂自身 page"组件化）；"挂 screen"特例废除；
- * - prompt 弹窗键盘避让几何写死：软键盘 320x196 贴底（ui_kbd.c KBD_H），
- *   屏幕顶 284（480-196）- 状态栏 28 = 页内 y 256；prompt 面板挂顶部 y=8 高
- *   170（底 178 < 256），不依赖键盘 show 时序（wip_wave3b §14.4 教训升级
+ * - prompt 弹窗键盘避让几何写死：软键盘 320x216 贴底（ui_kbd.c KBD_H），
+ *   屏幕顶 264（480-216）- 状态栏 28 = 页内 y 236；prompt 面板挂顶部 y=8 高
+ *   170（底 178 < 236），不依赖键盘 show 时序（wip_wave3b §14.4 教训升级
  *   为所有输入弹窗的默认值）。
  */
 
@@ -45,7 +45,7 @@
 #endif
 
 /* prompt 弹窗键盘避让基准（推导见文件头注释）：软键盘顶的页内 y 坐标 */
-#define DS_KBD_TOP_PAGE_Y 256
+#define DS_KBD_TOP_PAGE_Y 236
 
 /* =========================================================
  * 公共小工具（全组件共用）
@@ -802,7 +802,7 @@ ui_ds_modal_t *ui_ds_modal_open(ui_ds_page_t *pg, const ui_ds_modal_cfg_t *cfg)
     bool quick_row = (prompt && NULL != cfg->prompt_quick && cfg->prompt_quick_n > 0);
     bool content_mode = (!prompt && cfg->content_h > 0);
     int panel_y = prompt ? 8 : 110;
-    /* prompt 键盘避让基准：面板底 170/184 < 键盘顶 256（DS_KBD_TOP_PAGE_Y），
+    /* prompt 键盘避让基准：面板底 170/184 < 键盘顶 236（DS_KBD_TOP_PAGE_Y），
      * 快捷词行占 46 加高（输入框 y34 h44 底 78，词行 y86 h40 底 126，按钮
      * y136..176），避让余量不破坏 */
     int panel_h = prompt ? (quick_row ? 184 : 170)
@@ -846,7 +846,7 @@ ui_ds_modal_t *ui_ds_modal_open(ui_ds_page_t *pg, const ui_ds_modal_cfg_t *cfg)
     }
 
     if (prompt) {
-        /* 键盘避让几何写死（DS_KBD_TOP_PAGE_Y=256）：面板 y8 h170/184（底
+        /* 键盘避让几何写死（DS_KBD_TOP_PAGE_Y=236）：面板 y8 h170/184（底
          * 178/192），输入框/按钮全在键盘之上，不依赖键盘 show 时序 */
         m->ta = modal_ta_build(m, panel, 10, 34, 280, 44, cfg->prompt_prefill,
                                (0 != cfg->prompt_max) ? cfg->prompt_max : 64);

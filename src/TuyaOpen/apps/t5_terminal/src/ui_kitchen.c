@@ -29,7 +29,7 @@
  * - 按钮：全部 ui_ds_btn_at（快捷时长/±5/主钮三态），btn_new 工厂删除；
  * - 取消确认弹窗迁 ui_ds_modal（danger 型，遮罩/面板/按钮几何组件内定）；
  * - 命名弹窗迁 prompt 型 modal（快捷词行 prompt_quick 组件内定，键盘避让
- *   几何写死键盘顶 256 之下——§14.4 手写避让几何由此归零，ui_kbd_bind/
+ *   几何写死键盘顶 236 之下——§14.4 手写避让几何由此归零，ui_kbd_bind/
  *   unbind 义务随弹窗销毁由组件承担）；
  * - 上下文提示迁 shell 状态行（ui_ds_page_status，§4.1 仪表型 status 位）。
  *
@@ -353,7 +353,7 @@ static void dlg_build_cancel(int i, const KTC_TIMER_T *lanes)
 }
 
 /* ---------- 命名弹窗（prompt 型 modal + 快捷词行，M3.2 迁移） ----------
- * 键盘避让几何组件内定（面板挂顶部、底 < 键盘顶 256，不依赖键盘 show
+ * 键盘避让几何组件内定（面板挂顶部、底 < 键盘顶 236，不依赖键盘 show
  * 时序——原 wave3b 手写避让几何由此归零）；输入框 bind/弹窗销毁 unbind
  * 均由组件承担（shell on_hide 兜底）。快捷词（汤/饭/排骨/蛋/面/无）由
  * prompt_quick 承载：点=整词填入（"无"=清空）。 */

@@ -324,10 +324,14 @@ static void t5_inject_up(void)
 ***********************cmd: t5_info*************************
 ***********************************************************/
 
-static const char *s_app_names[UI_APP_ID_COUNT] = {
+/* 不写死数组长度：条数由下方编译期断言锁定（照 ui_app.c __ui_app_cnt_check
+ * 口径），新增应用漏同步名字表时编译失败 */
+static const char *s_app_names[] = {
     "clock", "media", "files", "term", "vnc", "launcher", "settings",
     "dl", "pomo", "memo", "book", "note", "sleep", "kitchen", "recorder",
 };
+typedef char __t5_app_names_cnt_check
+    [((int)(sizeof(s_app_names) / sizeof(s_app_names[0])) == UI_APP_ID_COUNT) ? 1 : -1];
 
 static void cmd_t5_info(int argc, char *argv[])
 {

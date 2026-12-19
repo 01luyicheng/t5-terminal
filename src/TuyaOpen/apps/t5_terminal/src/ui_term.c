@@ -22,9 +22,9 @@
  *   不可滚不可点）：信息条 (0,0) 320x32 = 状态字 (4,0,184) + "断开"
  *   (228,0,92x32)；canvas (0,34) 320x336；键条 9 键 y=378——容器内几何与
  *   改造前的页布局逐像素一致。未连接形态的四个控件随之隐藏。
- * - 键盘让位（仅连接形态）：软键盘占屏幕 y>=284，页面顶在 y=68 → 键盘顶在
- *   页内 y=216；100 ms 定时器轮询 ui_kbd_is_visible()，弹出时把 s_conn_box
- *   移到 y=216-412=-196（键条贴键盘上沿，canvas 露底部），收起复位。
+ * - 键盘让位（仅连接形态）：软键盘占屏幕 y>=264，页面顶在 y=68 → 键盘顶在
+ *   页内 y=196；100 ms 定时器轮询 ui_kbd_is_visible()，弹出时把 s_conn_box
+ *   移到 y=196-412=-216（键条贴键盘上沿，canvas 露底部），收起复位。
  *   LVGL9 子件默认裁剪到父件 coords（lv_refr.c refr_obj），负 y 不会画出页外。
  * - "断开"（term_disconnect）：ssh_client_close + s_cfg_ok=false + 清活动目标
  *   + 清终端缓冲清屏重画（照 term_open 切换目标的做法）+ 页壳状态行"已断开"
@@ -62,9 +62,9 @@
 #define TERM_KEYS_H   36
 #define TERM_KEY_W    34
 #define TERM_KEY_GAP  1
-/* 键盘让位：软键盘占屏幕 y>=284，页面容器顶在 y=68 → 键盘顶在页内 y=216 */
-#define TERM_KBD_TOP     216
-#define TERM_KBD_SHIFT_Y (TERM_KBD_TOP - TERM_PAGE_H) /* 键盘弹出时 s_conn_box 让位 y=-196 */
+/* 键盘让位：软键盘占屏幕 y>=264，页面容器顶在 y=68 → 键盘顶在页内 y=196 */
+#define TERM_KBD_TOP     196
+#define TERM_KBD_SHIFT_Y (TERM_KBD_TOP - TERM_PAGE_H) /* 键盘弹出时 s_conn_box 让位 y=-216 */
 
 #define TERM_KEY_NUM  9
 
@@ -296,8 +296,8 @@ static void form_apply(void)
     }
 }
 
-/* 键盘让位轮询（仅连接形态调用）：键盘顶在页内 y=216，弹出时容器上移到
- * y=-196（键条贴键盘上沿，canvas 露底部），收起复位 */
+/* 键盘让位轮询（仅连接形态调用）：键盘顶在页内 y=196，弹出时容器上移到
+ * y=-216（键条贴键盘上沿，canvas 露底部），收起复位 */
 static void kbd_shift_sync(void)
 {
     bool kbd = ui_kbd_is_visible();

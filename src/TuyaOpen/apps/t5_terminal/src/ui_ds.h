@@ -6,7 +6,8 @@
  * ui_theme/ui_kbd/ui_text；ui_ds 不依赖任何应用页，未迁移页面照常编译。
  *
  * 纪律内置（应用想写错都难）：
- *   - 触控目标 >=40px（豁免：键盘键帽 34~36、列表行 UI_ROW_H 34，既有批准口径）；
+ *   - 触控目标 >=40px（豁免：列表行 UI_ROW_H 34，既有批准口径；键盘键帽
+ *     r10 起为 40px 已达标，不再是豁免项）；
  *   - 按钮 API 形状上禁传色值（语义枚举，见 ui_ds_btn_style_t）；
  *   - 按下态/禁用态/DOT 截断/弹窗遮罩/键盘避让 全部组件内实现；
  *   - 列表回调传 item 指针禁传行索引（G2 误删教训组件化；
@@ -178,8 +179,8 @@ lv_obj_t *ui_ds_btn_at(lv_obj_t *parent, int x, int y, int w, const char *text,
  * h 允许 24~39 豁免带（<24 仍抬到 24），仅限两类既有批准场景，勿作他用：
  *   1) 信息条 32 高规范内嵌按钮（波 2b/2c 审查口径：32 高信息条内的按钮
  *      不强制 40；term 会话/连接 72/80x32、vnc 会话/配置/连接 46/42/50x32）；
- *   2) 底部键条键帽（ui_kbd 键帽 34~36 指法密度豁免同族；term/vnc 9 键
- *      条 34x32，键条区 y376..412 仅 36px，几何上放不下 40 高）。
+ *   2) 底部键条键帽（term/vnc 9 键条 34x32，键条区 y376..412 仅 36px，
+ *      几何上放不下 40 高；ui_kbd 键帽 r10 起已达 40px，不再引用其旧豁免）。
  * style/按下态/白字/字表核对全走组件（与 40 高按钮同待遇）；h>=40 时等价
  * ui_ds_btn_at（仍建议直接用 ui_ds_btn_at）。 */
 lv_obj_t *ui_ds_btn_bar_at(lv_obj_t *parent, int x, int y, int w, int h, const char *text,
@@ -260,12 +261,12 @@ typedef struct {
     void      (*on_cancel)(void *ud); /* 点取消/点遮罩/返回键（可 NULL=只关闭） */
     void       *ud;
     /* prompt 输入型：非 NULL 时面板改键盘避让布局（挂顶部 y=8，几何写死
-     * 键盘顶 256（页内坐标）之下，不依赖键盘 show 时序——§14.4 教训内置） */
+     * 键盘顶 236（页内坐标）之下，不依赖键盘 show 时序——§14.4 教训内置） */
     const char *prompt_prefill;    /* 预填（重命名场景），NULL=空 */
     uint32_t    prompt_max;        /* 输入上限字节数 */
     /* prompt 快捷词行（M3.2 增量，kitchen 命名弹窗迁移）：非 NULL 且 n>0 时
      * 输入框下方画一行快捷词钮（点=整词填入输入框；空串词显示"无"=清空），
-     * 面板自动加高到 184（底 192，仍 < 键盘顶 256，避让不破坏）。
+     * 面板自动加高到 184（底 192，仍 < 键盘顶 236，避让不破坏）。
      * 词数组与词串须静态存储（组件引用不拷贝） */
     const char *const *prompt_quick;
     int         prompt_quick_n;

@@ -22,7 +22,7 @@
 #include <string.h>
 
 #define CHAT_LOG_MAX    10
-#define CHAT_KBD_TOP    284 /* 键盘顶（480 - 196，见 ui_kbd.c；同 ui_settings 口径） */
+#define CHAT_KBD_TOP    264 /* 键盘顶（480 - 216，见 ui_kbd.c；同 ui_settings 口径） */
 #define CHAT_BODY_PAD_B 8   /* body 常态底部内边距（弹性列铺满用） */
 
 static ui_ds_page_t *s_pg = NULL;       /* 页壳（根容器常驻，显隐由设置页管） */
@@ -118,7 +118,7 @@ static void log_add(const char *who, const char *text, uint32_t color)
 /* ---------- 键盘让位（r4a2 核心） ---------- */
 
 /* 键盘弹出：body 的 pad_bottom 抬到键盘顶上方 8px（body 屏幕底边 443 →
- * 443-(284-8)=167），弹性列自动把输入行顶到键盘正上方、消息区相应缩短；
+ * 443-(264-8)=187），弹性列自动把输入行顶到键盘正上方、消息区相应缩短；
  * 收起：恢复常态 8。body 不可滚动、无锚点滚动，纯 flex 收缩，与设置页
  * C1-C4 锚点机制互不干扰（kbd_pad_apply 对本子页短路，见 ui_settings.c） */
 static void chat_kbd_pad(bool on)

@@ -15,10 +15,10 @@
 
 #include <string.h>
 
-#define KBD_H 196 /* 波 2b：188→196（键帽 34→36：5*36 + 4*2 行距 + 上下 pad 8） */
-#define KEY_H 36  /* 波 2b：34→36（触控豁免密度带内取上限，见 ui_theme.h 注释） */
+#define KBD_H 216 /* r10：196→216（键帽 36→40：216 = 5*40 + 4*2 行距 + 上下 pad 8） */
+#define KEY_H 40  /* r10：36→40（达到 UI_TOUCH_MIN 触控标准，不再是豁免项，见 ui_theme.h 注释） */
 
-/* 惊艳包 B：滑入/滑出动画的绝对 y 口径（480 屏，键盘顶 284=480-196）。
+/* 惊艳包 B：滑入/滑出动画的绝对 y 口径（480 屏，键盘顶 264=480-216）。
  * create 起 s_kbd 改绝对定位（弃 BOTTOM_MID align），set_y 全程绝对值 */
 #define KBD_TOP_Y (480 - KBD_H)
 
@@ -573,7 +573,7 @@ void ui_kbd_show(void)
     if (y0 <= KBD_TOP_Y) {
         return; /* 已在屏内终点：不重播（同页 bind 第二个输入框不闪） */
     }
-    /* 滑入 180ms ease_out；滑出中途再唤起（y>284）从当前 y 起步接续 */
+    /* 滑入 180ms ease_out；滑出中途再唤起（y>264）从当前 y 起步接续 */
     lv_anim_del(s_kbd, kbd_y_anim_cb);
     lv_anim_init(&a);
     lv_anim_set_var(&a, s_kbd);

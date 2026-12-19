@@ -27,9 +27,9 @@
  *   形态五个控件随之隐藏。
  * - 形态切换：50 ms 定时器读 vnc_client_state()，"是否在会话中"（非空闲且
  *   非出错）与上次比较，翻转即切（form_apply）；on_show 立即同步一次。
- * - 键盘让位（仅连接形态）：软键盘占屏幕 y>=284，页面顶在 y=68 → 键盘顶在
- *   页内 y=216；50 ms 定时器轮询 ui_kbd_is_visible()，弹出时把 s_conn_box
- *   移到 y=216-412=-196（键条贴键盘上沿，canvas 露底部），收起复位。配置
+ * - 键盘让位（仅连接形态）：软键盘占屏幕 y>=264，页面顶在 y=68 → 键盘顶在
+ *   页内 y=196；50 ms 定时器轮询 ui_kbd_is_visible()，弹出时把 s_conn_box
+ *   移到 y=196-412=-216（键条贴键盘上沿，canvas 露底部），收起复位。配置
  *   面板挂页根、不在连接容器里，其输入框键盘不受影响。
  * - "断开"（信息条 228,0,92x32）：vnc_client_close（原二态按钮的断开分支）；
  *   客户端状态回 IDLE 后形态由定时器切回。二态钮的"连接"分支迁未连接 body
@@ -67,9 +67,9 @@
 #define KEY_NUM      9
 #define PANEL_H      412
 
-/* 键盘让位：软键盘占屏幕 y>=284，页面容器顶在 y=68 → 键盘顶在页内 y=216 */
-#define VNC_KBD_TOP     216
-#define VNC_KBD_SHIFT_Y (VNC_KBD_TOP - PANEL_H) /* 键盘弹出时 s_conn_box 让位 y=-196 */
+/* 键盘让位：软键盘占屏幕 y>=264，页面容器顶在 y=68 → 键盘顶在页内 y=196 */
+#define VNC_KBD_TOP     196
+#define VNC_KBD_SHIFT_Y (VNC_KBD_TOP - PANEL_H) /* 键盘弹出时 s_conn_box 让位 y=-216 */
 
 #define KV_HOST      "vnc_host"
 #define KV_PASS      "vnc_pass"
@@ -595,8 +595,8 @@ static void form_apply(void)
     }
 }
 
-/* 键盘让位轮询（仅连接形态调用）：键盘顶在页内 y=216，弹出时容器上移到
- * y=-196（键条贴键盘上沿，canvas 露底部），收起复位 */
+/* 键盘让位轮询（仅连接形态调用）：键盘顶在页内 y=196，弹出时容器上移到
+ * y=-216（键条贴键盘上沿，canvas 露底部），收起复位 */
 static void kbd_shift_sync(void)
 {
     bool kbd = ui_kbd_is_visible();

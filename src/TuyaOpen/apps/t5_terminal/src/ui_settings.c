@@ -11,7 +11,7 @@
  * （Wi-Fi/SSH 连接/服务网关/显示与声音/关于）= ui_ds_page_shell 骨架
  * （返回键 → sub_close），body 为竖向弹性列，初始隐藏。控件仍只在
  * ui_settings_create 里创建一次，子页切换只做挪容器/显隐（sub_open/sub_close）。
- * 键盘避让：SSH 密码行在键盘顶（屏幕 y=284）之下，聚焦时 ta_focus_cb 沿
+ * 键盘避让：SSH 密码行在键盘顶（屏幕 y=264）之下，聚焦时 ta_focus_cb 沿
  * 祖先找可滚动的 body 滚动让位。500ms 定时器同时刷新中心页行值
  * （hub_refresh，文本没变不重绘）。
  */
@@ -735,13 +735,14 @@ static void hub_nav_cb(void *ud)
 
 /* ---------- 事件 ---------- */
 
-/* P2-1（复查 36）：键盘顶在屏幕 y=284（480 - KBD_H 196，见 ui_kbd.c）。r3b 起
+/* P2-1（复查 36）：键盘顶在屏幕 y=264（480 - KBD_H 216，见 ui_kbd.c）。r3b 起
  * 键盘让位统一为"锚点行"规则（C1-C4）：每个带输入框的子页登记末组按钮行为
  * 锚点（s_kbd_anchor）；聚焦时 kbd_pad_apply 先加大 body 底部内边距给行程，
  * 再按 need/limit 公式滚 body——锚点按钮行完整可见优先、聚焦框完整可见保底、
  * 聚焦框顶不滚出 body 顶为限。收起由 100ms 定时器检测 true→false 回弹。 */
-#define SET_KBD_TOP_ABS 284 /* 480 - 196（ui_kbd.c KBD_H） */
-#define SET_KBD_VIEW_BOT (SET_KBD_TOP_ABS - 1) /* 键盘弹出时可视区底边（闭区间 283） */
+#define SET_KBD_TOP_ABS 264 /* 480 - 216（ui_kbd.c KBD_H） */
+#define SET_KBD_VIEW_BOT (SET_KBD_TOP_ABS - 1) /* 键盘弹出时可视区底边（闭区间 263） */
+#define SET_KBD_H 216 /* 键盘高度（480 - SET_KBD_TOP_ABS，即 ui_kbd.c KBD_H） */
 
 static lv_obj_t *s_kbd_anchor[SET_SUB_N] = {0}; /* C1：各子页锚点（显示/关于页为 NULL） */
 static lv_obj_t *s_kbd_hide[SET_SUB_N] = {0}; /* R1：键盘弹出时隐藏的状态行（Wi-Fi/网关页登记，其余 NULL） */
@@ -760,9 +761,9 @@ static void kbd_pad_apply(bool on)
     if (SET_SUB_CHAT == idx) {
         return; /* r4a2：对话页 body 自管键盘让位（flex 收缩），锚点/加 pad 机制不适用 */
     }
-    /* 196 = 键盘高度（480 - SET_KBD_TOP_ABS） */
+    /* SET_KBD_H = 键盘高度（480 - SET_KBD_TOP_ABS） */
     lv_obj_set_style_pad_bottom(s_sub_body[idx],
-                                on ? (UI_PAD_PAGE + 196 + UI_GAP) : UI_PAD_PAGE, 0);
+                                on ? (UI_PAD_PAGE + SET_KBD_H + UI_GAP) : UI_PAD_PAGE, 0);
     /* R1：键盘弹出时隐藏当前子页登记的状态行（Wi-Fi=s_wifi_lbl / 网关=
      * s_gw_avail_lbl，其余子页为 NULL），flex 重排后按钮行整行升入键盘上方
      * 可视区；status_refresh 照常写文本，与 HIDDEN 标志互不影响。收起时还原
@@ -811,7 +812,7 @@ static void ta_focus_cb(lv_event_t *e)
     int shift = 0;
 
     ui_kbd_bind(ta);
-    kbd_pad_apply(true); /* C2：先给行程（pad_bottom +196），再算滚动量 */
+    kbd_pad_apply(true); /* C2：先给行程（pad_bottom +216），再算滚动量 */
 
     /* r3：输入框挂在子页 body 的表单行容器里（不是滚动容器本身），沿祖先
      * 链找最近的 LV_OBJ_FLAG_SCROLLABLE（= 子页 body），键盘让位滚它。
@@ -1547,7 +1548,7 @@ static void sub_shell_new(int idx, lv_obj_t *page, const char *title, void (*on_
     lv_obj_set_style_pad_top(s_sub_body[idx], UI_PAD_PAGE, 0);
     lv_obj_set_style_pad_bottom(s_sub_body[idx], UI_PAD_PAGE, 0);
     lv_obj_set_style_pad_row(s_sub_body[idx], UI_GAP, 0);
-    /* 竖向可滚动：SSH 密码行在键盘顶（屏幕 284）之下，聚焦时 ta_focus_cb
+    /* 竖向可滚动：SSH 密码行在键盘顶（屏幕 264）之下，聚焦时 ta_focus_cb
      * 沿祖先找到 body 滚动让位（SSH 页另加大 pad_bottom 给行程，见 create） */
     lv_obj_add_flag(s_sub_body[idx], LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_scroll_dir(s_sub_body[idx], LV_DIR_VER);
