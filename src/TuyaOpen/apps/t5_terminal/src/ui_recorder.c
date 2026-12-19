@@ -10,13 +10,14 @@
  *   - 错误码翻人话四句、REC 红标、结果文案进页壳状态行（原媒体页是页面内
  *     提示行 DIM 色；本页按语义给色：保存成功 OK / 失败 ERR / 提示 WARN）。
  *
- * 布局（ui_ds_page_shell：body 屏幕范围 y112..443，坐标相对 body）：
- *   (12,24,296) 计时 24px 居中（"分:秒.十分秒"，只放数字/冒号/小数点——
+ * 布局（ui_ds_page_shell：body 屏幕范围 y112..443，坐标相对 body；r9 整块
+ * 下移 60 垂直居中，body 332 高内容约 204 高）：
+ *   (12,84,296) 计时 24px 居中（"分:秒.十分秒"，只放数字/冒号/小数点——
  *               cjk_24 字表仅界面词表，不放汉字）；录制中变红。
- *   (224,30)    REC 红标（录制中显示，其余隐藏）。
- *   (12,64,296) 状态行 16px 居中（空闲/录音中/已录/回放中/不可用）。
- *   (12,112,296x40) 主按钮：空闲或已录完 →"录音"DANGER；录制中 →"停止"MUTED。
- *   (12,164,144x40)/(164,164,144x40) 回放/保存：仅 READY/PLAYING 可见。
+ *   (224,90)    REC 红标（录制中显示，其余隐藏）。
+ *   (12,124,296) 状态行 16px 居中（空闲/录音中/已录/回放中/不可用）。
+ *   (12,172,296x40) 主按钮：空闲或已录完 →"录音"DANGER；录制中 →"停止"MUTED。
+ *   (12,224,144x40)/(164,224,144x40) 回放/保存：仅 READY/PLAYING 可见。
  *
  * 生命周期（照 ui_media_on_hide 口径）：on_hide 释放自己的回放占用、
  * 正在录音则 stop_rec（缓冲保留为 READY，回来可回放/保存）、idle_close；
@@ -308,25 +309,25 @@ void ui_recorder_create(lv_obj_t *parent)
 
     /* 计时：ui_ds_status_line 建标后改 24px 字体/居中/一级色
      * （同 ui_settings.c 页壳标题的做法） */
-    s_time_lbl = ui_ds_status_line(body, 12, 24, 296, "0:00.0", UI_DS_ST_INFO);
+    s_time_lbl = ui_ds_status_line(body, 12, 84, 296, "0:00.0", UI_DS_ST_INFO); /* r9：y24→84 整体下移 */
     lv_obj_set_style_text_font(s_time_lbl, UI_FONT_TITLE, 0);
     lv_obj_set_style_text_color(s_time_lbl, lv_color_hex(UI_COL_TEXT_HI), 0);
     lv_obj_set_style_text_align(s_time_lbl, LV_TEXT_ALIGN_CENTER, 0);
 
     /* REC 红标：计时右侧（计时文本居中，"0:00.0" 右缘约 body x205）；
      * 走 ui_ds_status_line（默认 cjk_16 + ERR 语义色，避免直接引用字体） */
-    s_rec_lbl = ui_ds_status_line(body, 224, 30, 40, "REC", UI_DS_ST_ERR);
+    s_rec_lbl = ui_ds_status_line(body, 224, 90, 40, "REC", UI_DS_ST_ERR); /* r9：y30→90 */
     lv_obj_add_flag(s_rec_lbl, LV_OBJ_FLAG_HIDDEN);
 
     /* 状态行：16px 居中，MID 色 */
-    s_state_lbl = ui_ds_status_line(body, 12, 64, 296, "空闲", UI_DS_ST_INFO);
+    s_state_lbl = ui_ds_status_line(body, 12, 124, 296, "空闲", UI_DS_ST_INFO); /* r9：y64→124 */
     lv_obj_set_style_text_color(s_state_lbl, lv_color_hex(UI_COL_TEXT_MID), 0);
     lv_obj_set_style_text_align(s_state_lbl, LV_TEXT_ALIGN_CENTER, 0);
 
     /* 主按钮（全宽）+ 操作行（回放/保存，初始隐藏） */
-    s_btn_main = ui_ds_btn_at(body, 12, 112, 296, "录音", UI_DS_BTN_DANGER, main_cb);
-    s_btn_play = ui_ds_btn_at(body, 12, 164, 144, "回放", UI_DS_BTN_SECONDARY, play_cb);
-    s_btn_save = ui_ds_btn_at(body, 164, 164, 144, "保存", UI_DS_BTN_PRIMARY, save_cb);
+    s_btn_main = ui_ds_btn_at(body, 12, 172, 296, "录音", UI_DS_BTN_DANGER, main_cb); /* r9：y112→172 */
+    s_btn_play = ui_ds_btn_at(body, 12, 224, 144, "回放", UI_DS_BTN_SECONDARY, play_cb); /* r9：y164→224 */
+    s_btn_save = ui_ds_btn_at(body, 164, 224, 144, "保存", UI_DS_BTN_PRIMARY, save_cb); /* r9：y164→224 */
     lv_obj_add_flag(s_btn_play, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(s_btn_save, LV_OBJ_FLAG_HIDDEN);
 

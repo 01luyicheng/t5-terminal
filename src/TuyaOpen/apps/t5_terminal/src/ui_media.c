@@ -220,7 +220,7 @@ static void media_timer_cb(lv_timer_t *t)
         s_video_ui_on = camera_app_rec_active();
         ui_ds_btn_set_text(s_video_btn, s_video_ui_on ? "停止录像" : "录像");
         ui_ds_btn_set_style(s_video_btn,
-                            s_video_ui_on ? UI_DS_BTN_DANGER : UI_DS_BTN_WARN);
+                            s_video_ui_on ? UI_DS_BTN_DANGER : UI_DS_BTN_SECONDARY);
     }
     if (camera_app_rec_active()) {
         uint32_t ms = camera_app_rec_ms();
@@ -309,10 +309,10 @@ void ui_media_create(lv_obj_t *parent)
     }
 
     /* r4e：两钮等宽 144，y280..320（body 相对；屏幕 392..431）。
-     * 拍照=SECONDARY（原 PURPLE 语义随录音区一起退役），录像=WARN
-     * （录制中切 DANGER 并改文案"停止录像"，见 media_timer_cb）。 */
+     * 拍照=SECONDARY；录像空闲=SECONDARY（r9：WARN 橙表"进行中"，空闲不用），
+     * 录制中切 DANGER 并改文案"停止录像"，见 media_timer_cb。 */
     ui_ds_btn_at(body, 12, 280, 144, "拍照", UI_DS_BTN_SECONDARY, shot_cb);
-    s_video_btn = ui_ds_btn_at(body, 164, 280, 144, "录像", UI_DS_BTN_WARN, video_cb);
+    s_video_btn = ui_ds_btn_at(body, 164, 280, 144, "录像", UI_DS_BTN_SECONDARY, video_cb);
 
     lv_timer_create(media_timer_cb, 100, NULL);
 }

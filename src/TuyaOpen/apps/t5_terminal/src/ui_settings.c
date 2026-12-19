@@ -1110,9 +1110,10 @@ static void scan_pick_cb(int idx)
     msg_set(buf, UI_COL_WARN);
 }
 
-static void wifi_scan_cb(lv_event_t *e)
+/* r9：扫描挪到 Wi-Fi 子页页头主操作槽（primary_cb 为无参签名）；
+ * 本回调原仅内容区按钮一处使用，直接改签名，逻辑不变 */
+static void wifi_scan_cb(void)
 {
-    (void)e;
     sub_open(SET_SUB_WIFI_SCAN);
 }
 
@@ -1522,14 +1523,19 @@ static lv_obj_t *btn_row_new(lv_obj_t *parent)
 
 /* 建一个子页骨架：ui_ds_page_shell（标题 + 返回键）+ 竖向弹性列 body，
  * 根容器初始隐藏。cfg 字符串为引用语义（字面量常量串）。
- * r4a2：on_back 参数化（AI 配置页返回要去向随来源，其余子页固定 sub_close） */
-static void sub_shell_new(int idx, lv_obj_t *page, const char *title, void (*on_back)(void))
+ * r4a2：on_back 参数化（AI 配置页返回要去向随来源，其余子页固定 sub_close）。
+ * r9：primary_text/primary_cb 参数化页头主操作槽（仅 Wi-Fi 子页传"扫描"，
+ * 其余子页传 NULL 保持无主操作） */
+static void sub_shell_new(int idx, lv_obj_t *page, const char *title, void (*on_back)(void),
+                          const char *primary_text, void (*primary_cb)(void))
 {
     ui_ds_page_cfg_t cfg = {0};
 
     cfg.title = title;
     cfg.back = UI_DS_BACK_CB;
     cfg.on_back = on_back;
+    cfg.primary_text = primary_text;
+    cfg.primary_cb = primary_cb;
     s_sub_pg[idx] = ui_ds_page_shell(page, &cfg);
     s_sub_body[idx] = ui_ds_page_body(s_sub_pg[idx]);
 
@@ -1603,12 +1609,13 @@ lv_obj_t *ui_settings_create(lv_obj_t *page)
     msg_clear();
 
     /* ============ 子页骨架（初始隐藏；shell 根 320x412 挂 tab 页） ============ */
-    sub_shell_new(SET_SUB_WIFI, page, "Wi-Fi", sub_close);
-    sub_shell_new(SET_SUB_SSH, page, "SSH 连接", sub_close);
-    sub_shell_new(SET_SUB_GW, page, "服务网关", sub_close);
-    sub_shell_new(SET_SUB_DISP, page, "显示与声音", sub_close);
-    sub_shell_new(SET_SUB_ABOUT, page, "关于", sub_close);
-    sub_shell_new(SET_SUB_AI_CFG, page, "AI 配置", ai_cfg_back_cb); /* r4a2：返回随来源 */
+    /* r9：Wi-Fi 子页页头主操作 = "扫描"（与扫描页/蓝牙页同形态） */
+    sub_shell_new(SET_SUB_WIFI, page, "Wi-Fi", sub_close, "扫描", wifi_scan_cb);
+    sub_shell_new(SET_SUB_SSH, page, "SSH 连接", sub_close, NULL, NULL);
+    sub_shell_new(SET_SUB_GW, page, "服务网关", sub_close, NULL, NULL);
+    sub_shell_new(SET_SUB_DISP, page, "显示与声音", sub_close, NULL, NULL);
+    sub_shell_new(SET_SUB_ABOUT, page, "关于", sub_close, NULL, NULL);
+    sub_shell_new(SET_SUB_AI_CFG, page, "AI 配置", ai_cfg_back_cb, NULL, NULL); /* r4a2：返回随来源 */
 
     /* r4a1：第 6 子页 = Wi-Fi 扫描列表（ui_wifi 提供，形态同 shell 页壳）；
      * 返回/点行经回调切回 Wi-Fi 子页并回填。键盘锚点/隐藏行该下标保持 NULL
@@ -1628,7 +1635,7 @@ lv_obj_t *ui_settings_create(lv_obj_t *page)
     s_sub_pg[SET_SUB_BT] = ui_bt_create(page, bt_back_cb);
     s_sub_body[SET_SUB_BT] = ui_ds_page_body(s_sub_pg[SET_SUB_BT]);
 
-    /* ---- Wi-Fi 子页：SSID / 密码 两行 + 状态行 + 扫描/保存/忘记 ---- */
+    /* ---- Wi-Fi 子页：SSID / 密码 两行 + 状态行 + 保存/忘记（r9：扫描挪页头） ---- */
     {
         lv_obj_t *body = s_sub_body[SET_SUB_WIFI];
 
@@ -1638,10 +1645,10 @@ lv_obj_t *ui_settings_create(lv_obj_t *page)
         s_kbd_hide[SET_SUB_WIFI] = s_wifi_lbl; /* R1：登记键盘弹出时要隐藏的状态行 */
         row = btn_row_new(body);
         s_kbd_anchor[SET_SUB_WIFI] = row; /* C1：锚点 = 末输入框后的按钮行 */
-        /* r3b D2/D4：三等分 94 宽（x=0/101/202）；扫描=次要、忘记=危险红 */
-        btn_new(row, 0, 0, 94, UI_TOUCH_MIN, "扫描", UI_DS_BTN_SECONDARY, wifi_scan_cb);
-        btn_new(row, 101, 0, 94, UI_TOUCH_MIN, "保存", UI_DS_BTN_PRIMARY, wifi_save_cb);
-        btn_new(row, 202, 0, 94, UI_TOUCH_MIN, "忘记", UI_DS_BTN_DANGER, forget_cb);
+        /* r9：两等宽 140（x=0/156）；保存=主、忘记=危险红。扫描已挪页头
+         * 主操作槽（sub_shell_new 的 primary 参数），逻辑不变 */
+        btn_new(row, 0, 0, 140, UI_TOUCH_MIN, "保存", UI_DS_BTN_PRIMARY, wifi_save_cb);
+        btn_new(row, 156, 0, 140, UI_TOUCH_MIN, "忘记", UI_DS_BTN_DANGER, forget_cb);
     }
 
     /* ---- SSH 连接子页：主机/端口/用户/密码 四行 + 公钥行 + 认证/保存/重置密钥 ---- */

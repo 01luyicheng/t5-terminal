@@ -326,7 +326,7 @@ static void t5_inject_up(void)
 
 static const char *s_app_names[UI_APP_ID_COUNT] = {
     "clock", "media", "files", "term", "vnc", "launcher", "settings",
-    "dl", "pomo", "memo", "book", "note", "sleep", "kitchen",
+    "dl", "pomo", "memo", "book", "note", "sleep", "kitchen", "recorder",
 };
 
 static void cmd_t5_info(int argc, char *argv[])

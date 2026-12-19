@@ -162,7 +162,7 @@ static void bt_refresh(void)
                 break;
             case BT_APP_OFF:
             default:
-                snprintf(buf, sizeof(buf), "蓝牙未开启");
+                snprintf(buf, sizeof(buf), "点「开」打开蓝牙"); /* r9：状态行指路，列表空态仍为"蓝牙未开启" */
                 stx = UI_DS_ST_INFO;
                 break;
             }
