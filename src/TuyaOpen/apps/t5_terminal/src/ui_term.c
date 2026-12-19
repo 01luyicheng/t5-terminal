@@ -1,26 +1,39 @@
 /**
  * @file ui_term.c
- * @brief P4 TERM 页：SSH 数据喂给 VT 缓冲，脏行渲染进 canvas，底部九个特殊键
+ * @brief P4 TERM 页（r3a 页壳化改造）：SSH 数据喂给 VT 缓冲，脏行渲染进 canvas，
+ *        双形态（未连接/连接）+ 底部九个特殊键
  *
  * 线程约定：SSH 收包回调只调 vt_feed()（不碰 LVGL）；
  * 渲染和控件操作只在 LVGL 定时器（100 ms）里做。
  *
- * M3.3 会话型迁移（设计系统 v2 §4.1/§5.1）：
- * - 按钮：信息条"会话/连接"（72/80x32）与底部键条 9 键（34x32）全部迁
- *   ui_ds_btn_bar_at（ui_ds_btn_at 的 32 高豁免变体：信息条 32 高规范内嵌
- *   按钮与键条键帽为既有批准豁免口径，豁免注释见 ui_ds.h）；键帽=CARD、
- *   KBD 开关=TEAL、连接=PRIMARY、会话=SECONDARY——原字面量底色一一同值收编。
- * - 信息条状态行迁 ui_ds_status_line/set（DOT 截断+语义色组件内建），
- *   label_new/btn_new 私有工厂删除。
- * - canvas 40x21 网格渲染（vt.c 链路）是核心资产，保留手写不动。
- * - workspace 取舍：不调用 ui_ds_page_workspace(true)。设计文档 §会话型定义
- *   的"连接后 header/status 隐藏、body 铺满"前提是 shell 骨架页；本页是
- *   RESIDENT tab 页，无 shell header/status 可隐藏——信息条是实时状态载体
- *   （连接状态着色/断线原因/重连与会话切换提示），键条是终端核心输入
- *   （^C/^D/ESC/方向键，KBD 可开关软键盘但特殊键只在键条），且 canvas 由
- *   VT 网格 40x21 固定 336 高，body 铺满不增有效面积。满页"信息条(32)+
- *   canvas(336)+键条(36)"本身就是工作区形态，与用户既有交互习惯一致，
- *   按任务口径以现有交互为准做最小迁移。
+ * r3a 形态化改造（设计系统 v2 §3.1 页壳 / §会话型 workspace）：
+ * - 页壳：ui_ds_page_shell(BACK_LAUNCHER, primary="会话")——标题"SSH 终端"、
+ *   返回键（回启动器，连接不断）、页头"会话"打开会话覆盖层（覆盖层改挂页根，
+ *   盖住页头）、内容区、底部状态行（页面按状态写：未配置主机/用户名=WARN、
+ *   就绪=INFO、已断开=DIM；文案与颜色都没变不重复 set）。
+ * - 未连接形态（s_cfg_ok=false）：页壳普通形态，body 里 目标行(12,36,296) 24px
+ *   居中"用户名@主机" / 说明行(12,76,296) "端口 <p> · 使用设置页里保存的连接
+ *   信息" / "连接"主按钮(12,136) 296x40 / 提示行(12,192,296) 可换行。主机为空
+ *   时目标行降级 16px 显示"未配置主机"（cjk_24 动态内容只放数字字母与
+ *   @ . : - _，中文字样一律走 16px 常规字体）。
+ * - 连接形态（s_cfg_ok=true：发起连接起到点"断开"为止，含连接中/握手/认证/
+ *   已连接/出错后自动重连）：ui_ds_page_workspace(true) 沉浸（页头/状态行隐、
+ *   body 铺满 412），全部控件收进透明容器 s_conn_box（挂 body (0,0) 320x412、
+ *   不可滚不可点）：信息条 (0,0) 320x32 = 状态字 (4,0,184) + "断开"
+ *   (228,0,92x32)；canvas (0,34) 320x336；键条 9 键 y=378——容器内几何与
+ *   改造前的页布局逐像素一致。未连接形态的四个控件随之隐藏。
+ * - 键盘让位（仅连接形态）：软键盘占屏幕 y>=284，页面顶在 y=68 → 键盘顶在
+ *   页内 y=216；100 ms 定时器轮询 ui_kbd_is_visible()，弹出时把 s_conn_box
+ *   移到 y=216-412=-196（键条贴键盘上沿，canvas 露底部），收起复位。
+ *   LVGL9 子件默认裁剪到父件 coords（lv_refr.c refr_obj），负 y 不会画出页外。
+ * - "断开"（term_disconnect）：ssh_client_close + s_cfg_ok=false + 清活动目标
+ *   + 清终端缓冲清屏重画（照 term_open 切换目标的做法）+ 页壳状态行"已断开"
+ *   （DIM，3 s 保持期内不被未连接态常规状态覆盖）；自动重连随 s_cfg_ok=false
+ *   自然停止。
+ * - conn_cb 补用户名为空拦截：不发起连接、状态行 WARN（同时根治"user 为空时
+ *   ssh_client_open 直接失败但 s_cfg_ok 已置真、每 3 s 永久重试"的隐患）。
+ * - canvas 40x21 网格渲染（vt.c 链路）、发往远端的键值、软键盘字符回调、
+ *   term_open 切换目标逻辑、会话覆盖层行为、断线自动重连条件全部保留。
  */
 
 #include "ui_term.h"
@@ -41,6 +54,7 @@
 #define TERM_W        320
 #define TERM_H        336 /* 波 2b：352→336（=VT_ROWS 21 x 16），信息条让位 12px */
 #define TERM_STRIDE   (TERM_W * 2) /* RGB565 每行字节数 */
+#define TERM_PAGE_H   412 /* 页容器高：屏幕 [0,68 319,479] */
 #define TERM_INFO_Y   0
 #define TERM_INFO_H   32 /* 波 2b：20→32（信息条最小 32 高规范） */
 #define TERM_CANVAS_Y 34
@@ -48,18 +62,44 @@
 #define TERM_KEYS_H   36
 #define TERM_KEY_W    34
 #define TERM_KEY_GAP  1
+/* 键盘让位：软键盘占屏幕 y>=284，页面容器顶在 y=68 → 键盘顶在页内 y=216 */
+#define TERM_KBD_TOP     216
+#define TERM_KBD_SHIFT_Y (TERM_KBD_TOP - TERM_PAGE_H) /* 键盘弹出时 s_conn_box 让位 y=-196 */
 
 #define TERM_KEY_NUM  9
 
 static lv_obj_t *s_page = NULL;
+static ui_ds_page_t *s_pg = NULL;   /* 页壳（r3a） */
+static lv_obj_t *s_conn_box = NULL; /* 连接形态容器（r3a，挂 body (0,0) 320x412） */
 static lv_obj_t *s_canvas = NULL;
 static lv_obj_t *s_info_lbl = NULL;
+static lv_obj_t *s_lbl_target = NULL; /* 未连接：目标行 */
+static lv_obj_t *s_lbl_desc = NULL;   /* 未连接：说明行 */
+static lv_obj_t *s_btn_conn = NULL;   /* 未连接："连接"主按钮 */
+static lv_obj_t *s_lbl_hint = NULL;   /* 未连接：提示行 */
 static uint16_t *s_buf = NULL;
 static UI_SESS_CTX *s_sess = NULL;
 
 static bool s_visible = false;
 static bool s_shell_resized = false;
 static char s_conn_text[80] = "-";
+static bool s_conn_form = false;  /* 当前形态：false=未连接 true=连接（沉浸） */
+static bool s_kbd_shift = false;  /* 键盘弹出、s_conn_box 已让位 */
+
+/* 页壳状态行缓存：文案+语义色都没变就不重复 set */
+static char s_pstat[96];
+static ui_ds_st_t s_pstat_st = UI_DS_ST_INFO;
+static bool s_pstat_valid = false;
+
+/* 未连接态文案缓存：目标行/说明行变更才 set（避免 100 ms 轮询无效重绘） */
+static char s_tgt_last[128];
+static bool s_tgt_valid = false;
+static bool s_tgt_big = false; /* 目标行当前是否 24px 标题字体 */
+static char s_desc_last[96];
+static bool s_desc_valid = false;
+
+/* "已断开"提示保持期：期间未连接态的常规状态行不覆盖它 */
+static uint32_t s_status_hold_until = 0;
 
 /* 当前活动会话（同一时刻只有一条 SSH 连接，切换即断开旧会话） */
 static char s_active_host[64];
@@ -83,6 +123,28 @@ static int s_retry_cnt = 0;
 static const char *s_key_labels[TERM_KEY_NUM] = {"^C", "^D", "ESC", "TAB", "<", "^", "v", ">", "KBD"};
 static const char *s_key_bytes[TERM_KEY_NUM] = {"\x03", "\x04", "\x1b", "\t",
                                                 "\x1b[D", "\x1b[A", "\x1b[B", "\x1b[C", NULL};
+
+/* ---------- 页壳状态行 ---------- */
+
+static void page_status_set(const char *text, ui_ds_st_t st)
+{
+    if (NULL == s_pg) {
+        return;
+    }
+    if (s_pstat_valid && s_pstat_st == st && 0 == strcmp(s_pstat, (NULL != text) ? text : "")) {
+        return;
+    }
+    snprintf(s_pstat, sizeof(s_pstat), "%s", (NULL != text) ? text : "");
+    s_pstat_st = st;
+    s_pstat_valid = true;
+    ui_ds_page_status(s_pg, s_pstat, st);
+}
+
+/* on_show 复位：状态行已被页壳清空，强制下次重写 */
+static void page_status_reset(void)
+{
+    s_pstat_valid = false;
+}
 
 /* ---------- 状态显示 ---------- */
 
@@ -128,6 +190,123 @@ static void info_refresh(void)
         snprintf(buf, sizeof(buf), "SSH: %s %s", ui_text_ssh_state(st_text), s_conn_text);
     }
     ui_ds_status_line_set(s_info_lbl, buf, state_st(ssh_client_state()));
+}
+
+/* ---------- 未连接形态刷新 ---------- */
+
+static void idle_refresh(void)
+{
+    SSH_CFG_T cfg;
+    char tgt[128];
+    char desc[96];
+    uint32_t now = (uint32_t)tal_system_get_millisecond();
+    bool have;
+    bool no_host;
+    bool want_big;
+    uint16_t port;
+
+    if (NULL == s_lbl_target || NULL == s_lbl_desc) {
+        return;
+    }
+
+    have = (0 == ui_settings_apply_cfg(&cfg));
+    no_host = (!have || '\0' == cfg.host[0]);
+    port = (have && 0 != cfg.port) ? cfg.port : 22;
+
+    /* 目标行：主机非空=24px 居中"用户名@主机"（动态内容只含 ASCII 安全字符）；
+     * 主机为空=16px 常规字体"未配置主机"（cjk_24 不放中文字样，字表原因） */
+    if (no_host) {
+        snprintf(tgt, sizeof(tgt), "未配置主机");
+    } else if ('\0' != cfg.user[0]) {
+        snprintf(tgt, sizeof(tgt), "%s@%s", cfg.user, cfg.host);
+    } else {
+        snprintf(tgt, sizeof(tgt), "%s", cfg.host);
+    }
+    want_big = !no_host;
+    if (!s_tgt_valid || s_tgt_big != want_big || 0 != strcmp(s_tgt_last, tgt)) {
+        snprintf(s_tgt_last, sizeof(s_tgt_last), "%s", tgt);
+        s_tgt_big = want_big;
+        s_tgt_valid = true;
+        lv_obj_set_style_text_font(s_lbl_target, s_tgt_big ? UI_FONT_TITLE : UI_FONT_BODY, 0);
+        lv_label_set_text(s_lbl_target, s_tgt_last);
+    }
+
+    /* 说明行：端口与连接信息来源 */
+    if (no_host) {
+        snprintf(desc, sizeof(desc), "请到设置页填写主机、端口和用户名");
+    } else {
+        snprintf(desc, sizeof(desc), "端口 %u · 使用设置页里保存的连接信息", (unsigned)port);
+    }
+    if (!s_desc_valid || 0 != strcmp(s_desc_last, desc)) {
+        snprintf(s_desc_last, sizeof(s_desc_last), "%s", desc);
+        s_desc_valid = true;
+        lv_label_set_text(s_lbl_desc, s_desc_last);
+    }
+
+    /* 页壳状态行：断开提示保持期内不覆盖 */
+    if ((int32_t)(s_status_hold_until - now) > 0) {
+        return;
+    }
+    if (no_host) {
+        page_status_set("未配置主机：请到设置页填写", UI_DS_ST_WARN);
+    } else if ('\0' == cfg.user[0]) {
+        page_status_set("未配置用户名：请到设置页填写", UI_DS_ST_WARN);
+    } else {
+        page_status_set("就绪", UI_DS_ST_INFO);
+    }
+}
+
+/* ---------- 形态切换 ---------- */
+
+/* s_cfg_ok 翻转时调用（100 ms 定时器/on_show）：未连接=页壳普通形态+body 四
+ * 控件；连接=页壳沉浸（header/status 隐、body 铺满 412）+s_conn_box 上屏 */
+static void form_apply(void)
+{
+    bool conn = s_cfg_ok;
+
+    if (conn == s_conn_form || NULL == s_conn_box || NULL == s_pg) {
+        return;
+    }
+    s_conn_form = conn;
+    if (conn) {
+        /* 未连接控件先隐，页壳进沉浸，连接容器上屏（键盘已弹则带着让位） */
+        lv_obj_add_flag(s_lbl_target, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(s_lbl_desc, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(s_btn_conn, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(s_lbl_hint, LV_OBJ_FLAG_HIDDEN);
+        ui_ds_page_workspace(s_pg, true);
+        s_kbd_shift = ui_kbd_is_visible();
+        lv_obj_set_pos(s_conn_box, 0, s_kbd_shift ? TERM_KBD_SHIFT_Y : 0);
+        lv_obj_remove_flag(s_conn_box, LV_OBJ_FLAG_HIDDEN);
+        PR_NOTICE("TERM form -> connect");
+    } else {
+        /* 连接容器下屏，页壳回普通形态，未连接控件上屏；键盘一并收起 */
+        lv_obj_add_flag(s_conn_box, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_pos(s_conn_box, 0, 0);
+        s_kbd_shift = false;
+        if (ui_kbd_is_visible()) {
+            ui_kbd_hide();
+        }
+        ui_ds_page_workspace(s_pg, false);
+        lv_obj_remove_flag(s_lbl_target, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(s_lbl_desc, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(s_btn_conn, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(s_lbl_hint, LV_OBJ_FLAG_HIDDEN);
+        PR_NOTICE("TERM form -> idle");
+    }
+}
+
+/* 键盘让位轮询（仅连接形态调用）：键盘顶在页内 y=216，弹出时容器上移到
+ * y=-196（键条贴键盘上沿，canvas 露底部），收起复位 */
+static void kbd_shift_sync(void)
+{
+    bool kbd = ui_kbd_is_visible();
+
+    if (kbd == s_kbd_shift || NULL == s_conn_box) {
+        return;
+    }
+    s_kbd_shift = kbd;
+    lv_obj_set_pos(s_conn_box, 0, kbd ? TERM_KBD_SHIFT_Y : 0);
 }
 
 /* ---------- 数据 / 按键 ---------- */
@@ -223,10 +402,58 @@ static void conn_cb(void *ud)
 
     if (0 != ui_settings_apply_cfg(&cfg) || cfg.host[0] == '\0') {
         ui_term_set_conn_text("未配置");
-        PR_ERR("TERM CONN: no ssh config in SET page");
+        s_status_hold_until = 0;
+        page_status_set("未配置主机：请到设置页填写", UI_DS_ST_WARN);
+        PR_ERR("TERM CONN: no ssh host in SET page");
         return;
     }
+    /* r3a：用户名为空也不发起连接（否则 ssh_client_open 报错但 s_cfg_ok 已真，
+     * 触发每 3 s 永久重试失败的隐患） */
+    if (cfg.user[0] == '\0') {
+        s_status_hold_until = 0;
+        page_status_set("未配置用户名：请到设置页填写", UI_DS_ST_WARN);
+        PR_ERR("TERM CONN: no ssh user in SET page");
+        return;
+    }
+    s_status_hold_until = 0;
     term_open(&cfg, cfg.host);
+}
+
+/* 用户主动断开（连接形态信息条"断开"）：断链并退回未连接形态（形态切换由
+ * 100 ms 定时器按 s_cfg_ok 翻转执行）；清掉活动目标后自动重连自然停止 */
+static void term_disconnect(void)
+{
+    SSH_CLIENT_STATE_E st = ssh_client_state();
+
+    if (SSH_ST_IDLE != st && '\0' != s_active_host[0]) {
+        PR_NOTICE("TERM DISC: user close %s:%u (state %d)", s_active_host, (unsigned)s_active_port,
+                  (int)st);
+    }
+    ssh_client_close();
+    s_cfg_ok = false;
+    s_retry_at = 0;
+    s_retry_cnt = 0;
+    s_active_host[0] = '\0';
+    s_active_port = 0;
+    ui_term_set_conn_text("-");
+
+    /* 清终端缓冲并清屏重画（照 term_open 切换目标时的做法） */
+    vt_reset();
+    if (NULL != s_buf) {
+        vt_render(s_buf, TERM_STRIDE);
+        vt_take_update();
+        lv_obj_invalidate(s_canvas);
+    }
+
+    /* 页壳状态行"已断开"：3 s 保持期内不被未连接态常规状态覆盖 */
+    s_status_hold_until = (uint32_t)tal_system_get_millisecond() + 3000;
+    page_status_set("已断开", UI_DS_ST_DIM);
+}
+
+static void disconnect_cb(void *ud)
+{
+    (void)ud;
+    term_disconnect();
 }
 
 /* ---------- 会话列表 ---------- */
@@ -295,10 +522,9 @@ static bool term_session_active(const SESSION_T *s)
     return (0 == strcmp(s->host, s_active_host)) && (port == s_active_port);
 }
 
-static void sessions_cb(void *ud)
+/* 页头主操作"会话"：打开会话覆盖层（原信息条"会话"钮迁此，逻辑不变） */
+static void sessions_open(void)
 {
-    (void)ud;
-
     ui_sessions_show(s_sess);
 }
 
@@ -313,6 +539,16 @@ static void term_timer_cb(lv_timer_t *t)
 
     if (!s_visible) {
         return;
+    }
+
+    /* 形态切换：s_cfg_ok 与上次比较，翻转即切（含 on_show 错过的变化） */
+    if (s_cfg_ok != s_conn_form) {
+        form_apply();
+    }
+
+    /* 键盘让位轮询：只在连接形态生效 */
+    if (s_conn_form) {
+        kbd_shift_sync();
     }
 
     /* 脏行渲染：只有 vt 有新内容时才重画，避免每 100 ms 全屏铺点 */
@@ -359,18 +595,53 @@ static void term_timer_cb(lv_timer_t *t)
     }
 
     info_refresh();
+
+    /* 未连接形态：目标/说明行与页壳状态行按设置页当前值刷新 */
+    if (!s_conn_form) {
+        idle_refresh();
+    }
 }
 
 /* ---------- 对外接口 ---------- */
 
 lv_obj_t *ui_term_create(lv_obj_t *page)
 {
+    ui_ds_page_cfg_t page_cfg = {0};
+    lv_obj_t *body = NULL;
+    lv_obj_t *bar = NULL;
+
+    if (NULL != s_pg) {
+        return s_page; /* 已建（常驻页只建一次） */
+    }
+
     s_page = page;
     lv_obj_remove_flag(s_page, LV_OBJ_FLAG_SCROLLABLE);
 
-    /* 顶部信息条：ssh 状态 + 连接目标 + CONN 按钮 */
-    lv_obj_t *bar = lv_obj_create(s_page);
+    /* 页壳：标题"SSH 终端"/返回键（BACK_LAUNCHER，常驻页回启动器、连接不断）/
+     * 页头主操作"会话"/内容区/底部状态行全部组件拥有；status0 留空，状态行
+     * 由页面按形态与连接信息状态写 */
+    page_cfg.title = "SSH 终端";
+    page_cfg.back = UI_DS_BACK_LAUNCHER;
+    page_cfg.primary_text = "会话";
+    page_cfg.primary_cb = sessions_open;
+    page_cfg.status0 = "";
+    s_pg = ui_ds_page_shell(page, &page_cfg);
+    body = ui_ds_page_body(s_pg);
 
+    /* 连接形态容器：先临时进沉浸形态（body 铺满 412）再建，避免组件越界自检
+     * 把 412 高容器当越界误报；建完退回普通形态并整体隐藏，进入连接形态
+     * （form_apply）时再上屏。容器内几何与改造前的页布局逐像素一致 */
+    ui_ds_page_workspace(s_pg, true);
+
+    s_conn_box = lv_obj_create(body);
+    lv_obj_remove_style_all(s_conn_box);
+    lv_obj_set_pos(s_conn_box, 0, 0);
+    lv_obj_set_size(s_conn_box, TERM_W, TERM_PAGE_H);
+    lv_obj_remove_flag(s_conn_box, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(s_conn_box, LV_OBJ_FLAG_CLICKABLE); /* 透明容器自身不可点 */
+
+    /* 顶部信息条：ssh 状态 + "断开"（原"会话/连接"上移页头/未连接 body，撤除） */
+    bar = lv_obj_create(s_conn_box);
     lv_obj_remove_style_all(bar);
     lv_obj_set_pos(bar, 0, TERM_INFO_Y);
     lv_obj_set_size(bar, TERM_W, TERM_INFO_H);
@@ -378,21 +649,19 @@ lv_obj_t *ui_term_create(lv_obj_t *page)
     lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, 0);
     lv_obj_remove_flag(bar, LV_OBJ_FLAG_SCROLLABLE);
 
-    /* 状态行：语义色五态 + DOT 截断（目标主机/错误原因超长按字素截断）组件内建 */
-    s_info_lbl = ui_ds_status_line(bar, 4, 0, 150, "SSH: 空闲 -", UI_DS_ST_INFO);
+    /* 状态行：语义色五态 + DOT 截断（组件内建）；状态字加宽 150→184（右让"断开"） */
+    s_info_lbl = ui_ds_status_line(bar, 4, 0, 184, "SSH: 空闲 -", UI_DS_ST_INFO);
 
-    /* 信息条内嵌按钮：高 = TERM_INFO_H 32（信息条 32 高规范内），触控高度
-     * 豁免（波 2c 审查口径：信息条 32 高内的按钮不强制 40，豁免口径见
-     * ui_ds.h ui_ds_btn_bar_at 注释） */
-    ui_ds_btn_bar_at(bar, 158, 0, 72, TERM_INFO_H, "会话", UI_DS_BTN_SECONDARY, sessions_cb);
-    ui_ds_btn_bar_at(bar, 236, 0, 80, TERM_INFO_H, "连接", UI_DS_BTN_PRIMARY, conn_cb);
+    /* 信息条内嵌按钮：高 = TERM_INFO_H 32（32 高信息条内按钮豁免口径，
+     * 见 ui_ds.h ui_ds_btn_bar_at 注释） */
+    ui_ds_btn_bar_at(bar, 228, 0, 92, TERM_INFO_H, "断开", UI_DS_BTN_SECONDARY, disconnect_cb);
 
     /* canvas：缓冲只分配一次，VT 渲染直接写 uint16 像素 */
     if (NULL == s_buf) {
         s_buf = (uint16_t *)tal_psram_malloc((size_t)TERM_W * TERM_H * 2);
     }
     if (NULL != s_buf) {
-        s_canvas = lv_canvas_create(s_page);
+        s_canvas = lv_canvas_create(s_conn_box);
         /* LVGL 9 只有 lv_canvas_set_buffer（旧的 set_data 已并入），RGB565 */
         lv_canvas_set_buffer(s_canvas, s_buf, TERM_W, TERM_H, LV_COLOR_FORMAT_RGB565);
         lv_obj_set_pos(s_canvas, 0, TERM_CANVAS_Y);
@@ -414,8 +683,8 @@ lv_obj_t *ui_term_create(lv_obj_t *page)
 
     for (int i = 0; i < TERM_KEY_NUM; i++) {
         int x = start_x + i * (TERM_KEY_W + TERM_KEY_GAP);
-        lv_obj_t *btn = ui_ds_btn_bar_at(s_page, x, TERM_KEYS_Y + 2, TERM_KEY_W, TERM_KEYS_H - 4,
-                                         s_key_labels[i],
+        lv_obj_t *btn = ui_ds_btn_bar_at(s_conn_box, x, TERM_KEYS_Y + 2, TERM_KEY_W,
+                                         TERM_KEYS_H - 4, s_key_labels[i],
                                          (TERM_KEY_NUM - 1 == i) ? UI_DS_BTN_TEAL : UI_DS_BTN_CARD,
                                          key_bar_cb);
 
@@ -424,18 +693,50 @@ lv_obj_t *ui_term_create(lv_obj_t *page)
         }
     }
 
+    /* 建完退回普通形态，连接容器整体隐藏待命 */
+    ui_ds_page_workspace(s_pg, false);
+    lv_obj_add_flag(s_conn_box, LV_OBJ_FLAG_HIDDEN);
+
+    /* ---- 未连接形态（body 普通形态 320x332，屏幕 y=112 起，坐标相对 body）---- */
+
+    /* 目标行 (12,36,296)：24px 标题字体水平居中"用户名@主机"（动态内容只含
+     * 数字字母与 @ . : - _）；主机为空降级 16px"未配置主机"（见 idle_refresh） */
+    s_lbl_target = lv_label_create(body);
+    lv_label_set_text(s_lbl_target, "");
+    lv_obj_set_pos(s_lbl_target, 12, 36);
+    lv_obj_set_width(s_lbl_target, 296);
+    lv_label_set_long_mode(s_lbl_target, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_align(s_lbl_target, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_color(s_lbl_target, lv_color_hex(UI_COL_TEXT_HI), 0);
+    lv_obj_set_style_text_font(s_lbl_target, UI_FONT_TITLE, 0);
+    lv_obj_remove_flag(s_lbl_target, LV_OBJ_FLAG_CLICKABLE);
+
+    /* 说明行 (12,76,296)：居中二级字色（UI_DS_ST_INFO=TEXT_MID） */
+    s_lbl_desc = ui_ds_status_line(body, 12, 76, 296, "", UI_DS_ST_INFO);
+    lv_obj_set_style_text_align(s_lbl_desc, LV_TEXT_ALIGN_CENTER, 0);
+
+    /* "连接"主按钮 (12,136) 296x40：执行 conn_cb（原信息条"连接"迁此） */
+    s_btn_conn = ui_ds_btn_at(body, 12, 136, 296, "连接", UI_DS_BTN_PRIMARY, conn_cb);
+
+    /* 提示 (12,192,296)：三级字色，允许自动换行 */
+    s_lbl_hint = ui_ds_status_line(body, 12, 192, 296,
+                                   "连上后进入全屏终端，按键发往远端；要换主机先断开",
+                                   UI_DS_ST_DIM);
+    lv_label_set_long_mode(s_lbl_hint, LV_LABEL_LONG_WRAP);
+
     info_refresh();
     lv_timer_create(term_timer_cb, 100, NULL);
 
-    /* 会话列表覆盖层：复用本页，不新增页签、不改主页布局 */
+    /* 会话列表覆盖层：改挂页壳页根（320x412，盖住页头/状态行/body），行为不变 */
     {
         static const UI_SESS_CB_T sess_cb = {term_connect_session, term_current_session, NULL,
                                              term_session_active};
 
-        s_sess = ui_sessions_attach(s_page, &sess_cb);
+        s_sess = ui_sessions_attach(ui_ds_page_root(s_pg), &sess_cb);
     }
 
-    PR_NOTICE("TERM page: canvas %dx%d, %dx%d cells", TERM_W, TERM_H, VT_COLS, VT_ROWS);
+    PR_NOTICE("TERM page: shell+forms ready, canvas %dx%d, %dx%d cells", TERM_W, TERM_H, VT_COLS,
+              VT_ROWS);
 
     return s_page;
 }
@@ -448,7 +749,7 @@ void ui_term_on_show(void)
     s_frames = 0;
     s_fps_t0 = (uint32_t)tal_system_get_millisecond();
 
-    /* 信息条直接显示 SET 页里的目标主机，不用等用户点 CONN */
+    /* 信息条直接显示 SET 页里的目标主机，不用等用户点连接 */
     if (0 == ui_settings_apply_cfg(&cfg)) {
         ui_term_set_conn_text(cfg.host);
     }
@@ -456,6 +757,14 @@ void ui_term_on_show(void)
     ssh_client_set_data_cb(__on_ssh_data);
     ui_kbd_set_raw_cb(__on_kbd_raw);
 
+    /* 页壳生命周期：状态行复位后按当前形态立即同步一次（离开页面连接不断，
+     * 回来还是连接形态）；键盘让位与未连接文案一并刷 */
+    ui_ds_page_on_show(s_pg);
+    s_status_hold_until = 0;
+    page_status_reset();
+    form_apply();
+    kbd_shift_sync();
+    idle_refresh();
     info_refresh();
 }
 
@@ -467,6 +776,7 @@ void ui_term_on_hide(void)
     ssh_client_set_data_cb(NULL);
     ui_kbd_set_raw_cb(NULL);
     ui_kbd_hide();
+    ui_ds_page_on_hide(s_pg); /* 页壳统一收尾：清状态行/关弹窗/解绑键盘 */
 }
 
 bool ui_term_shell_ready(void)
