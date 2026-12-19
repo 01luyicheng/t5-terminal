@@ -339,7 +339,7 @@ static const ui_app_desc_t s_apps[UI_APP_ID_COUNT] = {
                             build_book,     ui_ebook_on_show,    ui_ebook_on_hide,   ui_ebook_destroy},
     [UI_APP_ID_NOTE]     = {"留言机", -1,             APP_FLAGS_ON_DEMAND, 380,
                             build_note,     ui_note_on_show,     ui_note_on_hide,    ui_note_destroy},
-    [UI_APP_ID_SLEEP]    = {"睡眠", -1,               APP_FLAGS_ON_DEMAND, 260,
+    [UI_APP_ID_SLEEP]    = {"睡眠盒", -1,             APP_FLAGS_ON_DEMAND, 260,
                             build_sleep,    ui_sleep_on_show,    ui_sleep_on_hide,   ui_sleep_destroy},
     [UI_APP_ID_KITCHEN]  = {"计时器", -1,             APP_FLAGS_ON_DEMAND, 120,
                             build_kitchen,  ui_kitchen_on_show,  ui_kitchen_on_hide, ui_kitchen_destroy},

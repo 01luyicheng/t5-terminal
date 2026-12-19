@@ -2,8 +2,12 @@
  * @file ui_sleep.c
  * @brief 睡眠盒页面实现：白噪音 / 睡前模式 / 渐亮闹钟
  *
- * 布局（shell body 320x332）：白噪音（类型+音量+开关）/ 睡前模式（时长+开始；
- * 运行中换剩余时间+继续睡+结束）/ 闹钟（开关+HH:MM 步进+状态行）。
+ * 布局（shell body 320x332，r6 重排）：1 白噪音开关行（标签+状态字+开关钮
+ * 96x40）/ 2 音源与音量行 / 3 区标题"睡前模式" / 4 时长三档 / 5 开始睡眠
+ * （本页唯一 PRIMARY）/ 6 闹钟开关行（标签+HH:MM 七段+开关钮 96x40）/
+ * 7 时±分±步进行。运行态（睡前倒计时/渐亮）隐 3/4/5，改显"剩余/渐亮"
+ * 标签 + 剩余七段 + "结束/继续睡"。闹钟动态状态（响铃/渐亮/未对时/距响铃）
+ * 写页壳底部状态行（优先级取第一条命中，文案色都没变不重复 set）。
  * 响铃时由 250ms timer 检测状态自动建"起床啦"全页弹层：上半屏点按=停止，
  * 下部两钮"起床"（停止）/ "再睡 5 分钟"（贪睡，5 分钟后重新渐亮+响铃）；
  * 弹层另有"白噪音开了 X 小时 Y 分"一行（睡前会话时长，诚实口径，未对时/
@@ -13,14 +17,14 @@
  * - 骨架：ui_ds_page_shell(BACK_LAUNCHER)——标题/返回键/底部状态行组件拥有；
  * - 按钮：全部 ui_ds_btn_at（类型/音量三档等宽/开关/时长三档/开始/继续睡/
  *   结束/闹钟开关/时±分±），btn_new/btn_set_state 手写态机删除，选中态经
- *   ui_ds_btn_set_style（单选组 on=PRIMARY/off=SECONDARY；开关"开"=SUCCESS
- *   运行中、"被占用"=WARN 忙碌警示）；
+ *   ui_ds_btn_set_style（本页有 PRIMARY 主操作，单选组 on=SECONDARY/off=GHOST，
+ *   见 ui_ds.h 色彩纪律；开关"开"=SUCCESS 运行中、"被占用"=WARN 忙碌警示）；
  * - 仪表主体：剩余/闹钟两组 7 段管保留手写，色值全为 ui_theme 令牌（闹钟
  *   黄 0xfbbf24 收编 UI_COL_WARN）；
  * - "起床啦"弹层保留手写（transform pivot 居中修复保留），挂 shell 页根
  *   （ui_ds_page_root，与 modal 同层规矩），色值收编 UI_COL_ALARM_BG/
  *   ALARM_TEXT 令牌；
- * - 闹钟状态字迁 ui_ds_status_line（语义色 INFO）。
+ * - 闹钟动态状态迁页壳状态行（优先级 + 文案/色缓存，语义色随态）。
  *
  * 保留的既有成果（一条不丢）：
  * - ui_notify 闹钟全局事件在 sleepbox.c 数据层（波 1），本页不碰；
@@ -171,24 +175,30 @@ static void seg_clock_show(SEG_CLOCK_T *clk, int h, int m, bool colon_on)
 /* 注：本页两个 7 段管颜色固定（剩余=ACCENT 蓝 / 闹钟=WARN 黄），无变色接口；
  * 需要变色带同值短路的 ui_kitchen 版，见 ui_kitchen.c */
 
-/* ---------- 页面状态（body 内坐标，M3.2 重排） ---------- */
+/* ---------- 页面状态（body 内坐标，r6 重排：开关行/单选行/主操作） ---------- */
 
-#define SUI_NOISE_LBL_Y  4   /* "白噪音"区标题 */
-#define SUI_NOISE_BTN_Y  24  /* 类型 + 音量三档行 */
-#define SUI_TOGGLE_Y     68  /* 白噪音开关 */
-#define SUI_SLEEP_LBL_Y  116 /* "睡前模式"区标题 */
-#define SUI_MIN_BTN_Y    138 /* 时长三档行 */
-#define SUI_START_Y      182 /* 开始睡眠 / 运行容器（切替区，44 高） */
-#define SUI_ALARM_LBL_Y  230 /* "闹钟"区标题 */
-#define SUI_ALARM_Y      250 /* 闹钟 seg / 开关 / 步进行 1 */
-#define SUI_STEP2_Y      294 /* 步进行 2 */
-#define SUI_ALARM_ST_Y   300 /* 闹钟状态字（x8 宽 210，与步进行 2 右列不冲突） */
+#define SUI_STATUS0     "选择声音与时长；睡前模式到点自动停" /* 页壳状态行默认 */
+#define SUI_NOISE_ROW_X 12   /* 1 白噪音开关行容器 (12,0) 296x48 */
+#define SUI_NOISE_ROW_Y 0
+#define SUI_SRC_Y       56   /* 2 音源与音量行 */
+#define SUI_SLEEP_LBL_Y 108  /* 3 "睡前模式"区标题 */
+#define SUI_MIN_BTN_Y   132  /* 4 时长三档行 */
+#define SUI_START_Y     178  /* 5 开始睡眠；运行态=结束/继续睡 */
+#define SUI_ALARM_ROW_Y 230  /* 6 闹钟开关行容器 (12,230) 296x48 */
+#define SUI_STEP_Y      285  /* 7 闹钟步进行：时- 时+ 分- 分+ */
+#define SUI_RUN_TAG_Y   102  /* 运行标签（body 内，运行态显示） */
+#define SUI_RUN_CLK_Y   122  /* 运行七段容器 (0,122) 320x48 */
 
 static ui_ds_page_t *s_pg = NULL;
 static lv_obj_t *s_lbl_noise_st = NULL; /* 白噪音行状态字（status_line） */
-static lv_obj_t *s_lbl_alarm_st = NULL; /* 闹钟区状态字（status_line） */
+
+/* 页壳状态行缓存（r6：闹钟动态状态迁入；文案+色都没变不重复 set） */
+static char s_pg_st_txt[48] = "";
+static ui_ds_st_t s_pg_st_st = UI_DS_ST_DIM;
+static bool s_pg_st_init = false;
 
 /* 白噪音 */
+static lv_obj_t *s_row_noise = NULL; /* 白噪音开关行容器 */
 static lv_obj_t *s_btn_rain = NULL;
 static lv_obj_t *s_btn_fan = NULL;
 static lv_obj_t *s_btn_v0 = NULL;
@@ -201,14 +211,15 @@ static lv_obj_t *s_btn_m30 = NULL;
 static lv_obj_t *s_btn_m60 = NULL;
 static lv_obj_t *s_btn_m90 = NULL;
 static lv_obj_t *s_btn_sleep_start = NULL;
-static lv_obj_t *s_box_sleep_run = NULL; /* 运行容器：剩余 seg + 继续睡/结束 */
-static lv_obj_t *s_lbl_run_tag = NULL;   /* 容器标签（"剩余"/"渐亮"随态切换） */
+static lv_obj_t *s_lbl_run_tag = NULL; /* 运行标签（"剩余"/"渐亮"随态切换） */
+static lv_obj_t *s_box_run_clk = NULL; /* 运行七段容器 (0,122) 320x48 */
 static SEG_CLOCK_T s_clk_run;
 static lv_obj_t *s_btn_cont = NULL;
 static lv_obj_t *s_btn_end = NULL;
 static uint32_t s_sel_min = 30; /* 选中的睡前时长 */
 
 /* 闹钟 */
+static lv_obj_t *s_row_alarm = NULL; /* 闹钟开关行容器（内含七段管） */
 static lv_obj_t *s_btn_alarm_en = NULL;
 static SEG_CLOCK_T s_clk_alarm;
 static lv_obj_t *s_btn_h_dec = NULL;
@@ -239,10 +250,11 @@ static lv_obj_t *label_new(lv_obj_t *parent, const char *text, uint32_t color)
     return lbl;
 }
 
-/* 单选组双态（M3.2 组件化形态）：选中高亮 = on_style，未选 = SECONDARY 描边灰 */
-static void btn_pick_state(lv_obj_t *btn, bool on, ui_ds_btn_style_t on_style)
+/* 单选组双态（M3.2 组件化形态；r6 色彩纪律）：本页有 PRIMARY 主操作按钮，
+ * 选中 = SECONDARY 石板灰实心，未选 = GHOST 描边（ui_ds.h 色彩纪律补则） */
+static void btn_pick_state(lv_obj_t *btn, bool on)
 {
-    ui_ds_btn_set_style(btn, on ? on_style : UI_DS_BTN_SECONDARY);
+    ui_ds_btn_set_style(btn, on ? UI_DS_BTN_SECONDARY : UI_DS_BTN_GHOST);
 }
 
 /* ---------- 响铃弹层（保留手写：transform pivot 居中修复） ---------- */
@@ -324,31 +336,31 @@ static void refresh(const SLP_STATUS_T *st)
     bool blink = (0 != (s_tick & 0x1));
     char buf[48];
 
-    /* 白噪音类型/音量单选组：选中=PRIMARY / 未选=SECONDARY 描边灰 */
-    btn_pick_state(s_btn_rain, SLP_NOISE_RAIN == st->noise_type, UI_DS_BTN_PRIMARY);
-    btn_pick_state(s_btn_fan, SLP_NOISE_FAN == st->noise_type, UI_DS_BTN_PRIMARY);
-    btn_pick_state(s_btn_v0, 0 == st->vol, UI_DS_BTN_PRIMARY);
-    btn_pick_state(s_btn_v1, 1 == st->vol, UI_DS_BTN_PRIMARY);
-    btn_pick_state(s_btn_v2, 2 == st->vol, UI_DS_BTN_PRIMARY);
+    /* 白噪音类型/音量单选组：本页有 PRIMARY 主操作，选中=SECONDARY / 未选=GHOST */
+    btn_pick_state(s_btn_rain, SLP_NOISE_RAIN == st->noise_type);
+    btn_pick_state(s_btn_fan, SLP_NOISE_FAN == st->noise_type);
+    btn_pick_state(s_btn_v0, 0 == st->vol);
+    btn_pick_state(s_btn_v1, 1 == st->vol);
+    btn_pick_state(s_btn_v2, 2 == st->vol);
 
     if (st->noise_on && st->noise_blocked) {
         /* 波 2b：文本随态"开/关"（原恒"开"仅色变，暗光下不可读）；
          * 被占用=WARN 忙碌警示，与播放中的 SUCCESS 绿区分 */
-        ui_ds_btn_set_text(s_btn_noise, "白噪音 开");
+        ui_ds_btn_set_text(s_btn_noise, "开");
         ui_ds_btn_set_style(s_btn_noise, UI_DS_BTN_WARN);
         ui_ds_status_line_set(s_lbl_noise_st, "音频被占用", UI_DS_ST_WARN);
     } else if (st->noise_on) {
-        ui_ds_btn_set_text(s_btn_noise, "白噪音 开");
+        ui_ds_btn_set_text(s_btn_noise, "开");
         ui_ds_btn_set_style(s_btn_noise, UI_DS_BTN_SUCCESS);
         ui_ds_status_line_set(s_lbl_noise_st, "播放中", UI_DS_ST_OK);
     } else {
-        ui_ds_btn_set_text(s_btn_noise, "白噪音 关");
+        ui_ds_btn_set_text(s_btn_noise, "关");
         ui_ds_btn_set_style(s_btn_noise, UI_DS_BTN_SECONDARY);
         ui_ds_status_line_set(s_lbl_noise_st, "已停", UI_DS_ST_INFO);
     }
 
-    /* 睡前模式：设置态 / 运行态两套控件切换。
-     * 床头闭环：渐亮期（原闹钟渐亮或贪睡，SLP_ST_ALARM_RAMP）复用运行容器
+    /* 睡前模式：设置态 / 运行态两套控件切换（r6：运行件散布 body，分别显隐）。
+     * 床头闭环：渐亮期（原闹钟渐亮或贪睡，SLP_ST_ALARM_RAMP）复用运行件
      * ——seg 显示距响铃秒（alarm_in_s <=600），标签切"渐亮"，"结束"钮可中途
      * 取消（sleep_end 线程侧本就支持 RAMP，亮度交还状态机） */
     if (SLP_ST_SLEEP == st->st || SLP_ST_ALARM_RAMP == st->st) {
@@ -359,43 +371,33 @@ static void refresh(const SLP_STATUS_T *st)
         lv_obj_add_flag(s_btn_m60, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_btn_m90, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_btn_sleep_start, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_remove_flag(s_box_sleep_run, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(s_lbl_run_tag, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(s_box_run_clk, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(s_btn_end, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(s_btn_cont, LV_OBJ_FLAG_HIDDEN);
 
-        lv_label_set_text(s_lbl_run_tag, is_sleep ? "剩余" : "渐亮");
+        ui_ds_status_line_set(s_lbl_run_tag, is_sleep ? "剩余" : "渐亮", UI_DS_ST_INFO);
         seg_clock_show(&s_clk_run, (int)(rem_s / 60u), (int)(rem_s % 60u), blink);
     } else {
         lv_obj_remove_flag(s_btn_m30, LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(s_btn_m60, LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(s_btn_m90, LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(s_btn_sleep_start, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_add_flag(s_box_sleep_run, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(s_lbl_run_tag, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(s_box_run_clk, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(s_btn_end, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(s_btn_cont, LV_OBJ_FLAG_HIDDEN);
 
-        btn_pick_state(s_btn_m30, 30 == s_sel_min, UI_DS_BTN_PRIMARY);
-        btn_pick_state(s_btn_m60, 60 == s_sel_min, UI_DS_BTN_PRIMARY);
-        btn_pick_state(s_btn_m90, 90 == s_sel_min, UI_DS_BTN_PRIMARY);
+        btn_pick_state(s_btn_m30, 30 == s_sel_min);
+        btn_pick_state(s_btn_m60, 60 == s_sel_min);
+        btn_pick_state(s_btn_m90, 90 == s_sel_min);
     }
 
-    /* 闹钟：设置值（编辑副本）+ 开关态（"已开"=SUCCESS 激活强调） */
+    /* 闹钟：设置值（编辑副本）+ 开关态（"开"=SUCCESS 激活强调） */
     seg_clock_show(&s_clk_alarm, s_set_h, s_set_m, true);
-    ui_ds_btn_set_text(s_btn_alarm_en, st->alarm_en ? "已开" : "已关");
+    ui_ds_btn_set_text(s_btn_alarm_en, st->alarm_en ? "开" : "关");
     ui_ds_btn_set_style(s_btn_alarm_en, st->alarm_en ? UI_DS_BTN_SUCCESS
                                                      : UI_DS_BTN_SECONDARY);
-
-    if (SLP_ST_ALARM_RING == st->st) {
-        ui_ds_status_line_set(s_lbl_alarm_st, "响铃中", UI_DS_ST_ERR);
-    } else if (SLP_ST_ALARM_RAMP == st->st) {
-        /* 床头闭环：贪睡重进的渐亮单独点名（不弹全局事件，本页可见即可） */
-        ui_ds_status_line_set(s_lbl_alarm_st, st->snooze ? "贪睡渐亮中" : "渐亮中",
-                              UI_DS_ST_WARN);
-    } else if (!st->time_ok) {
-        ui_ds_status_line_set(s_lbl_alarm_st, "时间未同步", UI_DS_ST_WARN);
-    } else if (st->alarm_en) {
-        snprintf(buf, sizeof(buf), "距响铃 %u 时 %u 分", (unsigned)(st->alarm_in_s / 3600u),
-                 (unsigned)((st->alarm_in_s % 3600u) / 60u));
-        ui_ds_status_line_set(s_lbl_alarm_st, buf, UI_DS_ST_INFO);
-    } else {
-        ui_ds_status_line_set(s_lbl_alarm_st, "已关闭", UI_DS_ST_INFO);
-    }
 
     /* 响铃弹层：动态建/删（挂 shell 页根，页面隐藏时也安全） */
     if (SLP_ST_ALARM_RING == st->st && NULL == s_overlay) {
@@ -407,6 +409,40 @@ static void refresh(const SLP_STATUS_T *st)
     if (NULL != s_overlay) {
         /* 响铃弹层呼吸闪烁（明暗交替提示有铃在响） */
         lv_obj_set_style_bg_opa(s_overlay, blink ? LV_OPA_COVER : LV_OPA_70, 0);
+    }
+
+    /* 页壳状态行（r6：闹钟状态字迁入）：优先级取第一条命中；文案+色都没变
+     * 不重复 set（缓存上次文案和颜色） */
+    {
+        const char *pg_txt = NULL;
+        ui_ds_st_t pg_st = UI_DS_ST_DIM;
+
+        if (SLP_ST_ALARM_RING == st->st) {
+            pg_txt = "响铃中";
+            pg_st = UI_DS_ST_ERR;
+        } else if (SLP_ST_ALARM_RAMP == st->st) {
+            /* 床头闭环：贪睡重进的渐亮单独点名（不弹全局事件，本页可见即可） */
+            pg_txt = st->snooze ? "贪睡渐亮中" : "渐亮中";
+            pg_st = UI_DS_ST_WARN;
+        } else if (!st->time_ok) {
+            pg_txt = "时间未同步，闹钟不会响";
+            pg_st = UI_DS_ST_WARN;
+        } else if (st->alarm_en) {
+            snprintf(buf, sizeof(buf), "距响铃 %u 时 %u 分",
+                     (unsigned)(st->alarm_in_s / 3600u),
+                     (unsigned)((st->alarm_in_s % 3600u) / 60u));
+            pg_txt = buf;
+            pg_st = UI_DS_ST_INFO;
+        } else {
+            pg_txt = SUI_STATUS0;
+            pg_st = UI_DS_ST_DIM;
+        }
+        if (!s_pg_st_init || s_pg_st_st != pg_st || 0 != strcmp(s_pg_st_txt, pg_txt)) {
+            ui_ds_page_status(s_pg, pg_txt, pg_st);
+            snprintf(s_pg_st_txt, sizeof(s_pg_st_txt), "%s", pg_txt);
+            s_pg_st_st = pg_st;
+            s_pg_st_init = true;
+        }
     }
     (void)blink;
 }
@@ -538,99 +574,127 @@ void ui_sleep_create(lv_obj_t *parent)
 {
     ui_ds_page_cfg_t pcfg = {0};
     lv_obj_t *body = NULL;
+    lv_obj_t *lbl = NULL;
 
     (void)sleepbox_init(); /* 幂等：线程/铃声/缓冲在这里拉起 */
 
-    /* 页骨架：底部状态行由 shell 拥有（原 y390 手写行收敛到模板 status 位） */
+    /* 页骨架：底部状态行由 shell 拥有（闹钟动态状态也写这行，见 refresh） */
     pcfg.title = "睡眠盒";
     pcfg.back = UI_DS_BACK_LAUNCHER;
-    pcfg.status0 = "选择声音与时长；睡前模式到点自动停";
+    pcfg.status0 = SUI_STATUS0;
     s_pg = ui_ds_page_shell(parent, &pcfg);
     body = ui_ds_page_body(s_pg);
 
-    /* 白噪音区 */
-    lv_obj_set_pos(label_new(body, "白噪音", UI_COL_TEXT_HI), 8, SUI_NOISE_LBL_Y);
-    s_btn_rain = ui_ds_btn_at(body, 8, SUI_NOISE_BTN_Y, 64, "雨声", UI_DS_BTN_PRIMARY,
-                              rain_cb);
-    s_btn_fan = ui_ds_btn_at(body, 76, SUI_NOISE_BTN_Y, 88, "风扇声", UI_DS_BTN_PRIMARY,
-                             fan_cb);
+    /* 1 白噪音开关行：透明容器 (12,0) 296x48（蓝牙页开关行同款布局） */
+    s_row_noise = lv_obj_create(body);
+    lv_obj_remove_style_all(s_row_noise);
+    lv_obj_set_pos(s_row_noise, SUI_NOISE_ROW_X, SUI_NOISE_ROW_Y);
+    lv_obj_set_size(s_row_noise, 296, 48);
+    lv_obj_remove_flag(s_row_noise, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(s_row_noise, LV_OBJ_FLAG_CLICKABLE);
+    lbl = ui_ds_status_line(s_row_noise, 0, 16, 88, "白噪音", UI_DS_ST_INFO);
+    if (NULL != lbl) {
+        lv_obj_set_style_text_color(lbl, lv_color_hex(UI_COL_TEXT_MID), 0);
+    }
+    s_lbl_noise_st = ui_ds_status_line(s_row_noise, 64, 16, 128, "已停", UI_DS_ST_INFO);
+    s_btn_noise = ui_ds_btn_at(s_row_noise, 200, 4, 96, "关", UI_DS_BTN_SECONDARY,
+                               noise_toggle_cb);
+
+    /* 2 音源与音量行（选中态由 create 末尾快照 + 250ms 定时器接管） */
+    s_btn_rain = ui_ds_btn_at(body, 12, SUI_SRC_Y, 72, "雨声", UI_DS_BTN_GHOST, rain_cb);
+    s_btn_fan = ui_ds_btn_at(body, 88, SUI_SRC_Y, 72, "风扇声", UI_DS_BTN_GHOST, fan_cb);
     /* 音量三档等宽大钮（44x40） */
-    s_btn_v0 = ui_ds_btn_at(body, 168, SUI_NOISE_BTN_Y, 44, "小", UI_DS_BTN_SECONDARY,
-                            vol_cb);
+    s_btn_v0 = ui_ds_btn_at(body, 168, SUI_SRC_Y, 44, "小", UI_DS_BTN_GHOST, vol_cb);
     lv_obj_set_user_data(s_btn_v0, (void *)(intptr_t)0);
-    s_btn_v1 = ui_ds_btn_at(body, 216, SUI_NOISE_BTN_Y, 44, "中", UI_DS_BTN_SECONDARY,
-                            vol_cb);
+    s_btn_v1 = ui_ds_btn_at(body, 216, SUI_SRC_Y, 44, "中", UI_DS_BTN_GHOST, vol_cb);
     lv_obj_set_user_data(s_btn_v1, (void *)(intptr_t)1);
-    s_btn_v2 = ui_ds_btn_at(body, 264, SUI_NOISE_BTN_Y, 44, "大", UI_DS_BTN_SECONDARY,
-                            vol_cb);
+    s_btn_v2 = ui_ds_btn_at(body, 264, SUI_SRC_Y, 44, "大", UI_DS_BTN_GHOST, vol_cb);
     lv_obj_set_user_data(s_btn_v2, (void *)(intptr_t)2);
 
-    s_btn_noise = ui_ds_btn_at(body, 8, SUI_TOGGLE_Y, 120, "白噪音 关",
-                               UI_DS_BTN_SECONDARY, noise_toggle_cb);
-    s_lbl_noise_st = ui_ds_status_line(body, 136, SUI_TOGGLE_Y + 12, 176, "已停",
-                                       UI_DS_ST_INFO);
+    /* 3 区标题"睡前模式" */
+    lbl = ui_ds_status_line(body, 12, SUI_SLEEP_LBL_Y, 296, "睡前模式", UI_DS_ST_INFO);
+    if (NULL != lbl) {
+        lv_obj_set_style_text_color(lbl, lv_color_hex(UI_COL_TEXT_HI), 0);
+    }
 
-    /* 睡前模式区 */
-    lv_obj_set_pos(label_new(body, "睡前模式", UI_COL_TEXT_HI), 8, SUI_SLEEP_LBL_Y);
-    s_btn_m30 = ui_ds_btn_at(body, 8, SUI_MIN_BTN_Y, 96, "30 分", UI_DS_BTN_PRIMARY,
+    /* 4 时长三档（默认 30 分选中，首帧即正确） */
+    s_btn_m30 = ui_ds_btn_at(body, 12, SUI_MIN_BTN_Y, 92, "30 分", UI_DS_BTN_SECONDARY,
                              min_cb);
     lv_obj_set_user_data(s_btn_m30, (void *)(intptr_t)30);
-    s_btn_m60 = ui_ds_btn_at(body, 112, SUI_MIN_BTN_Y, 96, "60 分", UI_DS_BTN_PRIMARY,
+    s_btn_m60 = ui_ds_btn_at(body, 114, SUI_MIN_BTN_Y, 92, "60 分", UI_DS_BTN_GHOST,
                              min_cb);
     lv_obj_set_user_data(s_btn_m60, (void *)(intptr_t)60);
-    s_btn_m90 = ui_ds_btn_at(body, 216, SUI_MIN_BTN_Y, 96, "90 分", UI_DS_BTN_PRIMARY,
+    s_btn_m90 = ui_ds_btn_at(body, 216, SUI_MIN_BTN_Y, 92, "90 分", UI_DS_BTN_GHOST,
                              min_cb);
     lv_obj_set_user_data(s_btn_m90, (void *)(intptr_t)90);
-    /* 开始睡眠 = 页面主操作（模板"主操作 1 钮 304x40"） */
-    s_btn_sleep_start = ui_ds_btn_at(body, 8, SUI_START_Y, 304, "开始睡眠",
+
+    /* 5 开始睡眠 = 本页唯一 PRIMARY 主操作 */
+    s_btn_sleep_start = ui_ds_btn_at(body, 12, SUI_START_Y, 296, "开始睡眠",
                                      UI_DS_BTN_PRIMARY, sleep_start_cb);
 
-    /* 运行态容器：剩余 seg + 继续睡/结束（与开始睡眠同区切换） */
-    s_box_sleep_run = lv_obj_create(body);
-    lv_obj_remove_style_all(s_box_sleep_run);
-    lv_obj_set_pos(s_box_sleep_run, 0, SUI_START_Y);
-    lv_obj_set_size(s_box_sleep_run, 320, 44);
-    lv_obj_clear_flag(s_box_sleep_run, LV_OBJ_FLAG_CLICKABLE);
-    seg_clock_new(s_box_sleep_run, &s_clk_run, 52, 0, 22, 44, 4, 8, UI_COL_ACCENT);
-    {
-        s_lbl_run_tag = label_new(s_box_sleep_run, "剩余", UI_COL_TEXT_MID);
-
-        lv_obj_set_pos(s_lbl_run_tag, 8, 14);
+    /* 6 闹钟开关行：透明容器 (12,230) 296x48，七段管建在行内 (64,2) */
+    s_row_alarm = lv_obj_create(body);
+    lv_obj_remove_style_all(s_row_alarm);
+    lv_obj_set_pos(s_row_alarm, 12, SUI_ALARM_ROW_Y);
+    lv_obj_set_size(s_row_alarm, 296, 48);
+    lv_obj_remove_flag(s_row_alarm, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(s_row_alarm, LV_OBJ_FLAG_CLICKABLE);
+    lbl = ui_ds_status_line(s_row_alarm, 0, 16, 56, "闹钟", UI_DS_ST_INFO);
+    if (NULL != lbl) {
+        lv_obj_set_style_text_color(lbl, lv_color_hex(UI_COL_TEXT_MID), 0);
     }
-    s_btn_cont = ui_ds_btn_at(s_box_sleep_run, 168, 2, 70, "继续睡", UI_DS_BTN_SECONDARY,
-                              sleep_cont_cb);
-    s_btn_end = ui_ds_btn_at(s_box_sleep_run, 242, 2, 70, "结束", UI_DS_BTN_DANGER,
-                             sleep_end_cb);
-    lv_obj_add_flag(s_box_sleep_run, LV_OBJ_FLAG_HIDDEN);
-
-    /* 闹钟区（步进两列大钮——左列时/右列分，各 -/+ 两行 40 高） */
-    lv_obj_set_pos(label_new(body, "闹钟", UI_COL_TEXT_HI), 8, SUI_ALARM_LBL_Y);
-    seg_clock_new(body, &s_clk_alarm, 8, SUI_ALARM_Y, 22, 44, 4, 8, UI_COL_WARN);
-    s_btn_alarm_en = ui_ds_btn_at(body, 132, SUI_ALARM_Y, 80, "已关", UI_DS_BTN_SECONDARY,
+    seg_clock_new(s_row_alarm, &s_clk_alarm, 64, 2, 22, 44, 8, 4, UI_COL_WARN);
+    s_btn_alarm_en = ui_ds_btn_at(s_row_alarm, 200, 4, 96, "关", UI_DS_BTN_SECONDARY,
                                   alarm_en_cb);
-    s_lbl_alarm_st = ui_ds_status_line(body, 8, SUI_ALARM_ST_Y, 210, "已关闭",
-                                       UI_DS_ST_INFO);
 
-    s_btn_h_dec = ui_ds_btn_at(body, 224, SUI_ALARM_Y, 42, "时-", UI_DS_BTN_SECONDARY,
+    /* 7 闹钟步进行：时- 时+ 分- 分+ 一行四钮（回调/编码不变） */
+    s_btn_h_dec = ui_ds_btn_at(body, 12, SUI_STEP_Y, 69, "时-", UI_DS_BTN_SECONDARY,
                                alarm_h_cb);
     lv_obj_set_user_data(s_btn_h_dec, (void *)(intptr_t)0);
-    s_btn_m_dec = ui_ds_btn_at(body, 270, SUI_ALARM_Y, 42, "分-", UI_DS_BTN_SECONDARY,
-                               alarm_m_cb);
-    lv_obj_set_user_data(s_btn_m_dec, (void *)(intptr_t)0);
-    s_btn_h_inc = ui_ds_btn_at(body, 224, SUI_STEP2_Y, 42, "时+", UI_DS_BTN_SECONDARY,
+    s_btn_h_inc = ui_ds_btn_at(body, 85, SUI_STEP_Y, 69, "时+", UI_DS_BTN_SECONDARY,
                                alarm_h_cb);
     lv_obj_set_user_data(s_btn_h_inc, (void *)(intptr_t)1);
-    s_btn_m_inc = ui_ds_btn_at(body, 270, SUI_STEP2_Y, 42, "分+", UI_DS_BTN_SECONDARY,
+    s_btn_m_dec = ui_ds_btn_at(body, 166, SUI_STEP_Y, 69, "分-", UI_DS_BTN_SECONDARY,
+                               alarm_m_cb);
+    lv_obj_set_user_data(s_btn_m_dec, (void *)(intptr_t)0);
+    s_btn_m_inc = ui_ds_btn_at(body, 239, SUI_STEP_Y, 69, "分+", UI_DS_BTN_SECONDARY,
                                alarm_m_cb);
     lv_obj_set_user_data(s_btn_m_inc, (void *)(intptr_t)1);
 
-    /* 编辑副本从持久化设置初始化 */
+    /* 运行态（默认隐藏）：标签 + 七段容器 + 结束/继续睡（与 3/4/5 互斥显隐） */
+    s_lbl_run_tag = ui_ds_status_line(body, 12, SUI_RUN_TAG_Y, 296, "剩余", UI_DS_ST_INFO);
+    lv_obj_set_style_text_align(s_lbl_run_tag, LV_TEXT_ALIGN_CENTER, 0);
+    s_box_run_clk = lv_obj_create(body);
+    lv_obj_remove_style_all(s_box_run_clk);
+    lv_obj_set_pos(s_box_run_clk, 0, SUI_RUN_CLK_Y);
+    lv_obj_set_size(s_box_run_clk, 320, 48);
+    lv_obj_remove_flag(s_box_run_clk, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(s_box_run_clk, LV_OBJ_FLAG_CLICKABLE);
+    seg_clock_new(s_box_run_clk, &s_clk_run, 97, 0, 24, 48, 8, 6, UI_COL_ACCENT);
+    s_btn_end = ui_ds_btn_at(body, 12, SUI_START_Y, 144, "结束", UI_DS_BTN_DANGER,
+                             sleep_end_cb);
+    s_btn_cont = ui_ds_btn_at(body, 164, SUI_START_Y, 144, "继续睡", UI_DS_BTN_SECONDARY,
+                              sleep_cont_cb);
+    lv_obj_add_flag(s_lbl_run_tag, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(s_box_run_clk, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(s_btn_end, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(s_btn_cont, LV_OBJ_FLAG_HIDDEN);
+
+    /* 编辑副本从持久化设置初始化；单选组首帧即正确（不等 250ms 定时器） */
     {
         SLP_STATUS_T st;
 
         if (sleepbox_status(&st)) {
             s_set_h = st.alarm_h;
             s_set_m = st.alarm_m;
+            btn_pick_state(s_btn_rain, SLP_NOISE_RAIN == st.noise_type);
+            btn_pick_state(s_btn_fan, SLP_NOISE_FAN == st.noise_type);
+            btn_pick_state(s_btn_v0, 0 == st.vol);
+            btn_pick_state(s_btn_v1, 1 == st.vol);
+            btn_pick_state(s_btn_v2, 2 == st.vol);
+            btn_pick_state(s_btn_m30, 30 == s_sel_min);
+            btn_pick_state(s_btn_m60, 60 == s_sel_min);
+            btn_pick_state(s_btn_m90, 90 == s_sel_min);
         }
     }
 
@@ -670,7 +734,7 @@ void ui_sleep_destroy(void)
     ui_ds_page_delete(s_pg);
     s_pg = NULL;
     s_lbl_noise_st = NULL;
-    s_lbl_alarm_st = NULL;
+    s_row_noise = NULL;
     s_btn_rain = NULL;
     s_btn_fan = NULL;
     s_btn_v0 = NULL;
@@ -682,8 +746,10 @@ void ui_sleep_destroy(void)
     s_btn_m90 = NULL;
     s_btn_sleep_start = NULL;
     s_lbl_run_tag = NULL;
+    s_box_run_clk = NULL;
     s_btn_cont = NULL;
     s_btn_end = NULL;
+    s_row_alarm = NULL;
     s_btn_alarm_en = NULL;
     s_btn_h_dec = NULL;
     s_btn_h_inc = NULL;
@@ -693,6 +759,10 @@ void ui_sleep_destroy(void)
     memset(&s_clk_alarm, 0, sizeof(s_clk_alarm));
     s_visible = false;
     s_tick = 0;
+    /* 页壳状态行缓存复位（页已删，下次建页强制重写） */
+    s_pg_st_txt[0] = '\0';
+    s_pg_st_st = UI_DS_ST_DIM;
+    s_pg_st_init = false;
 
     /* 不停白噪音（P1-1，复查 36）：声音属于数据层 sleepbox，页面拆解只回收
      * UI。离开页面（返回启动器/切 tab）后白噪音与睡前倒计时在 sleepbox 工作

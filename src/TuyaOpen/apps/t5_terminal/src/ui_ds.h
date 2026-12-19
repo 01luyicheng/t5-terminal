@@ -137,15 +137,18 @@ void ui_ds_page_delete(ui_ds_page_t *pg);
  *   CARD      UI_COL_CARD   底白字（M3.3 增量，会话型键条键帽：term/vnc
  *             底部 ^C/^D/ESC/方向键 8 键原 UI_COL_CARD 底白字收编）
  *   TEAL      旧样式名，取值同 SECONDARY（石板灰次按钮）
- *   PURPLE    旧样式名，取值同 SECONDARY（石板灰次按钮）；需要表达"选中"
- *             的地方请直接用 PRIMARY
+ *   PURPLE    旧样式名，取值同 SECONDARY（石板灰次按钮）；需要表达"选中"：
+ *             页面上没有 PRIMARY 主操作按钮时用 PRIMARY；有主操作按钮时用
+ *             SECONDARY 表示选中、GHOST 表示未选（见下方色彩纪律）
  *   MUTED     UI_COL_DISABLED 底白字（可点的"停止"类灰钮——保留点按通道，
  *             与 ui_ds_btn_set_enabled(false) 的不可点禁用态区分：灰底但
  *             事件仍通）
  *
  * 色彩纪律（一屏之内按钮底色各表一个含义）：蓝 = 主操作/选中；
  * 绿 = 开启/运行中；橙 = 暂停/注意；红 = 录音/删除/危险；石板灰 = 其余
- * 次要操作；深灰 = 停止/不可用。不要再新增带色样式。
+ * 次要操作；深灰 = 停止/不可用。不要再新增带色样式。同一屏有 PRIMARY 主操作
+ * 按钮时，分段选择器（单选组）的选中态用 SECONDARY、未选态用 GHOST，否则
+ * 一屏会出现多个蓝按钮、分不清哪个是主操作（计时器页、睡眠盒页按此执行）。
  */
 typedef enum {
     UI_DS_BTN_PRIMARY = 0,
