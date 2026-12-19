@@ -111,10 +111,12 @@ static void scan_refresh(void)
     }
     ui_ds_list_set_items(s_ls, s_items, m);
 
-    /* set_items 重建后高亮失效：按名字找回当前网络行再设 */
+    /* set_items 重建后高亮失效：按名字找回当前网络行再设。r4a1b P2：列表项
+     * 按 m 压紧（get 失败被跳过时 m != 原始下标），须用 s_items[i].text 比较，
+     * 不能再按原始下标取 s_ssid_txt[i] */
     if (online) {
         for (i = 0; i < m; i++) {
-            if (0 == strcmp(s_ssid_txt[i], cur_ssid)) {
+            if (0 == strcmp(s_items[i].text, cur_ssid)) {
                 ui_ds_list_set_active(s_ls, ui_ds_list_item(s_ls, i));
                 break;
             }
@@ -169,8 +171,10 @@ void ui_wifi_on_show(void)
     s_last_st = -1; /* 强制刷一次：拿最新连接态重排列表与高亮 */
     s_last_n = -1;
     scan_refresh();
-    if (0 == net_app_scan_count() && 1 != net_app_scan_state()) {
-        (void)net_app_scan_start(); /* 没有旧结果：进页自动扫描 */
+    /* r4a1b P1：每次进入都自动扫描（正在扫描中则不重复发起）。扫描期间列表
+     * 先显示旧结果、状态行"扫描中…"，完成后由 500ms 定时器更新 */
+    if (1 != net_app_scan_state()) {
+        (void)net_app_scan_start();
     }
     if (NULL == s_timer) {
         s_timer = lv_timer_create(tick_cb, 500, NULL);

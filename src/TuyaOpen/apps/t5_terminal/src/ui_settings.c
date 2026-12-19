@@ -582,8 +582,17 @@ static void status_refresh(void)
         return;
     }
 
-    /* r3b D5：状态词 + IP（SSID 就在上方输入框里不再重复；IP 为空只显示状态词） */
-    if (NULL != ip && '\0' != ip[0]) {
+    /* r3b D5：状态词 + IP（SSID 就在上方输入框里不再重复；IP 为空只显示状态词）。
+     * r4a1b P3：FAIL 态给可操作诊断（旧扫描页丢失的提示迁回） */
+    if (NET_APP_FAIL == st) {
+        uint32_t rc = net_app_reconnect_count();
+
+        if (rc > 0) {
+            snprintf(buf, sizeof(buf), "连接失败 %u 次，重试中（请检查密码）", (unsigned)rc);
+        } else {
+            snprintf(buf, sizeof(buf), "连接失败，正在重试（请检查密码）");
+        }
+    } else if (NULL != ip && '\0' != ip[0]) {
         snprintf(buf, sizeof(buf), "%s %s", ui_text_net_state(net_app_state_text()), ip);
     } else {
         snprintf(buf, sizeof(buf), "%s", ui_text_net_state(net_app_state_text()));
@@ -978,6 +987,13 @@ static void scan_pick_cb(int idx)
     if (NET_APP_ONLINE == net_app_state() && 0 == strcmp(ap.ssid, net_app_ssid())) {
         sub_open(SET_SUB_WIFI);
         msg_set("已连接到此网络", UI_COL_OK);
+        return;
+    }
+    if ('\0' == ap.ssid[0]) {
+        /* r4a1b P4：隐藏网络 SSID 未知，回填会把 SSID 框清空还连带清密码——
+         * 不改任何输入框，让用户在 Wi-Fi 子页手动输入 */
+        sub_open(SET_SUB_WIFI);
+        msg_set("隐藏网络请手动输入名称和密码", UI_COL_WARN);
         return;
     }
     lv_textarea_set_text(s_ssid_ta, ap.ssid);
