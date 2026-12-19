@@ -189,6 +189,10 @@ static void send_action(void)
         return;
     }
 
+    /* r4a3：发送成功收起软键盘（键盘弹出时消息区仅约 108px 高，看不到完整
+     * 回复；收起后本页 100ms 定时器自动复原 body 底部内边距）。失败不收 */
+    ui_kbd_hide();
+
     s_streaming_shown = false;
     status_set("回复中…", UI_DS_ST_WARN);
 }

@@ -124,6 +124,7 @@ typedef enum {
     SET_SUB_WIFI_SCAN, /* r4a1：Wi-Fi 扫描列表（ui_wifi 提供，第 6 子页） */
     SET_SUB_CHAT,      /* r4a2：AI 助手对话子页（ui_chat 提供页壳，第 7 子页） */
     SET_SUB_AI_CFG,    /* r4a2：AI 配置子页（本文件表单自建，第 8 子页） */
+    SET_SUB_BT,        /* r4a3：蓝牙子页（ui_bt 提供页壳，第 9 子页） */
     SET_SUB_N
 } set_sub_e;
 
@@ -683,6 +684,9 @@ static void sub_close(void)
     if (SET_SUB_CHAT == s_sub_cur) {
         ui_chat_on_hide(); /* r4a2：离开对话页停定时器（生成中则取消，同旧 chat_close） */
     }
+    if (SET_SUB_BT == s_sub_cur) {
+        ui_bt_on_hide(); /* r4a3：离开蓝牙页停 400ms 刷新定时器 */
+    }
     ui_kbd_unbind(); /* 子页输入框可能绑着键盘：回中心页前收起（同 on_hide 口径） */
     kbd_pad_apply(false); /* C4：键盘态加大的底部内边距复原 + body 回顶 */
     lv_obj_set_parent(s_msg_lbl, s_hub); /* 操作结果行挪回中心页底部 */
@@ -705,7 +709,8 @@ static void sub_open(int idx)
     /* r4a1：扫描页 body 非 flex（ui_ds_list 绝对坐标），msg 行按 body 内
      * 坐标放底部（body 高 332）；其余子页 flex 接管位置，hub 坐标由
      * sub_close 复位，此处对 flex 子页设 pos 无副作用 */
-    lv_obj_set_pos(s_msg_lbl, UI_PAD_PAGE, (SET_SUB_WIFI_SCAN == idx) ? 300 : 391);
+    lv_obj_set_pos(s_msg_lbl, UI_PAD_PAGE,
+                   (SET_SUB_WIFI_SCAN == idx || SET_SUB_BT == idx) ? 300 : 391);
     msg_clear(); /* B1：进入子页不带上一页残留提示 */
     lv_obj_scroll_to_y(s_sub_body[idx], 0, LV_ANIM_OFF); /* 上次滚动位置复位 */
     lv_obj_add_flag(s_hub, LV_OBJ_FLAG_HIDDEN);
@@ -716,6 +721,9 @@ static void sub_open(int idx)
     }
     if (SET_SUB_CHAT == idx) {
         ui_chat_on_show(); /* r4a2：进对话页刷状态行/按钮、起 100ms 定时器 */
+    }
+    if (SET_SUB_BT == idx) {
+        ui_bt_on_show(); /* r4a3：进蓝牙页刷开关/列表、起 400ms 定时器 */
     }
 }
 
@@ -1041,10 +1049,10 @@ static void ai_pin_reset_cb(lv_event_t *e)
     confirm_show("确认重置证书指纹？下次连接将重新固定。", "确认重置", ai_pin_reset_apply);
 }
 
-/* 清空对话执行体：confirm_show 确认后走到这里 */
+/* 清空对话执行体：confirm_show 确认后走到这里。
+ * r4a3：删掉多余的 llm_clear_context()——ui_chat_clear() 内部已会调它 */
 static void ai_clear_apply(void)
 {
-    llm_clear_context();
     ui_chat_clear();
     msg_set("对话已清空", UI_COL_TEXT_MID);
 }
@@ -1055,10 +1063,10 @@ static void ai_clear_cb(lv_event_t *e)
     confirm_show("确认清空对话记录？", "确认清空", ai_clear_apply);
 }
 
-static void bt_cb(lv_event_t *e)
+/* r4a3：蓝牙子页返回（ui_ds_page_shell cfg.on_back）→ 回设置中心页 */
+static void bt_back_cb(void)
 {
-    (void)e;
-    ui_bt_open();
+    sub_close();
 }
 
 /* r4a1：扫描页返回 → 切回 Wi-Fi 子页（不是中心页）。扫描页开着时
@@ -1572,11 +1580,12 @@ lv_obj_t *ui_settings_create(lv_obj_t *page)
     s_nav_row[2] = ui_ds_nav_row(card, "服务网关", hub_nav_cb);
     lv_obj_set_user_data(s_nav_row[2], (void *)(intptr_t)SET_SUB_GW);
     /* r4a2：AI 助手改走统一导航（sub_open(SET_SUB_CHAT)）——未配置时对话页
-     * 内有引导提示 + 页头「配置」按钮，无需跳过子页；蓝牙仍自行挂 CLICKED */
+     * 内有引导提示 + 页头「配置」按钮，无需跳过子页；r4a3：蓝牙同走统一导航
+     * （sub_open(SET_SUB_BT)，ui_bt 已迁为子页，ui_bt_open 覆盖层废除） */
     s_nav_row[3] = ui_ds_nav_row(card, "AI 助手", hub_nav_cb);
     lv_obj_set_user_data(s_nav_row[3], (void *)(intptr_t)SET_SUB_CHAT);
-    s_nav_row[4] = ui_ds_nav_row(card, "蓝牙", NULL);
-    lv_obj_add_event_cb(s_nav_row[4], bt_cb, LV_EVENT_CLICKED, NULL);
+    s_nav_row[4] = ui_ds_nav_row(card, "蓝牙", hub_nav_cb);
+    lv_obj_set_user_data(s_nav_row[4], (void *)(intptr_t)SET_SUB_BT);
 
     /* 第二组（2 行，y295..391）：显示与声音/关于 */
     card = card_new(s_hub, UI_PAD_PAGE, 295, SET_CARD_W, 2 * SET_NAV_H);
@@ -1612,6 +1621,12 @@ lv_obj_t *ui_settings_create(lv_obj_t *page)
      * NULL（ui_settings 的 kbd_pad_apply 对 SET_SUB_CHAT 短路） */
     s_sub_pg[SET_SUB_CHAT] = ui_chat_create(page, chat_back_cb, chat_cfg_cb);
     s_sub_body[SET_SUB_CHAT] = ui_ds_page_body(s_sub_pg[SET_SUB_CHAT]);
+
+    /* r4a3：第 9 子页 = 蓝牙（ui_bt 提供页壳，形态同扫描页接入）。
+     * 无输入框，s_kbd_anchor/hide 该下标保持 NULL，显隐由 sub_open/sub_close
+     * 统一管理 */
+    s_sub_pg[SET_SUB_BT] = ui_bt_create(page, bt_back_cb);
+    s_sub_body[SET_SUB_BT] = ui_ds_page_body(s_sub_pg[SET_SUB_BT]);
 
     /* ---- Wi-Fi 子页：SSID / 密码 两行 + 状态行 + 扫描/保存/忘记 ---- */
     {
@@ -1825,6 +1840,10 @@ void ui_settings_on_show(void)
     if (SET_SUB_CHAT == s_sub_cur) {
         ui_chat_on_show();
     }
+    /* r4a3：切回本标签页时若停在蓝牙子页，恢复 400ms 定时器（与 on_hide 对称） */
+    if (SET_SUB_BT == s_sub_cur) {
+        ui_bt_on_show();
+    }
 }
 
 void ui_settings_on_hide(void)
@@ -1837,6 +1856,10 @@ void ui_settings_on_hide(void)
     /* r4a2：对话页定时器同理（生成中则取消，同旧 chat_close 口径） */
     if (SET_SUB_CHAT == s_sub_cur) {
         ui_chat_on_hide();
+    }
+    /* r4a3：蓝牙页 400ms 定时器同理（页面隐藏后不能刷不可见的列表） */
+    if (SET_SUB_BT == s_sub_cur) {
+        ui_bt_on_hide();
     }
 
     /* RESIDENT 页切走只做键盘清理（wave3b 真机修复 §3）：键盘是挂在活动

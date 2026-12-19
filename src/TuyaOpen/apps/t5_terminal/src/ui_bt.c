@@ -1,235 +1,286 @@
 /**
  * @file ui_bt.c
- * @brief 蓝牙覆盖层：开关、扫描列表（最多 8 行可视）、连接/断开
+ * @brief 蓝牙子页（设置页第 9 子页）：开关、扫描列表（最多 12 项）、连接/断开
  *
- * 行控件固定创建、只改文字与显隐，避免每次扫描重建对象产生堆碎片。
+ * r4a3：原 320x412 独立覆盖层（ui_bt_open）废除，形态收敛为
+ * ui_ds_page_shell 页壳 + ui_ds_list 设备列表，与另外 8 个设置子页一致。
+ * 入口收敛：开/关蓝牙 = body 开关行右侧按钮；扫描/停止 = 页头主操作
+ * （再点一次停止）；连接 = 点设备行；断开 = 点已连接行（或关蓝牙，
+ * bt_app_enable(false) 内部先停扫描并断开）；底层错误与状态 = 页壳状态行。
+ * 400ms 定时器仅在 on_show 后运行；蓝牙状态/设备数量/连接对端任一变化才
+ * 重建列表，状态行/空态/开关钮文本没变不重复 set（同 ui_wifi 口径）。
  */
 
 #include "ui_bt.h"
-#include "ui_font.h"
+
 #include "bt_app.h"
-#include "ui_theme.h" /* 波 2c：设计令牌（按钮语义色收编） */
-#include "ui_ds.h"    /* 阶段3-B：标签/按钮统一走 ui_ds 工厂 */
+#include "ui_theme.h"
 #include "tal_api.h"
 
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
-#define BT_W    320
-#define BT_H    412
-#define BT_ROWS 8
+/* 行文本静态存储：ui_ds_list_item_t 的 text/right 是引用、组件不拷贝。
+ * 名字最长 BT_APP_NAME_LEN(20)+1；"(未命名)" 占位走常量串不进该数组 */
+static char s_dev_txt[BT_APP_MAX_DEV][BT_APP_NAME_LEN + 2];
+static char s_right_txt[BT_APP_MAX_DEV][16];
+static ui_ds_list_item_t s_items[BT_APP_MAX_DEV];
 
-static lv_obj_t *s_ov = NULL;
-static lv_obj_t *s_state_lbl = NULL;
-static lv_obj_t *s_power_btn = NULL;
-static lv_obj_t *s_power_lbl = NULL;
-static lv_obj_t *s_scan_btn = NULL;
-static lv_obj_t *s_scan_lbl = NULL;
-static lv_obj_t *s_disc_btn = NULL;
-static lv_obj_t *s_msg_lbl = NULL;
-static lv_obj_t *s_row[BT_ROWS];
-static lv_obj_t *s_row_lbl[BT_ROWS];
+static ui_ds_page_t *s_pg = NULL;  /* 页壳（根容器初始隐藏） */
+static ui_ds_list_t *s_ls = NULL;  /* 设备列表 */
+static lv_obj_t *s_sw_btn = NULL;  /* 开关行右侧按钮 */
+static ui_bt_cb_t s_back_cb = NULL;
 static lv_timer_t *s_timer = NULL;
 
-static void lbl_set(lv_obj_t *obj, const char *text)
-{
-    const char *cur = NULL;
+static int s_last_st = -1;   /* 上次刷新时的蓝牙状态（变化才重建列表） */
+static int s_last_n = -1;    /* 上次刷新时的设备数量（变化才重建列表） */
+static int s_prev_st = -1;   /* 上一轮状态（判"扫描结束仍无结果"空态） */
+static char s_status_buf[96]; /* 上次状态行文本（没变不重复 set） */
+static char s_empty_buf[48];  /* 上次空态文案（没变不重复 set） */
+static bool s_sw_last = false;  /* 上次开关态（变化才改按钮文案/色） */
+static bool s_sw_init = false;
 
-    if (NULL == obj) {
+/* 页头"扫描"：蓝牙未开启什么都不做（状态行由定时器维持"蓝牙未开启"）；
+ * 正在扫描 → 停止；否则 → 开始 */
+static void scan_toggle_cb(void)
+{
+    if (!bt_app_enabled()) {
         return;
     }
-    cur = lv_label_get_text(obj);
-    if (NULL != cur && 0 == strcmp(cur, text)) {
-        return;
-    }
-    lv_label_set_text(obj, text);
+    (void)bt_app_scan(BT_APP_SCANNING != bt_app_state());
 }
 
-/* 阶段3-B：通用标签走 ui_ds 组件（cjk_16/字表核对内建，消除 C4 直引字体） */
-static lv_obj_t *mk_label(lv_obj_t *parent, const char *text, uint32_t color)
+/* 开关行右侧按钮：开↔关（关闭时底层先停扫描并断开） */
+static void power_toggle_cb(void *ud)
 {
-    lv_obj_t *lbl = ui_ds_status_line(parent, 0, 0, 0, text, UI_DS_ST_INFO);
-
-    if (NULL != lbl) {
-        lv_obj_set_style_text_color(lbl, lv_color_hex(color), 0);
-    }
-    return lbl;
-}
-
-/* 阶段3-B：按钮走 ui_ds 工厂（按下态/白字/字表核对内建）。保持原
- * lv_event_cb_t 回调与 ud：cb=NULL 建钮后挂原回调，行为不变。 */
-static lv_obj_t *btn_make(lv_obj_t *parent, int x, int y, int w, int h, const char *text,
-                          ui_ds_btn_style_t style, lv_event_cb_t cb, void *ud)
-{
-    lv_obj_t *btn = ui_ds_btn_bar_at(parent, x, y, w, h, text, style, NULL);
-
-    if (cb) {
-        lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, ud);
-    }
-    return btn;
-}
-
-static void row_cb(lv_event_t *e)
-{
-    int idx = (int)(intptr_t)lv_event_get_user_data(e);
-
-    (void)e;
-    (void)bt_app_connect(idx);
-}
-
-static void power_cb(lv_event_t *e)
-{
-    (void)e;
+    (void)ud;
     (void)bt_app_enable(!bt_app_enabled());
 }
 
-static void scan_cb(lv_event_t *e)
+/* 点设备行：点的是当前已连接的对端 → 断开；否则 → 连接。
+ * 已连接判定 = BT_APP_CONNECTED 且设备名与 bt_app_peer_name() 相同（按名
+ * 非按位，重建安全）；从 item->ud 取回设备下标发起连接；dev_get 重拿原始
+ * 名字比较，避免"(未命名)"占位与空对端名误配 */
+static void list_click_cb(const ui_ds_list_item_t *it)
 {
-    bool stop = (BT_APP_SCANNING == bt_app_state());
+    int idx = 0;
+    BT_APP_DEV_T dev;
 
-    (void)e;
-    (void)bt_app_scan(!stop);
+    if (NULL == it) {
+        return;
+    }
+    idx = (int)(intptr_t)it->ud;
+    if (BT_APP_CONNECTED == bt_app_state() && '\0' != bt_app_peer_name()[0] &&
+        bt_app_dev_get(idx, &dev) && 0 == strcmp(dev.name, bt_app_peer_name())) {
+        (void)bt_app_disconnect();
+    } else {
+        (void)bt_app_connect(idx);
+    }
 }
 
-static void disc_cb(lv_event_t *e)
+/* 按快照刷新：开关钮 / 状态行 / 列表 / 空态（各自文本没变不重复 set） */
+static void bt_refresh(void)
 {
-    (void)e;
-    (void)bt_app_disconnect();
+    int st = (int)bt_app_state();
+    int n = bt_app_dev_count();
+    int i = 0;
+    int m = 0;
+    bool on = bt_app_enabled();
+    bool conn = (BT_APP_CONNECTED == st);
+    const char *peer = bt_app_peer_name();
+    const char *msg = bt_app_msg();
+    char buf[96];
+    const char *empty = NULL;
+
+    if (NULL == s_pg || NULL == s_ls) {
+        return;
+    }
+
+    /* ---- 开关行按钮：开=SUCCESS"开" / 关=SECONDARY"关" ---- */
+    if (!s_sw_init || on != s_sw_last) {
+        s_sw_last = on;
+        s_sw_init = true;
+        ui_ds_btn_set_text(s_sw_btn, on ? "开" : "关");
+        ui_ds_btn_set_style(s_sw_btn, on ? UI_DS_BTN_SUCCESS : UI_DS_BTN_SECONDARY);
+    }
+
+    /* ---- 页壳状态行：底层报错优先（ERR），其次按状态给语义色 ---- */
+    if (NULL != msg && '\0' != msg[0]) {
+        snprintf(buf, sizeof(buf), "%s", msg);
+    } else {
+        switch (st) {
+        case BT_APP_IDLE:
+            snprintf(buf, sizeof(buf), "已开启，未连接");
+            break;
+        case BT_APP_SCANNING:
+            snprintf(buf, sizeof(buf), "扫描中…（%d 台），再点「扫描」停止", n);
+            break;
+        case BT_APP_LINKING:
+            snprintf(buf, sizeof(buf), "正在连接 …");
+            break;
+        case BT_APP_CONNECTED:
+            snprintf(buf, sizeof(buf), "已连接 %s", (NULL != peer) ? peer : "");
+            break;
+        case BT_APP_OFF:
+        default:
+            snprintf(buf, sizeof(buf), "蓝牙未开启");
+            break;
+        }
+    }
+    if (0 != strcmp(buf, s_status_buf)) {
+        ui_ds_st_t stx = UI_DS_ST_INFO;
+
+        if (NULL != msg && '\0' != msg[0]) {
+            stx = UI_DS_ST_ERR;
+        } else if (BT_APP_CONNECTED == st) {
+            stx = UI_DS_ST_OK;
+        } else if (BT_APP_SCANNING == st || BT_APP_LINKING == st) {
+            stx = UI_DS_ST_WARN;
+        }
+        snprintf(s_status_buf, sizeof(s_status_buf), "%s", buf);
+        ui_ds_page_status(s_pg, s_status_buf, stx);
+    }
+
+    /* ---- 设备列表（状态/数量任一变化才重建；rssi 过期按规格不追刷）---- */
+    if (st == s_last_st && n == s_last_n) {
+        s_prev_st = st;
+        return;
+    }
+    s_last_st = st;
+    s_last_n = n;
+
+    m = 0;
+    for (i = 0; i < n && i < BT_APP_MAX_DEV; i++) {
+        BT_APP_DEV_T dev;
+        bool is_peer = false;
+
+        if (!bt_app_dev_get(i, &dev)) {
+            continue;
+        }
+        if ('\0' != dev.name[0]) {
+            snprintf(s_dev_txt[i], sizeof(s_dev_txt[i]), "%s", dev.name);
+        } else {
+            snprintf(s_dev_txt[i], sizeof(s_dev_txt[i]), "%s", "(未命名)");
+        }
+        is_peer = (NULL != peer && '\0' != peer[0] && 0 == strcmp(dev.name, peer));
+        if (is_peer && conn) {
+            snprintf(s_right_txt[i], sizeof(s_right_txt[i]), "%s", "已连接");
+        } else if (is_peer) {
+            snprintf(s_right_txt[i], sizeof(s_right_txt[i]), "%s", "连接中");
+        } else {
+            snprintf(s_right_txt[i], sizeof(s_right_txt[i]), "%d dB", (int)dev.rssi);
+        }
+        s_items[m].text = s_dev_txt[i];
+        s_items[m].right = s_right_txt[i];
+        s_items[m].danger_del = false;
+        s_items[m].ud = (void *)(intptr_t)i; /* 原始设备下标，on_click 原样带回 */
+        m++;
+    }
+    ui_ds_list_set_items(s_ls, s_items, m);
+
+    /* set_items 重建后高亮失效：按名字找回当前连接的设备行再设 */
+    if (conn && NULL != peer && '\0' != peer[0]) {
+        for (i = 0; i < m; i++) {
+            if (0 == strcmp(s_items[i].text, peer)) {
+                ui_ds_list_set_active(s_ls, ui_ds_list_item(s_ls, i));
+                break;
+            }
+        }
+    }
+
+    /* ---- 空态文案（n==0 时列表显示空态）按状态切换 ---- */
+    if (!on) {
+        empty = "蓝牙未开启";
+    } else if (BT_APP_SCANNING == st) {
+        empty = "正在扫描…";
+    } else if (0 == n) {
+        empty = (BT_APP_SCANNING == s_prev_st) ? "没有发现设备"
+                                              : "点右上角「扫描」查找设备";
+    }
+    if (NULL != empty) {
+        if (0 != strcmp(empty, s_empty_buf)) {
+            snprintf(s_empty_buf, sizeof(s_empty_buf), "%s", empty);
+            ui_ds_list_set_empty_text(s_ls, s_empty_buf);
+        }
+    } else {
+        s_empty_buf[0] = '\0'; /* 有结果：空态不显示，缓存清掉 */
+    }
+    s_prev_st = st;
 }
 
 static void tick_cb(lv_timer_t *t)
 {
-    char buf[80];
-    int n = 0;
-    int i = 0;
-    BT_APP_STATE_E st = BT_APP_OFF;
-
     (void)t;
-    if (NULL == s_ov) {
-        return;
-    }
-
-    st = bt_app_state();
-    n = bt_app_dev_count();
-
-    switch (st) {
-    case BT_APP_OFF:
-        snprintf(buf, sizeof(buf), "状态：已关闭");
-        break;
-    case BT_APP_IDLE:
-        snprintf(buf, sizeof(buf), "状态：已开启，未连接");
-        break;
-    case BT_APP_SCANNING:
-        snprintf(buf, sizeof(buf), "状态：扫描中（%d 台）", n);
-        break;
-    case BT_APP_LINKING:
-        snprintf(buf, sizeof(buf), "状态：连接中…");
-        break;
-    case BT_APP_CONNECTED:
-        snprintf(buf, sizeof(buf), "状态：已连接 %s", bt_app_peer_name());
-        break;
-    default:
-        snprintf(buf, sizeof(buf), "状态：未知");
-        break;
-    }
-    lbl_set(s_state_lbl, buf);
-    lv_obj_set_style_text_color(s_state_lbl,
-                                 lv_color_hex((BT_APP_CONNECTED == st) ? UI_COL_OK : UI_COL_TEXT_MID), 0);
-
-    lbl_set(s_power_lbl, bt_app_enabled() ? "关闭蓝牙" : "开启蓝牙");
-    ui_ds_btn_set_style(s_power_btn, bt_app_enabled() ? UI_DS_BTN_DANGER : UI_DS_BTN_PRIMARY);
-
-    lbl_set(s_scan_lbl, (BT_APP_SCANNING == st) ? "停止扫描" : "扫描");
-    ui_ds_btn_set_style(s_scan_btn, (BT_APP_SCANNING == st) ? UI_DS_BTN_WARN : UI_DS_BTN_TEAL);
-    lv_obj_set_style_opa(s_scan_btn, bt_app_enabled() ? LV_OPA_COVER : LV_OPA_40, 0);
-
-    lv_obj_set_style_opa(s_disc_btn, (BT_APP_CONNECTED == st) ? LV_OPA_COVER : LV_OPA_40, 0);
-
-    for (i = 0; i < BT_ROWS; i++) {
-        BT_APP_DEV_T dev;
-
-        if (i >= n || !bt_app_dev_get(i, &dev)) {
-            lv_obj_add_flag(s_row[i], LV_OBJ_FLAG_HIDDEN);
-            continue;
-        }
-
-        lv_obj_remove_flag(s_row[i], LV_OBJ_FLAG_HIDDEN);
-        snprintf(buf, sizeof(buf), "%.16s  %02X:%02X:%02X..  %d dB",
-                 ('\0' != dev.name[0]) ? dev.name : "(未命名)", dev.addr[5], dev.addr[4],
-                 dev.addr[3], (int)dev.rssi);
-        lbl_set(s_row_lbl[i], buf);
-        lv_obj_set_style_bg_color(s_row[i], lv_color_hex(UI_COL_CARD), 0);
-    }
-
-    lbl_set(s_msg_lbl, bt_app_msg());
+    bt_refresh();
 }
 
-static void close_cb(lv_event_t *e)
+ui_ds_page_t *ui_bt_create(lv_obj_t *parent, ui_bt_cb_t on_back)
 {
-    (void)e;
+    ui_ds_page_cfg_t cfg = {0};
+    ui_ds_list_cfg_t lcfg = {0};
+    lv_obj_t *body = NULL;
+    lv_obj_t *row = NULL;
+    lv_obj_t *lbl = NULL;
 
+    if (NULL != s_pg) {
+        return s_pg; /* 只建一次 */
+    }
+    s_back_cb = on_back;
+
+    cfg.title = "蓝牙";
+    cfg.back = UI_DS_BACK_CB;
+    cfg.on_back = on_back;
+    cfg.primary_text = "扫描";
+    cfg.primary_cb = scan_toggle_cb;
+    cfg.status0 = NULL;
+    s_pg = ui_ds_page_shell(parent, &cfg);
+    lv_obj_add_flag(ui_ds_page_root(s_pg), LV_OBJ_FLAG_HIDDEN);
+
+    body = ui_ds_page_body(s_pg); /* 320x332 无内边距（ds_deco remove_style_all）：
+                                   * 12 的页边距由下面显式坐标给出（同 ui_wifi 传 x=12 的口径） */
+
+    /* 开关行（高 48 透明容器，与显示页"免息屏"行同款布局）：
+     * 左标签"蓝牙" + 右侧开关按钮 132x40。body 无 pad：
+     * 容器 (12,12) → 屏幕 [12,124 307,171 296x48] */
+    row = lv_obj_create(body);
+    lv_obj_remove_style_all(row);
+    lv_obj_set_pos(row, 12, 12);
+    lv_obj_set_size(row, 296, 48);
+    lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+    lbl = ui_ds_status_line(row, 0, 16, 88, "蓝牙", UI_DS_ST_INFO); /* INFO=TEXT_MID；
+                                     * 屏幕 [12,140 …]（验收坐标），按钮 (96,4)→[108,128 239,167] */
+    if (NULL != lbl) {
+        lv_obj_set_style_text_color(lbl, lv_color_hex(UI_COL_TEXT_MID), 0);
+    }
+    s_sw_btn = ui_ds_btn_at(row, 96, 4, 132, "关", UI_DS_BTN_SECONDARY, power_toggle_cb);
+
+    /* 设备列表：(12,68) → 屏幕 [12,180 307,431 296x252] */
+    lcfg.empty_text = "蓝牙未开启";
+    lcfg.on_click = list_click_cb;
+    lcfg.on_del = NULL;
+    s_ls = ui_ds_list(s_pg, body, 12, 68, 296, 252, &lcfg);
+
+    return s_pg;
+}
+
+void ui_bt_on_show(void)
+{
+    if (NULL == s_pg) {
+        return;
+    }
+    s_last_st = -1; /* 强制刷一次：拿最新开关/扫描/连接态重排列表 */
+    s_last_n = -1;
+    bt_refresh();
+    if (NULL == s_timer) {
+        s_timer = lv_timer_create(tick_cb, 400, NULL);
+    }
+}
+
+void ui_bt_on_hide(void)
+{
     if (NULL != s_timer) {
         lv_timer_delete(s_timer);
         s_timer = NULL;
     }
-    if (NULL != s_ov) {
-        lv_obj_delete(s_ov);
-        s_ov = NULL;
-    }
-}
-
-void ui_bt_open(void)
-{
-    lv_obj_t *lbl = NULL;
-    int i = 0;
-
-    if (NULL != s_ov) {
-        lv_obj_move_foreground(s_ov);
-        tick_cb(NULL);
-        return;
-    }
-
-    s_ov = lv_obj_create(lv_screen_active());
-    lv_obj_remove_style_all(s_ov);
-    lv_obj_set_size(s_ov, BT_W, BT_H);
-    lv_obj_set_pos(s_ov, 0, 0);
-    lv_obj_set_style_bg_color(s_ov, lv_color_hex(UI_COL_BG), 0);
-    lv_obj_set_style_bg_opa(s_ov, LV_OPA_COVER, 0);
-    lv_obj_add_flag(s_ov, LV_OBJ_FLAG_CLICKABLE);
-
-    lbl = mk_label(s_ov, "蓝牙（BLE）", UI_COL_TEXT_HI);
-    lv_obj_set_pos(lbl, 12, 10);
-
-    /* 关闭按钮（右侧） */
-    (void)btn_make(s_ov, 244, 6, 64, 28, "关闭", UI_DS_BTN_SECONDARY, close_cb, NULL);
-
-    s_state_lbl = mk_label(s_ov, "状态：已关闭", UI_COL_TEXT_MID);
-    lv_obj_set_pos(s_state_lbl, 12, 40);
-    lv_obj_set_width(s_state_lbl, BT_W - 24);
-
-    s_power_btn = btn_make(s_ov, 12, 66, 96, 32, "开启蓝牙", UI_DS_BTN_PRIMARY, power_cb, NULL);
-    s_power_lbl = lv_obj_get_child(s_power_btn, 0);
-    s_scan_btn = btn_make(s_ov, 112, 66, 96, 32, "扫描", UI_DS_BTN_TEAL, scan_cb, NULL);
-    s_scan_lbl = lv_obj_get_child(s_scan_btn, 0);
-    s_disc_btn = btn_make(s_ov, 212, 66, 96, 32, "断开", UI_DS_BTN_SECONDARY, disc_cb, NULL);
-
-    for (i = 0; i < BT_ROWS; i++) {
-        s_row[i] = btn_make(s_ov, 12, 108 + i * 30, BT_W - 24, 28, "", UI_DS_BTN_CARD, row_cb,
-                            (void *)(intptr_t)i);
-        s_row_lbl[i] = lv_obj_get_child(s_row[i], 0);
-        lv_obj_set_style_text_color(s_row_lbl[i], lv_color_hex(UI_COL_TEXT_HI), 0);
-        lv_obj_add_flag(s_row[i], LV_OBJ_FLAG_HIDDEN);
-    }
-
-    s_msg_lbl = mk_label(s_ov, "", UI_COL_WARN);
-    lv_obj_set_pos(s_msg_lbl, 12, 356);
-    lv_obj_set_width(s_msg_lbl, BT_W - 24);
-    lv_label_set_long_mode(s_msg_lbl, LV_LABEL_LONG_DOT);
-
-    lbl = mk_label(s_ov, "点设备发起连接；配对确认由对端弹出", UI_COL_TEXT_LO);
-    lv_obj_set_pos(lbl, 12, 380);
-
-    s_timer = lv_timer_create(tick_cb, 400, NULL);
-    tick_cb(NULL);
 }
