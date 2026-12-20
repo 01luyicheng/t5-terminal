@@ -274,6 +274,9 @@ typedef struct {
      * 键盘顶 236（页内坐标）之下，不依赖键盘 show 时序——§14.4 教训内置） */
     const char *prompt_prefill;    /* 预填（重命名场景），NULL=空 */
     uint32_t    prompt_max;        /* 输入上限字节数 */
+    /* prompt 输入掩码（备份口令等敏感输入）：true 时文本框按圆点显示；
+     * 取值仍走 on_ok_text（ui_ds_textfield_text 不受掩码影响） */
+    bool        prompt_password;
     /* prompt 快捷词行（M3.2 增量，kitchen 命名弹窗迁移）：非 NULL 且 n>0 时
      * 输入框下方画一行快捷词钮（点=整词填入输入框；空串词显示"无"=清空），
      * 面板自动加高到 184（底 192，仍 < 键盘顶 236，避让不破坏）。

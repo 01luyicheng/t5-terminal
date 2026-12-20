@@ -798,7 +798,7 @@ ui_ds_modal_t *ui_ds_modal_open(ui_ds_page_t *pg, const ui_ds_modal_cfg_t *cfg)
 {
     ui_ds_modal_t *m = NULL;
     lv_obj_t *panel = NULL;
-    bool prompt = (NULL != cfg->prompt_prefill || 0 != cfg->prompt_max);
+    bool prompt = (NULL != cfg->prompt_prefill || 0 != cfg->prompt_max || cfg->prompt_password);
     bool quick_row = (prompt && NULL != cfg->prompt_quick && cfg->prompt_quick_n > 0);
     bool content_mode = (!prompt && cfg->content_h > 0);
     int panel_y = prompt ? 8 : 110;
@@ -850,6 +850,10 @@ ui_ds_modal_t *ui_ds_modal_open(ui_ds_page_t *pg, const ui_ds_modal_cfg_t *cfg)
          * 178/192），输入框/按钮全在键盘之上，不依赖键盘 show 时序 */
         m->ta = modal_ta_build(m, panel, 10, 34, 280, 44, cfg->prompt_prefill,
                                (0 != cfg->prompt_max) ? cfg->prompt_max : 64);
+        if (cfg->prompt_password) {
+            /* 备份口令等敏感输入：只改显示，on_ok_text 仍拿到明文 */
+            lv_textarea_set_password_mode(m->ta, true);
+        }
         if (NULL != cfg->prompt_prefill) {
             lv_textarea_set_text(m->ta, cfg->prompt_prefill);
         }

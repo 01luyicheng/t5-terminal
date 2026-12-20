@@ -65,7 +65,7 @@ cd apps/t5_terminal && tos.py build
 # 产物：dist/t5_terminal_0.13.0/t5_terminal_QIO_0.13.0.bin
 
 cd /home/luyicheng/Documents/projects/t5-board
-./tools/tyutool_cli --plain write -d t5ai -p /dev/ttyACM0 -f firmware/t5_terminal_QIO_0.13.0.bin
+./tools/tyutool_cli --plain write -d t5ai -p /dev/ttyACM0 -f dist/t5_terminal_0.13.0/t5_terminal_QIO_0.13.0.bin
 ```
 
 日志口 `/dev/ttyACM1` @ **460800 8N1**；CLI/烧录口 `/dev/ttyACM0` @115200，DTR 低 250ms 再高 = 硬件复位。
@@ -74,7 +74,7 @@ cd /home/luyicheng/Documents/projects/t5-board
 
 原厂整片 dump：`backup/original_flash_acm0.bin`（8,388,608 B，
 sha256 `894680f7365f376c1cf49b9bcb9172d4c61eb545c8155c7dacf9a03d830cc0c8`）。
-P2 烧录前的可回滚副本：`firmware/pre_p2_original_dump.bin`（同一份镜像）。
+该文件是本地备份，不入库（见“排除清单”）。
 
 ```bash
 ./tools/tyutool_cli --plain write -d t5ai -p /dev/ttyACM0 -f backup/original_flash_acm0.bin -s 0x0
@@ -105,6 +105,30 @@ dd if=t5_terminal_QIO_0.12.0.bin of=seg3_ap.bin  bs=1 skip=$((0x132000))        
 - 实例：`firmware/p9_tlsfix_seg_ap.bin`（2,083,456 B）即 v0.12 TLS 修复版的 AP 段切片，
   分段烧录真机验证无回归（commit 05ae48e）。
 - 校验可用各段字节数 + 烧录工具回读，或整包烧完后再做一次启动日志核对（`FONT CHECK` 等）。
+
+## 配置与凭据
+
+Wi-Fi、SSH/VNC 主机与口令、AI/网关密钥、设备 SSH 私钥等存在 **flash 的独立 KV 分区**
+（`tal_kv`，应用侧凭据统一经 `cfg_store` 读写）。普通烧录只覆盖 bootloader/cp/ap 分区，
+**不会清除 KV**；只有**全片擦除**（如 `tyutool erase`、烧整片 dump）、换板或换 flash 才会丢。
+一旦丢了，就得在软键盘上重新输入 Wi-Fi 口令、SSH 主机与 API 密钥。
+
+备份与恢复入口：**设置 → 备份与恢复**。
+
+- **备份到 TF 卡**：输入两遍口令（至少 4 个字符），卡上生成
+  `/sdcard/t5/config/t5-config-backup.json`。页面显示“上次备份 日期，N 项”
+  （只解析文件头，不解密）。
+- **从 TF 卡恢复**：先确认覆盖本机配置，再输入口令；逐键覆盖，值相同的键跳过。
+  恢复成功后提示“已恢复 N 项，重启后生效”，并给出“立即重启”确认。
+- **备份文件是加密的**：PBKDF2-HMAC-SHA256（20000 次）派生密钥，AES-256-CBC 加密，
+  HMAC-SHA256 校验完整性；卡被拔走或换人拿到也读不出明文。写入先写临时文件再改名，
+  中途拔卡不会留下半个备份（文件上限 64 KB）。
+- **忘记口令无法恢复**：文件里不存口令，也没有后门；只能重新逐项配置。
+- 备份范围是显式白名单：Wi-Fi、SSH 主机/口令/私钥、AI 密钥、网关令牌、VNC、
+  多会话表、天气坐标、息屏与铃声音量、睡眠盒、留言人，以及 `hostkey_*` 主机指纹
+  （按全局 SSH 配置与会话表里的已知主机导出；已从会话表删除的旧主机不导出）。
+  HTTPS TOFU 指纹（`weather_pin`/`llm_pin`/`gw_pin`）、下载历史、阅读断点、
+  厨房计时常用时长等运行态/缓存不备份。
 
 ## flash 预算（8MB = 8,388,608 B）
 
@@ -299,7 +323,7 @@ llm 客户端挂同款 TLS 修复重新编译，真机对话链路尚未实测�
 
 | 项 | 数值 | 口径 |
 |---|---|---|
-| QIO 整包 `t5_terminal_QIO_0.12.0.bin` | 3,336,864 B | git 收录文件实测字节数 |
+| QIO 整包 `t5_terminal_QIO_0.12.0.bin` | 3,336,864 B | 本机构建产物实测字节数 |
 | 其中 AP 段 | 2,083,456 B | `firmware/p9_tlsfix_seg_ap.bin` 分段切片实测 |
 | AP 分区（0x132000–0x4EA000） | 3,895,296 B | 分区表推算 |
 | **AP 余量** | **≈1,811,840 B ≈1.73 MB（约 46.5%）** | 上两行相减 |
@@ -428,12 +452,10 @@ t5-board/
 ├── README.md                 本文件
 ├── FEASIBILITY_REPORT.md     硬件/协议可行性评估（P0/P1 实测）
 ├── spec.md / tasks.md        P2 规格与任务
-├── backup/original_flash_acm0.bin   原厂 8MB 整片 dump
-├── firmware/                 各阶段镜像 + 分段烧录切片 + 烧录前可回滚镜像
-├── logs/                     启动日志、CLI 抓取（p7_/p8_/p9_ 为 v0.9～v0.12 真机日志）
+├── backup/original_flash_acm0.bin   原厂 8MB 整片 dump（本地文件，不入库）
+├── logs/                     启动日志、CLI 抓取（p7_/p8_/p9_ 为 v0.9～v0.12 真机日志；本地文件，不入库）
 ├── tools/tyutool_cli         tyutool v3.2.10 CLI
 ├── src/t5_terminal/          git 内源码镜像（自构建源同步；构建源为 src/TuyaOpen/apps/t5_terminal/src/）
-├── wip_weather|wave2|wave2b|wave3|wave3b/   各批次交付与审查档案（INTEGRATION/SELF_REVIEW + 源码快照）
 └── src/TuyaOpen/             SDK（不入库，见仓库收录范围）；应用构建源在 apps/t5_terminal/src/
 ```
 
@@ -441,24 +463,22 @@ t5-board/
 
 ## 仓库收录范围
 
-本仓库只保留自研部分（应用源码 `src/*.c`、补丁 `patches/`、构建与日志工具 `tools/*.py`、文档与规格），
-以及**经过验证的正式版固件镜像**（`firmware/t5_terminal_QIO_x.y.z.bin`，见下）。
+本仓库只保留自研部分（应用源码 `src/*.c`、补丁 `patches/`、构建与日志工具 `tools/*.py`、文档与规格）。
+**固件二进制不入库**（已从仓库与历史中全部移除）：需要可烧录镜像时，按“构建与烧录”自行编译，
+或到 GitHub Releases 下载对应版本。
 
 以下内容已在 `.gitignore` 中排除，需按说明重建：
 
 | 未入库 | 原因 | 重建方式 |
 |---|---|---|
 | `src/TuyaOpen/`（约 5G） | 涂鸦官方 SDK 及子模块 | `git clone` TuyaOpen 官方仓库到 `src/TuyaOpen/`，按 `patches/0001-t5-sdk-password-mask.patch` 打补丁 |
-| `backup/*.bin`、`firmware/` 下临时切片（约 11M + 切片） | 原厂整片 dump、`*seg*`/`*_format`/`*_selftest`/`*_tls16k` 等实验变体 | 原厂 dump 只能从同批次板子重新读取；切片用 TuyaOpen 工具链重新编译 |
-
-> **已入库**：`firmware/` 下 61 个正式版 bin，合计 169,539,584 B（约 162 MiB / 169.5 MB），
-> 由 commit `b3bc281` 纳入。`git ls-files firmware | wc -l` = 61。
+| `backup/*.bin`、`firmware/` 下镜像与切片（约 11M） | 原厂整片 dump、构建产物与 `*seg*`/`*_format`/`*_selftest`/`*_tls16k` 实验变体 | 原厂 dump 只能从同批次板子重新读取；固件用 TuyaOpen 工具链重新编译或从 Releases 下载 |
 | `logs/` | 运行时串口日志 | 重新烧录后 `tools/capture_log.py` 采集 |
 | `tools/tyutool_cli`、`tools/tyutool.tar.gz` | 第三方烧录工具二进制 | 从涂鸦 tyutool 官方发布页下载 v3.2.10 |
 
 ## 产物在哪
 
-- 可烧录固件：`firmware/`（正式版 61 个 bin 已入库，169.5 MB；仅 `*seg*`/`*_format`/`*_selftest`/`*_tls16k` 切片被 `.gitignore` 排除）
+- 可烧录固件：自行编译到 `dist/t5_terminal_<版本>/`，或到 GitHub Releases 下载（不入库）
 - 应用源码：`src/t5_terminal/`（git 内镜像，已与构建源同步）与构建源 `src/TuyaOpen/apps/t5_terminal/src/`
 - 构建记录与验证结论：`README.md` 阶段表、`FEASIBILITY_REPORT.md`
 
@@ -471,4 +491,4 @@ t5-board/
 | logs/ | 2.6 M | 同目录 | 不可再生（串口日志），需本地备份
 | tools/tyutool_cli、tools/tyutool.tar.gz | 18 M | 同目录 | 可从涂鸦 tyutool 发布页下载 v3.2.10
 
-> 规则：单文件 >100 MB 一律不入库；仓库总量控制在 1 GB 内；不使用 Git LFS / release 附件。
+> 规则：单文件 >100 MB 一律不入库；仓库总量控制在 1 GB 内；不使用 Git LFS；固件二进制走 GitHub Releases。

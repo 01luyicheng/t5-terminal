@@ -1,7 +1,7 @@
 /**
  * @file ui_settings.c
- * @brief SET 页（r3）：中心页分组导航 + 子页（Wi-Fi/网关/显示/关于，另挂
- *        扫描/对话/AI 配置/蓝牙四个外部提供的页壳）
+ * @brief SET 页（r3）：中心页分组导航 + 子页（Wi-Fi/网关/显示/关于/备份与恢复，
+ *        另挂扫描/对话/AI 配置/蓝牙四个外部提供的页壳）
  *
  * r12：SSH 连接子页删除——SSH 主机管理统一在 SSH 终端页（ui_term 主机列表），
  * 全局 "ssh_cfg" KV 的读写由终端页经 cfg_store 直接完成，不再经本页。
@@ -29,6 +29,7 @@
 #include "ui_wifi.h"
 #include "gateway_client.h"
 #include "net_app.h"
+#include "cfg_backup.h" /* r13：配置与凭据加密备份到 TF 卡 */
 #include "fs_app.h" /* r3：关于页存储空间（fs_app_space 总量/可用） */
 #include "ui_theme.h" /* 波 1：设计令牌（内存信息行由状态栏迁入本页） */
 #include "ui_ds.h"    /* 阶段3-B：标签/文本框/按钮统一走 ui_ds 工厂 */
@@ -112,10 +113,11 @@ typedef enum {
     SET_SUB_CHAT,      /* r4a2：AI 助手对话子页（ui_chat 提供页壳） */
     SET_SUB_AI_CFG,    /* r4a2：AI 配置子页（本文件表单自建） */
     SET_SUB_BT,        /* r4a3：蓝牙子页（ui_bt 提供页壳） */
+    SET_SUB_BACKUP,    /* r13：备份与恢复（配置加密备份到 TF 卡） */
     SET_SUB_N
 } set_sub_e;
 
-#define SET_NAV_N 6 /* 中心页行数：4 + 2 */
+#define SET_NAV_N 7 /* 中心页行数：4 + 3（显示与声音/备份与恢复/关于） */
 
 static lv_obj_t *s_hub = NULL;                  /* 中心页容器 320x412 */
 static lv_obj_t *s_nav_row[SET_NAV_N] = {0};    /* 中心页 6 行 */
@@ -133,6 +135,7 @@ static void gw_test_poll(void);
 static void sub_close(void); /* 子页返回（ui_ds_page_shell cfg.on_back） */
 static void hub_refresh(void); /* 中心页行状态（status_timer_cb 先于定义使用） */
 static void kbd_pad_apply(bool on); /* C2：键盘态 body 底部内边距（sub_close 先于定义使用） */
+static void bk_page_open(void); /* r13：进备份子页触发卡/文件状态查询 */
 
 /* ---------- 工具 ---------- */
 
@@ -437,7 +440,7 @@ static void hub_refresh(void)
     hub_set(3, bt_app_enabled() ? "开" : "关");
     snprintf(buf, sizeof(buf), "亮度 %d%%", (int)ui_power_brightness());
     hub_set(4, buf);
-    /* 行 5（关于）无状态 */
+    /* 行 5（备份与恢复）/行 6（关于）无状态值 */
 }
 
 /* ---------- r3：子页显隐（中心页 ↔ 子页；控件与回调不动，只挪 msg 行） ---------- */
@@ -455,6 +458,11 @@ static void sub_close(void)
     }
     if (SET_SUB_BT == s_sub_cur) {
         ui_bt_on_hide(); /* r4a3：离开蓝牙页停 400ms 刷新定时器 */
+    }
+    if (SET_SUB_BACKUP == s_sub_cur) {
+        /* r13：离开备份页先关口令/确认弹窗并收键盘（弹窗挂在子页 root，
+         * 页面隐藏后仍会随 root 一起不可见，但键盘是全局组件必须收） */
+        ui_ds_page_on_hide(s_sub_pg[s_sub_cur]);
     }
     ui_kbd_unbind(); /* 子页输入框可能绑着键盘：回中心页前收起（同 on_hide 口径） */
     kbd_pad_apply(false); /* C4：键盘态加大的底部内边距复原 + body 回顶 */
@@ -493,6 +501,9 @@ static void sub_open(int idx)
     }
     if (SET_SUB_BT == idx) {
         ui_bt_on_show(); /* r4a3：进蓝牙页刷开关/列表、起 400ms 定时器 */
+    }
+    if (SET_SUB_BACKUP == idx) {
+        bk_page_open(); /* r13：进页重查卡/文件状态（插拔卡后状态会变） */
     }
 }
 
@@ -1258,6 +1269,439 @@ static void sub_shell_new(int idx, lv_obj_t *page, const char *title, void (*on_
     lv_obj_add_flag(ui_ds_page_root(s_sub_pg[idx]), LV_OBJ_FLAG_HIDDEN);
 }
 
+/* ---------- r13：备份与恢复子页（TF 卡加密备份） ----------
+ * 线程模型（照 weather_client/llm_client 的"工作线程 + UI 定时器取快照"）：
+ *   - UI 线程只做：弹窗收口令、把 op+口令塞进请求槽、200ms 定时器取结果；
+ *   - 工作线程（cfg_bk）做 PBKDF2/AES/卡读写（cfg_backup_* 全是同步阻塞），
+ *     结果写回 s_bk_meta/s_bk_res 后置 s_bk_done；
+ *   - 请求/结果交换都在 s_bk_lock 内，UI 绝不直接碰正在写的结果缓冲。
+ * 为什么不用 lv_async_call：本页是 RESIDENT 页，工作线程完成时页面可能已被
+ * 切走；轮询模型能在回调里先判断"还在不在本页"，避免给隐藏页弹重启确认。 */
+#define BK_OP_NONE    0
+#define BK_OP_QUERY   1
+#define BK_OP_BACKUP  2
+#define BK_OP_RESTORE 3
+
+static lv_obj_t *s_bk_card_lbl = NULL;  /* "TF 卡已就绪"/"未插 TF 卡" */
+static lv_obj_t *s_bk_file_lbl = NULL;  /* "上次备份 …"/"卡上没有备份" */
+static lv_obj_t *s_bk_backup_btn = NULL;
+static lv_obj_t *s_bk_restore_btn = NULL;
+
+static THREAD_HANDLE s_bk_thrd = NULL;
+static MUTEX_HANDLE s_bk_lock = NULL;
+static int s_bk_req = BK_OP_NONE;  /* UI 写，工作线程取走 */
+static int s_bk_done = BK_OP_NONE; /* 工作线程写，UI 取走 */
+static int s_bk_rc = CFG_BACKUP_OK;
+static cfg_backup_result_t s_bk_res;
+static cfg_backup_meta_t s_bk_meta;
+static char s_bk_pass[CFG_BACKUP_PASS_MAX + 1]; /* 请求槽里的口令，取走即清零 */
+
+static bool s_bk_busy = false;   /* UI 线程私有：已下单、结果还没处理 */
+static bool s_bk_card_ok = false;
+static bool s_bk_has_file = false;
+static char s_bk_pass1[CFG_BACKUP_PASS_MAX + 1]; /* 第一次输入的口令，等第二次比对 */
+
+/* 允许点击的按钮 = 卡/文件状态 + 空闲；忙碌时两个都灰 */
+static void bk_buttons_refresh(void)
+{
+    if (NULL == s_bk_backup_btn || NULL == s_bk_restore_btn) {
+        return;
+    }
+    ui_ds_btn_set_enabled(s_bk_backup_btn, !s_bk_busy && s_bk_card_ok);
+    ui_ds_btn_set_enabled(s_bk_restore_btn, !s_bk_busy && s_bk_has_file);
+}
+
+/* ISO8601 "2026-12-21T02:03:04Z" → "2026-12-21 02:03"（状态行省空间） */
+static void bk_fmt_time(const char *iso, char *out, size_t cap)
+{
+    if (NULL != iso && strlen(iso) >= 16 && 'T' == iso[10]) {
+        snprintf(out, cap, "%.10s %.5s", iso, iso + 11);
+    } else {
+        snprintf(out, cap, "%s", (NULL != iso) ? iso : "-");
+    }
+}
+
+static void bk_apply_meta(const cfg_backup_meta_t *m, int rc)
+{
+    char date[24];
+    char buf[96];
+
+    if (NULL == m) {
+        return;
+    }
+    s_bk_card_ok = m->card_ready;
+    s_bk_has_file = m->has_file && m->meta_ok;
+
+    if (NULL != s_bk_card_lbl) {
+        lv_label_set_text(s_bk_card_lbl, m->card_ready ? "TF 卡已就绪" : "未插 TF 卡");
+    }
+    if (NULL != s_bk_file_lbl) {
+        if (!m->card_ready) {
+            snprintf(buf, sizeof(buf), "备份：无卡");
+        } else if (!m->has_file) {
+            snprintf(buf, sizeof(buf), "卡上没有备份");
+        } else if (m->meta_ok) {
+            bk_fmt_time(m->created, date, sizeof(date));
+            snprintf(buf, sizeof(buf), "上次备份 %s，%d 项", date, m->items);
+        } else if (CFG_BACKUP_ERR_VERSION == rc) {
+            snprintf(buf, sizeof(buf), "备份文件版本不认识");
+        } else {
+            snprintf(buf, sizeof(buf), "备份文件无法读取");
+        }
+        lv_label_set_text(s_bk_file_lbl, buf);
+    }
+    bk_buttons_refresh();
+}
+
+/* 操作失败文案（备份/恢复分开：同一个错误码用户看到的动作不同） */
+static const char *bk_err_text(int op, int rc)
+{
+    switch (rc) {
+    case CFG_BACKUP_ERR_NO_CARD:
+        return "未插 TF 卡";
+    case CFG_BACKUP_ERR_NO_FILE:
+        return "卡上没有备份";
+    case CFG_BACKUP_ERR_AUTH:
+        return "口令错误或文件已损坏";
+    case CFG_BACKUP_ERR_VERSION:
+        return "备份文件版本不认识";
+    case CFG_BACKUP_ERR_BAD_FORMAT:
+        return "备份文件损坏或格式不支持";
+    case CFG_BACKUP_ERR_NOSPACE:
+        return "备份内容过大";
+    case CFG_BACKUP_ERR_EMPTY:
+        return "没有可备份的配置";
+    case CFG_BACKUP_ERR_IO:
+        return "TF 卡读写失败";
+    case CFG_BACKUP_ERR_CRYPTO:
+        return (BK_OP_BACKUP == op) ? "加密失败" : "解密失败";
+    default:
+        return (BK_OP_BACKUP == op) ? "备份失败" : "恢复失败";
+    }
+}
+
+/* 工作线程：常驻轮询请求槽（线程函数返回会留僵尸任务，见 tf_check 注释） */
+static void bk_thread(void *arg)
+{
+    (void)arg;
+
+    while (1) {
+        int op = BK_OP_NONE;
+        int rc = CFG_BACKUP_OK;
+        char pass[CFG_BACKUP_PASS_MAX + 1];
+        cfg_backup_meta_t meta;
+        cfg_backup_result_t res;
+
+        memset(pass, 0, sizeof(pass));
+        memset(&meta, 0, sizeof(meta));
+        meta.items = -1;
+        memset(&res, 0, sizeof(res));
+
+        tal_mutex_lock(s_bk_lock);
+        op = s_bk_req;
+        if (BK_OP_NONE != op) {
+            memcpy(pass, s_bk_pass, sizeof(pass));
+            memset(s_bk_pass, 0, sizeof(s_bk_pass)); /* 口令不在共享槽里多留一拍 */
+            s_bk_req = BK_OP_NONE;
+        }
+        tal_mutex_unlock(s_bk_lock);
+
+        if (BK_OP_QUERY == op) {
+            rc = cfg_backup_query(&meta);
+        } else if (BK_OP_BACKUP == op) {
+            rc = cfg_backup_create(pass, &res);
+            if (CFG_BACKUP_OK == rc) {
+                (void)cfg_backup_query(&meta); /* 备份后刷新状态行日期/条目数 */
+            }
+        } else if (BK_OP_RESTORE == op) {
+            rc = cfg_backup_restore(pass, &res);
+        }
+
+        if (BK_OP_NONE != op) {
+            tal_mutex_lock(s_bk_lock);
+            s_bk_rc = rc;
+            s_bk_res = res;
+            s_bk_meta = meta;
+            s_bk_done = op;
+            tal_mutex_unlock(s_bk_lock);
+            memset(pass, 0, sizeof(pass)); /* 用完清零：口令不留在工作线程栈上 */
+        }
+        tal_system_sleep(100);
+    }
+}
+
+/* 下单：op+口令交给工作线程；口令立即拷进请求槽，调用方缓冲自行清理 */
+static bool bk_start(int op, const char *pass)
+{
+    if (NULL == s_bk_lock || NULL == s_bk_thrd) {
+        msg_set("备份线程未就绪", UI_COL_ERR_TEXT);
+        return false;
+    }
+    if (s_bk_busy) {
+        return false; /* 上一单还没回来：防连点/重入 */
+    }
+    s_bk_busy = true;
+    tal_mutex_lock(s_bk_lock);
+    s_bk_req = op;
+    s_bk_pass[0] = '\0';
+    if (NULL != pass) {
+        snprintf(s_bk_pass, sizeof(s_bk_pass), "%s", pass);
+    }
+    tal_mutex_unlock(s_bk_lock);
+
+    if (BK_OP_QUERY == op) {
+        if (NULL != s_bk_card_lbl) {
+            lv_label_set_text(s_bk_card_lbl, "正在检查 TF 卡…");
+        }
+        if (NULL != s_bk_file_lbl) {
+            lv_label_set_text(s_bk_file_lbl, "正在读取备份信息…");
+        }
+    }
+    bk_buttons_refresh();
+    return true;
+}
+
+/* 恢复成功：给"立即重启"确认（配置写到 KV，运行中的模块不会热加载） */
+static void bk_reboot_cb(void *ud)
+{
+    (void)ud;
+    PR_NOTICE("cfg restore: reboot now");
+    tal_system_reset();
+}
+
+static void bk_ask_reboot(void)
+{
+    ui_ds_modal_cfg_t cfg = {0};
+
+    cfg.title = "恢复完成";
+    cfg.msg = "配置已恢复，重启后生效。";
+    cfg.ok_text = "立即重启";
+    cfg.ok_w = 88;
+    cfg.on_ok = bk_reboot_cb;
+    ui_ds_modal_open(s_sub_pg[SET_SUB_BACKUP], &cfg);
+}
+
+/* 结果处理（LVGL 线程，200ms 定时器内） */
+static void bk_handle_done(int op, int rc, const cfg_backup_result_t *res,
+                           const cfg_backup_meta_t *meta)
+{
+    bool on_page = (SET_SUB_BACKUP == s_sub_cur);
+    char buf[64];
+
+    if (BK_OP_QUERY == op) {
+        bk_apply_meta(meta, rc);
+        if (CFG_BACKUP_OK != rc && on_page) {
+            msg_set(bk_err_text(op, rc), UI_COL_ERR_TEXT);
+        }
+        return;
+    }
+    if (BK_OP_BACKUP == op) {
+        if (CFG_BACKUP_OK == rc) {
+            bk_apply_meta(meta, CFG_BACKUP_OK);
+            snprintf(buf, sizeof(buf), "已备份 %d 项", (NULL != res) ? res->items : 0);
+            if (on_page) {
+                msg_set(buf, UI_COL_OK);
+            }
+            PR_NOTICE("SET backup ok: %d item(s)", (NULL != res) ? res->items : 0);
+        } else {
+            bk_buttons_refresh();
+            if (on_page) {
+                msg_set(bk_err_text(op, rc), UI_COL_ERR_TEXT);
+            }
+            PR_ERR("SET backup failed: %d", rc);
+        }
+        return;
+    }
+    if (BK_OP_RESTORE == op) {
+        bk_buttons_refresh();
+        if (CFG_BACKUP_OK == rc) {
+            snprintf(buf, sizeof(buf), "已恢复 %d 项，重启后生效",
+                     (NULL != res) ? res->items : 0);
+            if (on_page) {
+                msg_set(buf, UI_COL_OK);
+                bk_ask_reboot();
+            }
+            PR_NOTICE("SET restore ok: %d item(s), %d changed",
+                      (NULL != res) ? res->items : 0, (NULL != res) ? res->changed : 0);
+        } else {
+            if (on_page) {
+                msg_set(bk_err_text(op, rc), UI_COL_ERR_TEXT);
+            }
+            PR_ERR("SET restore failed: %d", rc);
+        }
+    }
+}
+
+/* 200ms 轮询：工作线程完成才碰 UI（与 gateway 的 500ms 轮询同思路） */
+static void bk_poll_timer_cb(lv_timer_t *t)
+{
+    int op = BK_OP_NONE;
+    int rc = CFG_BACKUP_OK;
+    cfg_backup_result_t res;
+    cfg_backup_meta_t meta;
+
+    (void)t;
+    if (!s_bk_busy || NULL == s_bk_lock) {
+        return;
+    }
+    memset(&res, 0, sizeof(res));
+    memset(&meta, 0, sizeof(meta));
+    meta.items = -1;
+
+    tal_mutex_lock(s_bk_lock);
+    op = s_bk_done;
+    if (BK_OP_NONE != op) {
+        rc = s_bk_rc;
+        res = s_bk_res;
+        meta = s_bk_meta;
+        s_bk_done = BK_OP_NONE;
+    }
+    tal_mutex_unlock(s_bk_lock);
+
+    if (BK_OP_NONE == op) {
+        return; /* 还在算/还在读写卡 */
+    }
+    s_bk_busy = false;
+    bk_handle_done(op, rc, &res, &meta);
+    bk_buttons_refresh();
+}
+
+/* 进子页触发查询 */
+static void bk_page_open(void)
+{
+    (void)bk_start(BK_OP_QUERY, NULL);
+}
+
+/* ---------- 备份流程：口令两次 + 写卡 ---------- */
+
+static void bk_backup_pass2_cb(const char *text, void *ud)
+{
+    bool same = (NULL != text) && (0 == strcmp(text, s_bk_pass1));
+
+    (void)ud;
+    memset(s_bk_pass1, 0, sizeof(s_bk_pass1));
+    if (!same) {
+        msg_set("两次口令不一致，请重试", UI_COL_ERR_TEXT);
+        return;
+    }
+    if (bk_start(BK_OP_BACKUP, text)) {
+        msg_set("正在备份…", UI_COL_TEXT_MID);
+    }
+}
+
+/* 第二次输入被取消/页面切走：第一次输入的口令不能在静态区留着 */
+static void bk_pass_cancel_cb(void *ud)
+{
+    (void)ud;
+    memset(s_bk_pass1, 0, sizeof(s_bk_pass1));
+}
+
+static void bk_backup_pass1_cb(const char *text, void *ud)
+{
+    ui_ds_modal_cfg_t cfg = {0};
+
+    (void)ud;
+    if (NULL == text || strlen(text) < CFG_BACKUP_PASS_MIN) {
+        msg_set("口令至少 4 个字符", UI_COL_WARN);
+        return;
+    }
+    snprintf(s_bk_pass1, sizeof(s_bk_pass1), "%s", text);
+    cfg.title = "再次输入口令";
+    cfg.ok_text = "确定";
+    cfg.prompt_max = CFG_BACKUP_PASS_MAX;
+    cfg.prompt_password = true;
+    cfg.on_ok_text = bk_backup_pass2_cb;
+    cfg.on_cancel = bk_pass_cancel_cb;
+    ui_ds_modal_open(s_sub_pg[SET_SUB_BACKUP], &cfg);
+}
+
+static void bk_backup_clicked(void *ud)
+{
+    ui_ds_modal_cfg_t cfg = {0};
+
+    (void)ud;
+    if (!s_bk_card_ok) {
+        msg_set("未插 TF 卡", UI_COL_WARN);
+        return;
+    }
+    cfg.title = "设置备份口令";
+    cfg.ok_text = "下一步";
+    cfg.prompt_max = CFG_BACKUP_PASS_MAX;
+    cfg.prompt_password = true;
+    cfg.on_ok_text = bk_backup_pass1_cb;
+    ui_ds_modal_open(s_sub_pg[SET_SUB_BACKUP], &cfg);
+}
+
+/* ---------- 恢复流程：危险确认 + 口令 + 重启确认 ---------- */
+
+static void bk_restore_pass_cb(const char *text, void *ud)
+{
+    (void)ud;
+    if (NULL == text || strlen(text) < CFG_BACKUP_PASS_MIN) {
+        msg_set("口令至少 4 个字符", UI_COL_WARN);
+        return;
+    }
+    if (bk_start(BK_OP_RESTORE, text)) {
+        msg_set("正在恢复…", UI_COL_TEXT_MID);
+    }
+}
+
+static void bk_restore_confirm_cb(void *ud)
+{
+    ui_ds_modal_cfg_t cfg = {0};
+
+    (void)ud;
+    cfg.title = "输入备份口令";
+    cfg.ok_text = "恢复";
+    cfg.prompt_max = CFG_BACKUP_PASS_MAX;
+    cfg.prompt_password = true;
+    cfg.on_ok_text = bk_restore_pass_cb;
+    ui_ds_modal_open(s_sub_pg[SET_SUB_BACKUP], &cfg);
+}
+
+static void bk_restore_clicked(void *ud)
+{
+    ui_ds_modal_cfg_t cfg = {0};
+
+    (void)ud;
+    if (!s_bk_has_file) {
+        msg_set("卡上没有备份", UI_COL_WARN);
+        return;
+    }
+    cfg.title = "恢复配置？";
+    /* 两行各 ≤17 汉字（modal 正文只放两行）：第一行 ~206px、第二行 ~240px */
+    cfg.msg = "将覆盖本机 Wi-Fi、主机、密钥\n等配置，建议先备份当前配置。";
+    cfg.danger = true;
+    cfg.ok_text = "继续恢复";
+    cfg.ok_w = 88;
+    cfg.on_ok = bk_restore_confirm_cb;
+    ui_ds_modal_open(s_sub_pg[SET_SUB_BACKUP], &cfg);
+}
+
+/* 建线程与锁（ui_settings_create 调用一次；失败时按钮仍在，bk_start 会提示） */
+static void bk_init(void)
+{
+    THREAD_CFG_T thrd;
+
+    if (OPRT_OK != tal_mutex_create_init(&s_bk_lock)) {
+        s_bk_lock = NULL;
+        PR_ERR("SET backup: mutex create failed");
+        return;
+    }
+    memset(&thrd, 0, sizeof(thrd));
+    /* PBKDF2 + 两份 64KB 级缓冲 + cJSON：12KB 栈偏紧，给 16KB；PSRAM 栈 */
+    thrd.stackDepth = 16 * 1024;
+    thrd.priority = THREAD_PRIO_3;
+    thrd.thrdname = "cfg_bk";
+    thrd.psram_mode = 1;
+    if (OPRT_OK != tal_thread_create_and_start(&s_bk_thrd, NULL, NULL, bk_thread, NULL, &thrd)) {
+        s_bk_thrd = NULL;
+        PR_ERR("SET backup: thread create failed");
+        return;
+    }
+    PR_NOTICE("SET backup worker ready");
+}
+
 /* ---------- 对外接口 ---------- */
 
 lv_obj_t *ui_settings_create(lv_obj_t *page)
@@ -1293,12 +1737,15 @@ lv_obj_t *ui_settings_create(lv_obj_t *page)
     s_nav_row[3] = ui_ds_nav_row(card, "蓝牙", hub_nav_cb);
     lv_obj_set_user_data(s_nav_row[3], (void *)(intptr_t)SET_SUB_BT);
 
-    /* 第二组（2 行，y247..343，与第一组保持 14px 间距）：显示与声音/关于 */
-    card = card_new(s_hub, UI_PAD_PAGE, 247, SET_CARD_W, 2 * SET_NAV_H);
+    /* 第二组（3 行，y247..391，与第一组保持 14px 间距）：显示与声音/
+     * 备份与恢复/关于（r13：备份行插在关于之前） */
+    card = card_new(s_hub, UI_PAD_PAGE, 247, SET_CARD_W, 3 * SET_NAV_H);
     s_nav_row[4] = ui_ds_nav_row(card, "显示与声音", hub_nav_cb);
     lv_obj_set_user_data(s_nav_row[4], (void *)(intptr_t)SET_SUB_DISP);
-    s_nav_row[5] = ui_ds_nav_row(card, "关于", hub_nav_cb);
-    lv_obj_set_user_data(s_nav_row[5], (void *)(intptr_t)SET_SUB_ABOUT);
+    s_nav_row[5] = ui_ds_nav_row(card, "备份与恢复", hub_nav_cb);
+    lv_obj_set_user_data(s_nav_row[5], (void *)(intptr_t)SET_SUB_BACKUP);
+    s_nav_row[6] = ui_ds_nav_row(card, "关于", hub_nav_cb);
+    lv_obj_set_user_data(s_nav_row[6], (void *)(intptr_t)SET_SUB_ABOUT);
 
     /* 底部操作结果行（y391..411，屏幕 459..479；打开子页时挪到子页 body）。
      * r3b B1：默认隐藏（空文本），只有 msg_set 有话要说时才出现 */
@@ -1315,6 +1762,7 @@ lv_obj_t *ui_settings_create(lv_obj_t *page)
     sub_shell_new(SET_SUB_GW, page, "服务网关", sub_close, NULL, NULL);
     sub_shell_new(SET_SUB_DISP, page, "显示与声音", sub_close, NULL, NULL);
     sub_shell_new(SET_SUB_ABOUT, page, "关于", sub_close, NULL, NULL);
+    sub_shell_new(SET_SUB_BACKUP, page, "备份与恢复", sub_close, NULL, NULL);
     sub_shell_new(SET_SUB_AI_CFG, page, "AI 配置", ai_cfg_back_cb, NULL, NULL); /* r4a2：返回随来源 */
 
     /* r4a1：第 6 子页 = Wi-Fi 扫描列表（ui_wifi 提供，形态同 shell 页壳）；
@@ -1462,6 +1910,24 @@ lv_obj_t *ui_settings_create(lv_obj_t *page)
         lv_label_set_long_mode(s_mem_lbl, LV_LABEL_LONG_DOT);
     }
 
+    /* ---- r13 备份与恢复子页：两行状态 + 提示 + 备份/恢复两钮 ----
+     * 页面本身没有输入框（口令在 prompt 弹窗里输，弹窗自带键盘避让），
+     * 所以不登记 s_kbd_anchor/s_kbd_hide。 */
+    {
+        lv_obj_t *body = s_sub_body[SET_SUB_BACKUP];
+
+        s_bk_card_lbl = line_new(body, "正在检查 TF 卡…", UI_COL_TEXT_HI);
+        s_bk_file_lbl = line_new(body, "正在读取备份信息…", UI_COL_TEXT_MID);
+        line_new(body, "备份文件加密保存，忘记口令无法恢复", UI_COL_TEXT_LO);
+
+        row = btn_row_new(body);
+        s_bk_backup_btn = ui_ds_btn_at(row, 0, 0, 144, "备份到 TF 卡", UI_DS_BTN_PRIMARY,
+                                       bk_backup_clicked);
+        s_bk_restore_btn = ui_ds_btn_at(row, 152, 0, 144, "从 TF 卡恢复", UI_DS_BTN_DANGER,
+                                        bk_restore_clicked);
+        bk_buttons_refresh(); /* 初始两钮禁用，等查询结果 */
+    }
+
     /* ---- r4a2 AI 配置子页：密钥/服务地址/模型 + 指纹行 + 清空对话/保存 ---- */
     {
         lv_obj_t *body = s_sub_body[SET_SUB_AI_CFG];
@@ -1508,6 +1974,8 @@ lv_obj_t *ui_settings_create(lv_obj_t *page)
     hub_refresh();
     lv_timer_create(status_timer_cb, 500, NULL);
     lv_timer_create(kbd_hide_timer_cb, 100, NULL); /* C4：键盘收起回弹检测 */
+    bk_init(); /* r13：备份工作线程（常驻，UI 用 200ms 定时器取结果） */
+    lv_timer_create(bk_poll_timer_cb, 200, NULL);
 
     PR_NOTICE("SET page ready: hub + %d sub pages", SET_SUB_N);
 
