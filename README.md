@@ -58,6 +58,9 @@ v0.13 板子变成**纯客户端出站**的终端：连一台阿里云 ECS 网�
 
 ## 构建与烧录
 
+> **固件说明**：本仓库已不含任何固件二进制（`firmware/` 目录及 `tools/tree.json` 已从全部 git 历史移除，且不再入库）。
+> 固件请按下方步骤自行编译，或到 [Releases](https://github.com/01luyicheng/t5-board-port/releases) 页面下载。
+
 ```bash
 cd src/TuyaOpen && source ./export.sh
 cd apps/t5_terminal && tos.py build
