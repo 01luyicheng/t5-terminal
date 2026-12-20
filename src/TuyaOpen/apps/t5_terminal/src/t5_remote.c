@@ -51,6 +51,7 @@
 #include "tdl_display_manage.h"
 
 #include "ui_app.h"
+#include "key_app.h"
 
 #include "t5_remote.h"
 
@@ -639,6 +640,35 @@ static void cmd_t5_tap(int argc, char *argv[])
 }
 
 /***********************************************************
+***********************cmd: t5_keypub************************
+* 把设备 SSH 公钥那一行（"ecdsa-sha2-nistp256 <base64> t5@board"）
+* 原样打到命令串口，供 PC 端追加到服务器 authorized_keys。
+* 公钥不是秘密；私钥永远不出板子。
+***********************************************************/
+
+static void cmd_t5_keypub(int argc, char *argv[])
+{
+    (void)argc;
+    (void)argv;
+
+    const char *line;
+
+    if (!key_app_ready()) {
+        t5_out_str("not ready\r\n");
+        return;
+    }
+
+    line = key_app_pubkey_line();
+    if (NULL == line) {
+        t5_out_str("not ready\r\n");
+        return;
+    }
+
+    t5_out_str(line);
+    t5_out_str("\r\n");
+}
+
+/***********************************************************
 *********************cmd table / init***********************
 ***********************************************************/
 
@@ -677,6 +707,11 @@ static const cli_cmd_t s_t5_cmds[] = {
         .name = "t5_tree",
         .help = "t5_tree [max_depth]: dump widget tree with coords",
         .func = cmd_t5_tree,
+    },
+    {
+        .name = "t5_keypub",
+        .help = "t5_keypub: print device SSH public key line",
+        .func = cmd_t5_keypub,
     },
 };
 
