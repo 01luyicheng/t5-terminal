@@ -119,14 +119,23 @@ static bool __kv_str(const char *key, char *out, size_t out_len)
     return true;
 }
 
+/* 工作线程栈水位（word），同 ui_app.c/soak_app.c 既有做法 */
+extern unsigned int uxTaskGetStackHighWaterMark(void *xTask);
+
 static int __cfg_load(LLM_CFG_T *c)
 {
+    int rt;
+    size_t key_len = 0;
+
     memset(c, 0, sizeof(*c));
     (void)__kv_str(LLM_KV_HOST, c->host, sizeof(c->host));
     (void)__kv_str(LLM_KV_MODEL, c->model, sizeof(c->model));
     /* key 属凭据：走 cfg_store（server/模型名仍是普通设置，留在 __kv_str） */
     c->key[0] = '\0';
-    (void)cfg_store_get_cred(LLM_KV_KEY, c->key, sizeof(c->key), NULL);
+    rt = cfg_store_get_cred(LLM_KV_KEY, c->key, sizeof(c->key), &key_len);
+    /* 诊断：只打返回码/长度/有无，绝不打 key/host/model 的值明文 */
+    PR_DEBUG("llm cfg: key rt=%d key_len=%u host=%c model=%c", rt, (unsigned)key_len,
+             ('\0' != c->host[0]) ? 'y' : 'n', ('\0' != c->model[0]) ? 'y' : 'n');
 
     if ('\0' == c->host[0]) {
         snprintf(c->host, sizeof(c->host), "https://api.openai.com");
@@ -135,7 +144,9 @@ static int __cfg_load(LLM_CFG_T *c)
         snprintf(c->model, sizeof(c->model), "gpt-4o-mini");
     }
 
-    return ('\0' != c->key[0]) ? 0 : -1;
+    /* 返回码区分"确实没配置"（-1，KV 里无此 key）与"KV 读取失败"（-2）：
+     * 读取失败按 KV 故障提示，不再误报"请先填写 API Key"误导用户 */
+    return ('\0' != c->key[0]) ? 0 : ((CFG_STORE_ERR_NOT_FOUND == rt) ? -1 : -2);
 }
 
 int llm_load_cfg(char *key, size_t key_len, char *host, size_t host_len, char *model,
@@ -275,10 +286,12 @@ static bool __ep_parse(const char *cfg, LLM_EP_T *ep)
  * t5_http 承担；本层只保留 SSE 流式的 chunked 状态机与 HTTP 头解析的调用包装。 */
 
 /* 读响应头：状态码 / chunked（底层字节流走 t5_http_recv）。成功 true，失败 false。
- * 头超长（t5_http 返回 -4）沿用旧行为按"读取响应头失败"处理。 */
+ * 头缓冲：openrouter（Cloudflare）HTTP/1.1 响应头实测约 1.3~1.5KB
+ * （set-cookie / Access-Control-Expose-Headers / Permissions-Policy 都是大头），
+ * 旧值 1280 装不下，曾以"读取响应头失败"误报，扩到 2048。 */
 static bool __read_headers(LLM_CONN_T *c, int *status, uint32_t deadline)
 {
-    char hdr[1280];
+    char hdr[2048];
     int hn = 0;
     t5_http_conn_t *hc = &c->hc;
 
@@ -286,9 +299,13 @@ static bool __read_headers(LLM_CONN_T *c, int *status, uint32_t deadline)
         int r = t5_http_recv(hc, hdr + hn, 1, deadline);
 
         if (r < 0) {
+            /* 诊断：-1 链路错误 / -2 取消 / -3 超时，不打任何响应内容 */
+            PR_ERR("llm hdr: recv rt=%d stack_wm=%u", r,
+                   (unsigned)uxTaskGetStackHighWaterMark(NULL));
             return false;
         }
         if (0 == r) {
+            PR_ERR("llm hdr: recv eof (conn closed by peer)");
             return false;
         }
         hn++;
@@ -296,6 +313,7 @@ static bool __read_headers(LLM_CONN_T *c, int *status, uint32_t deadline)
             break;
         }
         if (hn >= (int)sizeof(hdr) - 1) {
+            PR_ERR("llm hdr: header too long (>=%d)", (int)sizeof(hdr) - 1);
             return false;
         }
     }
@@ -624,10 +642,21 @@ static void __job_run(void)
     c.hc.fd = -1;
     s_truncated = false;
 
-    if (0 != __cfg_load(&cfg)) {
-        __set_error("请先在设置页填写 API Key");
-        s_state = LLM_ERROR;
-        return;
+    {
+        int cfg_rt = __cfg_load(&cfg);
+
+        if (0 != cfg_rt) {
+            /* 诊断：8KB 工作线程栈水位（word），排查栈是否吃紧 */
+            PR_ERR("llm job: cfg load failed rt=%d stack_wm=%u", cfg_rt,
+                   (unsigned)uxTaskGetStackHighWaterMark(NULL));
+            if (-1 == cfg_rt) {
+                __set_error("请先在设置页填写 API Key");
+            } else {
+                __set_error("配置读取失败（KV），请重启设备再试");
+            }
+            s_state = LLM_ERROR;
+            return;
+        }
     }
     if (!__ep_parse(cfg.host, &ep)) {
         __set_error("服务地址格式不正确");
@@ -902,6 +931,7 @@ int llm_send(const char *text)
         return OPRT_COM_ERROR;
     }
     if (!llm_has_key()) {
+        PR_WARN("llm send: no key on caller thread");
         __set_error("请先在设置页填写 API Key");
         s_state = LLM_ERROR;
         return OPRT_COM_ERROR;

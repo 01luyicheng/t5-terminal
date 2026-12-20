@@ -94,6 +94,9 @@ static int __raw_get(const char *key, uint8_t **val, size_t *len)
     *len = 0;
     rt = tal_kv_get(key, val, len);
     if (OPRT_OK != rt || NULL == *val || 0 == *len) {
+        /* 诊断：只打返回码/长度/空指针标志，绝不打值明文 */
+        PR_WARN("cfg_store raw_get %s: rt=%d len=%u val_null=%d", key, rt, (unsigned)*len,
+                (NULL == *val) ? 1 : 0);
         if (NULL != *val) {
             tal_kv_free(*val);
             *val = NULL;
@@ -137,6 +140,8 @@ int cfg_store_get_cred(const char *key, void *buf, size_t cap, size_t *out_len)
     size_t len = 0;
     int rt;
 
+    /* 诊断：入口只打 key 名与容量，不打值 */
+    PR_DEBUG("cfg_store get: key=%s cap=%u", key, (unsigned)cap);
     if (NULL != out_len) {
         *out_len = 0;
     }
