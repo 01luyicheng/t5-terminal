@@ -1108,6 +1108,16 @@ static void list_del_event_cb(lv_event_t *e)
     }
 }
 
+/* 行内"编辑"钮（r11）：回调通道与"删"一致（item 指针本体，禁 index） */
+static void list_edit_event_cb(lv_event_t *e)
+{
+    ds_list_slot_t *slot = (ds_list_slot_t *)lv_event_get_user_data(e);
+
+    if (NULL != slot && NULL != slot->ls && NULL != slot->ls->cfg.on_edit) {
+        slot->ls->cfg.on_edit(&slot->it);
+    }
+}
+
 /** 行构建：CARD 底 + 按下态 PRESSED + flex 行（主文本 DOT | 右副文本 | 删钮） */
 static lv_obj_t *list_row_build(struct ui_ds_list *ls, int i)
 {
@@ -1148,6 +1158,33 @@ static lv_obj_t *list_row_build(struct ui_ds_list *ls, int i)
         lv_obj_set_style_text_color(rl, lv_color_hex(UI_COL_TEXT_MID), 0);
         lv_obj_remove_flag(rl, LV_OBJ_FLAG_CLICKABLE);
         (void)ui_ds_text_ok(it->right);
+    }
+
+    if (NULL != ls->cfg.on_edit) {
+        /* 40x26 视觉（与行内"删"同尺寸，既有批准口径），热区上下各扩 7px；
+         * 描边灰（GHOST 语义：透明底 BORDER 描边 MID 字），排在"删"左边。
+         * 子对象命中天然隔离：点编辑钮不会同时触发行 CLICKED */
+        lv_obj_t *edit = lv_button_create(row);
+
+        lv_obj_set_size(edit, 40, 26);
+        lv_obj_set_ext_click_area(edit, 7);
+        lv_obj_set_style_bg_opa(edit, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_bg_opa(edit, LV_OPA_COVER, LV_STATE_PRESSED);
+        lv_obj_set_style_bg_color(edit, lv_color_hex(UI_COL_PRESSED), LV_STATE_PRESSED);
+        lv_obj_set_style_radius(edit, UI_RADIUS, 0);
+        lv_obj_set_style_border_color(edit, lv_color_hex(UI_COL_BORDER), 0);
+        lv_obj_set_style_border_width(edit, 1, 0);
+        lv_obj_set_style_shadow_width(edit, 0, 0);
+        lv_obj_set_style_pad_all(edit, 0, 0);
+        {
+            lv_obj_t *el = lv_label_create(edit);
+
+            lv_label_set_text(el, "编辑");
+            lv_obj_set_style_text_font(el, &lv_font_cjk_16, 0);
+            lv_obj_set_style_text_color(el, lv_color_hex(UI_COL_TEXT_MID), 0);
+            lv_obj_center(el);
+        }
+        lv_obj_add_event_cb(edit, list_edit_event_cb, LV_EVENT_CLICKED, &ls->slots[i]);
     }
 
     if (it->danger_del) {

@@ -140,8 +140,6 @@ int cfg_store_get_cred(const char *key, void *buf, size_t cap, size_t *out_len)
     size_t len = 0;
     int rt;
 
-    /* 诊断：入口只打 key 名与容量，不打值 */
-    PR_DEBUG("cfg_store get: key=%s cap=%u", key, (unsigned)cap);
     if (NULL != out_len) {
         *out_len = 0;
     }

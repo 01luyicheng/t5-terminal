@@ -219,6 +219,11 @@ typedef struct {
     const char *head_text;  /* 可选副头行（路径/容量），NULL=无 */
     void (*on_click)(const ui_ds_list_item_t *it); /* 点行 */
     void (*on_del)(const ui_ds_list_item_t *it);   /* 点行内"删" */
+    /* 行内"编辑"钮（r11 增量，与 on_del 同签名）：非 NULL 时每行右侧画一个
+     * 描边灰小钮（40x26，与行内"删"同尺寸同位规则），点击把该行 item 传给
+     * on_edit；与 on_del 并存时"编辑"排在"删"左边。两个回调都空 = 行为与
+     * 旧版完全一致。 */
+    void (*on_edit)(const ui_ds_list_item_t *it);
 } ui_ds_list_cfg_t;
 
 typedef struct ui_ds_list ui_ds_list_t;
