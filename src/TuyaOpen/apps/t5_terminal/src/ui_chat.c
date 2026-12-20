@@ -402,6 +402,7 @@ void ui_chat_clear(void)
     s_log_n = 0;
     s_streaming_shown = false;
     s_stream_lbl = NULL;
-    llm_clear_context();
+    /* 只清会话历史（多轮上下文），配置/指纹不动 */
+    llm_clear_history();
     status_set("已清空（上下文已重置）", UI_DS_ST_OK);
 }

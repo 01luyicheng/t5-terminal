@@ -795,7 +795,9 @@ static void ai_pin_reset_cb(lv_event_t *e)
 }
 
 /* 清空对话执行体：confirm_show 确认后走到这里。
- * r4a3：删掉多余的 llm_clear_context()——ui_chat_clear() 内部已会调它 */
+ * r4a3：删掉多余的 llm_clear_context()——ui_chat_clear() 内部已会调它。
+ * 现在 ui_chat_clear() 调的是 llm_clear_history()（清多轮上下文，不动配置），
+ * 语义没变，这里保持只转调。 */
 static void ai_clear_apply(void)
 {
     ui_chat_clear();

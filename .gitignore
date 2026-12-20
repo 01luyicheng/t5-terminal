@@ -5,6 +5,8 @@ src/TuyaOpen/apps/*
 !src/TuyaOpen/apps/t5_terminal/
 src/TuyaOpen/apps/t5_terminal/*
 !src/TuyaOpen/apps/t5_terminal/src/
+# 应用自己的开发机测试（不依赖 SDK 的纯逻辑），要跟着源码走
+!src/TuyaOpen/apps/t5_terminal/test/
 !src/TuyaOpen/apps/t5_terminal/CMakeLists.txt
 !src/TuyaOpen/apps/t5_terminal/app_default.config
 # 应用的编译产物（149M .build + 1.2G dist）绝不入库

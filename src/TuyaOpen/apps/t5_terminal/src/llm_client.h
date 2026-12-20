@@ -19,8 +19,17 @@
 extern "C" {
 #endif
 
-#define LLM_TEXT_MAX  220 /* 单条用户输入上限 */
-#define LLM_REPLY_MAX 1024
+/* ---------- 会话内多轮上下文（OpenAI 兼容 messages 数组） ----------
+ * 上限与规则统一在 llm_ctx.h（纯逻辑，开发机可单测）：
+ * - LLM_HIST_MAX_MSGS   历史最多 8 条 user/assistant（不含 system）
+ * - LLM_HIST_MAX_CHARS  历史总字符（UTF-8 字节）≤ 2400
+ * - LLM_HIST_MSG_MAX    单条历史消息上限（与 LLM_TEXT_MAX 同口径）
+ * - LLM_BODY_BUF_MAX    请求体缓冲硬上限（拼超即报错，绝不截断后发）
+ * 裁剪从最旧开始丢，保证首条永远是 user；当前本轮 user 不参与裁剪。 */
+#include "llm_ctx.h"
+
+#define LLM_TEXT_MAX  LLM_USER_INPUT_MAX /* 单条用户输入上限（见 llm_ctx.h） */
+#define LLM_REPLY_MAX LLM_HIST_MSG_MAX   /* 回复上限 = 单条历史消息上限 */
 #define LLM_KEY_MAX   160
 #define LLM_HOST_MAX  100
 #define LLM_MODEL_MAX 48
@@ -65,8 +74,11 @@ void llm_ack(void);
 /* 取消当前请求（最长 3 s 内生效，受 recv 超时限制） */
 void llm_cancel(void);
 
-/* 清空上下文（保留配置） */
-void llm_clear_context(void);
+/* 清空上下文历史（保留配置）：界面"清空对话"调用 */
+void llm_clear_history(void);
+
+/* 兼容旧名：语义等同 llm_clear_history（清历史，不动配置） */
+#define llm_clear_context llm_clear_history
 
 /* 已固定的证书指纹（短格式，无则返回空串） */
 const char *llm_pin_text(void);

@@ -26,8 +26,8 @@
 #define LLM_ERR_MAX    96
 #define LLM_NOTE_MAX   88
 
-#define LLM_HIST_TURNS 3
-#define LLM_TURN_MAX   220
+/* 上下文/历史口径统一在 llm_client.h（LLM_HIST_MAX_MSGS / LLM_HIST_MAX_CHARS /
+ * LLM_HIST_MSG_MAX / LLM_BODY_BUF_MAX），避免"缓冲按最乐观估计"的老问题 */
 
 #define LLM_CONNECT_TIMEOUT_MS 12000
 #define LLM_READ_TIMEOUT_MS    8000
@@ -71,9 +71,12 @@ static volatile bool s_abort = false;
 
 static char s_job_text[LLM_TEXT_MAX + 1];
 
-/* 上下文：user/assistant 交替，最多 LLM_HIST_TURNS 轮 */
-static char s_hist[LLM_HIST_TURNS * 2][LLM_TURN_MAX + 1];
-static uint8_t s_hist_n = 0;
+/* 上下文历史：user/assistant 交替，最多 LLM_HIST_MAX_MSGS 条，总字符 ≤
+ * LLM_HIST_MAX_CHARS（UTF-8 字节）。裁剪与 messages 拼接是 llm_ctx.c 里的
+ * 纯函数（开发机可单测，test/）；本文件只持有它、加锁、做 I/O。
+ * 规则摘要：从最旧丢；丢了之后首条若成 assistant 就再丢一条，保证首条是 user；
+ * 当前本轮 user 不参与裁剪（llm_build_body 单独拼在末尾）。 */
+static llm_ctx_t s_ctx;
 
 /* TLS/TOFU 运行环境（熵源/哑 CA/指纹状态）已收敛到 t5_http（阶段2-A），本模块
  * 不再自持 mbedtls 上下文。指纹显示走 t5_http_tofu_pinned_text。 */
@@ -424,32 +427,6 @@ static int __body_read(LLM_CONN_T *c, char *buf, int len, uint32_t deadline)
 
 /* ---------- JSON / SSE ---------- */
 
-static void __json_escape(char *dst, size_t dst_len, const char *src)
-{
-    size_t o = 0;
-
-    while (NULL != src && '\0' != *src && o + 2 < dst_len) {
-        char ch = *src++;
-
-        if ('"' == ch || '\\' == ch) {
-            dst[o++] = '\\';
-            dst[o++] = ch;
-        } else if ('\n' == ch) {
-            dst[o++] = '\\';
-            dst[o++] = 'n';
-        } else if ('\r' == ch) {
-            dst[o++] = '\\';
-            dst[o++] = 'r';
-        } else if ('\t' == ch) {
-            dst[o++] = '\\';
-            dst[o++] = 't';
-        } else {
-            dst[o++] = ch;
-        }
-    }
-    dst[o] = '\0';
-}
-
 /* 把增量追加到流式回复；满后截断并在错误位提示 */
 static bool s_truncated = false;
 
@@ -547,79 +524,194 @@ static int __sse_line(const char *line)
 
 /* ---------- 历史 ---------- */
 
-static void __hist_push(const char *user, const char *assistant)
+/* 一轮成功对话后成对入历史（user + 完整回复）。半截回复/出错/被取消不进历史：
+ * 调用点用 llm_ctx_commit_ok 判定（见 __cleanup 之后）。 */
+static void __hist_push_turn(const char *user, const char *assistant)
 {
     if (NULL == s_lock) {
         return;
     }
     tal_mutex_lock(s_lock);
-    if (s_hist_n >= LLM_HIST_TURNS * 2) {
-        memmove(&s_hist[0][0], &s_hist[2][0], (LLM_HIST_TURNS * 2 - 2) * sizeof(s_hist[0]));
-        s_hist_n = LLM_HIST_TURNS * 2 - 2;
-    }
-    snprintf(s_hist[s_hist_n], sizeof(s_hist[0]), "%s", user);
-    s_hist_n++;
-    snprintf(s_hist[s_hist_n], sizeof(s_hist[0]), "%s", assistant);
-    s_hist_n++;
+    (void)llm_ctx_push_turn(&s_ctx, user, assistant);
     tal_mutex_unlock(s_lock);
 }
 
-void llm_clear_context(void)
+void llm_clear_history(void)
 {
     if (NULL == s_lock) {
-        s_hist_n = 0;
+        llm_ctx_init(&s_ctx);
         return;
     }
     tal_mutex_lock(s_lock);
-    s_hist_n = 0;
+    llm_ctx_init(&s_ctx);
     tal_mutex_unlock(s_lock);
+}
+
+/* 服务端 400/413（上下文过长）时丢最旧的一半历史后重试一次。返回 true 表示
+ * 确实丢了东西、值得重试；false 表示历史已空（再试也没意义）。 */
+static bool __hist_drop_half(void)
+{
+    bool any = false;
+
+    if (NULL == s_lock) {
+        return false;
+    }
+    tal_mutex_lock(s_lock);
+    any = llm_ctx_drop_half(&s_ctx);
+    tal_mutex_unlock(s_lock);
+
+    return any;
 }
 
 /* ---------- 一次请求 ---------- */
 
+/* 拼请求体：system 提示词在最前 + 历史 + 本轮 user。规则全在 llm_ctx.c 的纯函数
+ * 里（开发机可单测）；这里持锁调用，避免和 UI 线程的清空/入栈打架。
+ * 注意不要在栈上拷一份 llm_ctx_t 快照——它约 8KB，工作线程栈也只有 8KB。
+ * 返回 >0 为长度；<0 表示装不下（调用方按"内容过长"报错，绝不截断后发）。 */
 static int __build_body(const LLM_CFG_T *cfg, const char *user, char *body, size_t cap)
 {
-    size_t o = 0;
-    int i = 0;
-    char esc[LLM_TEXT_MAX * 2 + 4];
-    uint8_t n = 0;
-
-    __json_escape(esc, sizeof(esc), user);
-
-    o += (size_t)snprintf(body + o, cap - o, "{\"model\":\"");
-    o += (size_t)snprintf(body + o, cap - o, "%s", cfg->model);
-    o += (size_t)snprintf(body + o, cap - o,
-                          "\",\"stream\":true,\"messages\":[{\"role\":\"system\",\"content\":"
-                          "\"You are a concise assistant. Reply in the user's language.\"}");
+    int n = 0;
 
     if (NULL != s_lock) {
         tal_mutex_lock(s_lock);
     }
-    n = s_hist_n;
-    for (i = 0; i + 1 < (int)n && o + LLM_TURN_MAX * 2 + 64 < cap; i += 2) {
-        char esu[LLM_TURN_MAX * 2 + 4];
-        char esa[LLM_TURN_MAX * 2 + 4];
-
-        __json_escape(esu, sizeof(esu), s_hist[i]);
-        __json_escape(esa, sizeof(esa), s_hist[i + 1]);
-        o += (size_t)snprintf(body + o, cap - o,
-                              ",{\"role\":\"user\",\"content\":\"%s\"},"
-                              "{\"role\":\"assistant\",\"content\":\"%s\"}",
-                              esu, esa);
-    }
+    n = llm_build_body(cfg->model, &s_ctx, user, body, cap);
     if (NULL != s_lock) {
         tal_mutex_unlock(s_lock);
     }
 
-    o += (size_t)snprintf(body + o, cap - o, ",{\"role\":\"user\",\"content\":\"%s\"}]}", esc);
-
-    return (int)o;
+    return n;
 }
 
 /* 发送全部：底层走 t5_http_send（含 s_abort 取消与发送超时）。成功 true */
 static bool __send_all(LLM_CONN_T *c, const char *buf, int len, uint32_t deadline)
 {
     return (0 == t5_http_send(&c->hc, buf, (size_t)len, deadline));
+}
+
+/* 一次"连接 → 发请求 → 读响应头"。成功（HTTP 200）返回 true，连接保持打开供
+ * 调用方读 SSE 流；失败返回 false 并关闭连接，*status 回填服务端状态码（0 表示
+ * 没拿到），err 回填人话文案。拆出来是为了 400/413 时能在重开连接后重试。 */
+static bool __request_once(const LLM_CFG_T *cfg, const LLM_EP_T *ep, LLM_CONN_T *c,
+                           const char *body, int blen, int *status, char *err, size_t err_len)
+{
+    char hdr[512];
+    uint32_t deadline = 0;
+
+    *status = 0;
+    err[0] = '\0';
+    memset(c, 0, sizeof(*c));
+    c->hc.fd = -1;
+
+    /* 阶段2-A：连接 + TLS 握手 + TOFU 全部收敛到 t5_http（取消钩子挂 s_abort） */
+    {
+        t5_http_open_cfg_t open_cfg;
+        char oerr[64];
+
+        oerr[0] = '\0';
+        memset(&open_cfg, 0, sizeof(open_cfg));
+        open_cfg.tls = ep->tls;
+        open_cfg.host = ep->host;
+        open_cfg.port = ep->port;
+        open_cfg.pin_kv_key = LLM_KV_PIN;
+        open_cfg.connect_deadline = __now_ms() + T5_HTTP_CONNECT_TIMEOUT_MS;
+        open_cfg.abort = &s_abort; /* 握手期即可被 llm_cancel 取消 */
+        open_cfg.log_tag = "llm";
+        if (0 != t5_http_open(&c->hc, &open_cfg, oerr, sizeof(oerr))) {
+            bool mm = false;
+
+            (void)t5_http_tofu_snapshot(LLM_KV_PIN, NULL, 0, &mm);
+            if (mm) {
+                snprintf(err, err_len, "%s", "证书指纹与已记录不一致，已拒绝（换服务端请在设置页重置指纹）");
+            } else if ('\0' != oerr[0] && 0 == strncmp(oerr, "连接", 2)) {
+                snprintf(err, err_len, "%s", "域名解析失败（检查 Wi-Fi）");
+            } else {
+                snprintf(err, err_len, "%s", oerr[0] ? oerr : "TLS 握手失败");
+            }
+            return false;
+        }
+    }
+
+    /* 发送 + 读头共用一个截止时刻（连接已在 t5_http_open 内按 connect_deadline
+     * 完成，这里给发送/读头留出读者超时窗口） */
+    {
+        char host_hdr[110];
+
+        deadline = __now_ms() + T5_HTTP_TOTAL_TIMEOUT_MS;
+        if ((ep->tls && 443 == ep->port) || (!ep->tls && 80 == ep->port)) {
+            snprintf(host_hdr, sizeof(host_hdr), "%s", ep->host);
+        } else {
+            snprintf(host_hdr, sizeof(host_hdr), "%s:%u", ep->host, (unsigned)ep->port);
+        }
+
+        snprintf(hdr, sizeof(hdr),
+                 "POST %s HTTP/1.1\r\nHost: %s\r\nAuthorization: Bearer %s\r\n"
+                 "Content-Type: application/json\r\nAccept: text/event-stream\r\n"
+                 "Content-Length: %d\r\nConnection: close\r\n\r\n",
+                 ep->path, host_hdr, cfg->key, blen);
+
+        if (!__send_all(c, hdr, (int)strlen(hdr), deadline) ||
+            !__send_all(c, body, blen, deadline)) {
+            snprintf(err, err_len, "%s", "发送请求失败");
+            goto __fail;
+        }
+    }
+
+    if (!__read_headers(c, status, deadline)) {
+        *status = 0;
+        snprintf(err, err_len, "%s", "读取响应头失败");
+        goto __fail;
+    }
+
+    if (200 == *status) {
+        return true;
+    }
+
+    /* 非 200：读一小段错误体，尽量给出人话 */
+    {
+        char ebody[200];
+        int en = 0;
+        uint32_t edeadline = __now_ms() + 5000;
+
+        while (en < (int)sizeof(ebody) - 1) {
+            int r = __body_read(c, ebody + en, 1, edeadline);
+
+            if (r <= 0) {
+                break;
+            }
+            en++;
+        }
+        if (en > 0) {
+            cJSON *root = NULL;
+            cJSON *m = NULL;
+
+            ebody[en] = '\0';
+            root = cJSON_Parse(ebody);
+            if (NULL != root) {
+                cJSON *errobj = cJSON_GetObjectItem(root, "error");
+
+                m = cJSON_GetObjectItem((NULL != errobj) ? errobj : root, "message");
+            }
+            if (NULL != m && cJSON_IsString(m)) {
+                snprintf(err, err_len, "HTTP %d: %.60s", *status, m->valuestring);
+            } else {
+                snprintf(err, err_len, "HTTP %d，请检查 Key 与服务地址", *status);
+            }
+            cJSON_Delete(root);
+        } else if (400 == *status || 413 == *status) {
+            /* 400/413 最常见的成因是上下文/请求过长：别提示用户去查 Key */
+            snprintf(err, err_len, "HTTP %d，请求被拒（上下文或内容过长）", *status);
+        } else {
+            snprintf(err, err_len, "%s", "HTTP 请求被拒绝（检查 Key）");
+        }
+    }
+
+__fail:
+    t5_http_close(&c->hc);
+    c->hc.fd = -1;
+
+    return false;
 }
 
 static void __job_run(void)
@@ -629,14 +721,14 @@ static void __job_run(void)
     LLM_CONN_T c;
     LLM_STATE_E final_state = LLM_ERROR;
     char *body = NULL;
-    char hdr[512];
     int status = 0;
-    uint32_t deadline = 0;
     uint32_t total_deadline = 0;
     char line[600];
     int ln = 0;
     bool done = false;
     bool body_ok = false;
+    bool complete = false; /* 是否完整收尾（[DONE] 或干净 EOF）；半截不入历史 */
+    int attempt = 0;
 
     memset(&c, 0, sizeof(c));
     c.hc.fd = -1;
@@ -664,120 +756,38 @@ static void __job_run(void)
         return;
     }
 
-    /* 请求体走 PSRAM：约 3 KB，不占内部堆 */
-    body = (char *)tal_psram_malloc(4096);
+    /* 请求体走 PSRAM：LLM_BODY_BUF_MAX 按"历史上限 + 单条上限 + JSON 开销"算足
+     * （见 llm_ctx.h），装得下整段历史，不再按最乐观估计 */
+    body = (char *)tal_psram_malloc(LLM_BODY_BUF_MAX);
     if (NULL == body) {
         __set_error("内存不足");
         s_state = LLM_ERROR;
         return;
     }
 
-    /* 阶段2-A：连接 + TLS 握手 + TOFU 全部收敛到 t5_http（取消钩子挂 s_abort） */
-    {
-        t5_http_open_cfg_t open_cfg;
-        char oerr[64];
-
-        oerr[0] = '\0';
-        memset(&open_cfg, 0, sizeof(open_cfg));
-        open_cfg.tls = ep.tls;
-        open_cfg.host = ep.host;
-        open_cfg.port = ep.port;
-        open_cfg.pin_kv_key = LLM_KV_PIN;
-        open_cfg.connect_deadline = __now_ms() + T5_HTTP_CONNECT_TIMEOUT_MS;
-        open_cfg.abort = &s_abort; /* 握手期即可被 llm_cancel 取消 */
-        open_cfg.log_tag = "llm";
-        if (0 != t5_http_open(&c.hc, &open_cfg, oerr, sizeof(oerr))) {
-            bool mm = false;
-
-            (void)t5_http_tofu_snapshot(LLM_KV_PIN, NULL, 0, &mm);
-            if (mm) {
-                __set_error("证书指纹与已记录不一致，已拒绝（换服务端请在设置页重置指纹）");
-            } else if ('\0' != oerr[0] && 0 == strncmp(oerr, "连接", 2)) {
-                __set_error("域名解析失败（检查 Wi-Fi）");
-            } else {
-                __set_error(oerr[0] ? oerr : "TLS 握手失败");
-            }
-            goto __cleanup;
-        }
-    }
-
-    /* 发请求 */
-    {
-        int blen = __build_body(&cfg, s_job_text, body, 4096);
-        char host_hdr[110];
+    /* 发送：HTTP 400/413（上下文过长被服务端拒）时丢最旧一半历史重试一次。
+     * 拿不到状态码（连接/读头失败）时只依赖本地硬上限，不重试。 */
+    for (attempt = 0; attempt < 2; attempt++) {
+        int blen = __build_body(&cfg, s_job_text, body, LLM_BODY_BUF_MAX);
+        char rerr[LLM_ERR_MAX + 1];
 
         if (blen <= 0) {
-            __set_error("请求内容过长");
+            /* 硬上限：拼出来装不下就报错，绝不 snprintf 截断后发出去
+             * （截断的 JSON 是坏请求，服务端只会回 400） */
+            __set_error("内容过长（上下文超上限）");
             goto __cleanup;
         }
-        /* 发送 + 读头共用一个截止时刻（连接已在 t5_http_open 内按 connect_deadline
-         * 完成，这里给发送/读头留出读者超时窗口） */
-        deadline = __now_ms() + T5_HTTP_TOTAL_TIMEOUT_MS;
-        if ((ep.tls && 443 == ep.port) || (!ep.tls && 80 == ep.port)) {
-            snprintf(host_hdr, sizeof(host_hdr), "%s", ep.host);
-        } else {
-            snprintf(host_hdr, sizeof(host_hdr), "%s:%u", ep.host, (unsigned)ep.port);
+        if (__request_once(&cfg, &ep, &c, body, blen, &status, rerr, sizeof(rerr))) {
+            break;
         }
-
-        snprintf(hdr, sizeof(hdr),
-                 "POST %s HTTP/1.1\r\nHost: %s\r\nAuthorization: Bearer %s\r\n"
-                 "Content-Type: application/json\r\nAccept: text/event-stream\r\n"
-                 "Content-Length: %d\r\nConnection: close\r\n\r\n",
-                 ep.path, host_hdr, cfg.key, blen);
-
-        if (!__send_all(&c, hdr, (int)strlen(hdr), deadline) ||
-            !__send_all(&c, body, blen, deadline)) {
-            __set_error("发送请求失败");
-            goto __cleanup;
+        if ((400 == status || 413 == status) && 0 == attempt && __hist_drop_half()) {
+            PR_NOTICE("llm: HTTP %d, drop oldest half of history and retry", status);
+            continue;
         }
-    }
-
-    /* 读响应头 */
-    if (!__read_headers(&c, &status, deadline)) {
-        __set_error("读取响应头失败");
-        goto __cleanup;
-    }
-
-    if (200 != status) {
-        char err[200];
-        int en = 0;
-
-        /* 读一小段错误体，尽量给出人话 */
-        total_deadline = __now_ms() + 5000;
-        while (en < (int)sizeof(err) - 1) {
-            int r = __body_read(&c, err + en, 1, total_deadline);
-
-            if (r <= 0) {
-                break;
-            }
-            en++;
+        if (400 == status || 413 == status) {
+            PR_WARN("llm: HTTP %d still failing after history trim", status);
         }
-        if (en > 0) {
-            char msg[LLM_ERR_MAX + 1];
-            char prefix[24];
-
-            err[en] = '\0';
-            {
-                cJSON *root = cJSON_Parse(err);
-                cJSON *m = NULL;
-
-                if (NULL != root) {
-                    cJSON *errobj = cJSON_GetObjectItem(root, "error");
-
-                    m = cJSON_GetObjectItem((NULL != errobj) ? errobj : root, "message");
-                }
-                if (NULL != m && cJSON_IsString(m)) {
-                    snprintf(msg, sizeof(msg), "HTTP %d: %.60s", status, m->valuestring);
-                } else {
-                    snprintf(msg, sizeof(msg), "HTTP %d，请检查 Key 与服务地址", status);
-                }
-                cJSON_Delete(root);
-            }
-            (void)prefix;
-            __set_error(msg);
-        } else {
-            __set_error("HTTP 请求被拒绝（检查 Key）");
-        }
+        __set_error(rerr[0] ? rerr : "请求失败");
         goto __cleanup;
     }
 
@@ -801,12 +811,16 @@ static void __job_run(void)
             goto __cleanup;
         }
         if (n < 0) {
-            /* 连接中断：已收到的内容仍可展示 */
+            /* 连接中断：已收到的内容仍可展示，但**不算完整**——不写进历史，
+             * 否则下一轮追问会基于一句被掐断的残句 */
             body_ok = true;
+            complete = false;
             break;
         }
         if (0 == n) {
+            /* 干净 EOF：部分服务端不发 [DONE] 直接关连接，按完整处理 */
             body_ok = true;
+            complete = true;
             break;
         }
 
@@ -823,6 +837,7 @@ static void __job_run(void)
                 if (1 == rt) {
                     done = true;
                     body_ok = true;
+                    complete = true;
                     break;
                 }
                 if (rt < 0) {
@@ -854,6 +869,8 @@ __cleanup:
         } else if (s_abort) {
             final_state = LLM_ERROR;
         } else if (body_ok && '\0' != s_reply[0]) {
+            /* body_ok 只在收到 [DONE] / 干净 EOF 时置位；EOF 前断流算"半截"，
+             * 展示照旧（已收内容仍可看），但不入历史 */
             final_state = LLM_DONE;
         } else if ('\0' != s_error[0]) {
             final_state = LLM_ERROR;
@@ -863,8 +880,10 @@ __cleanup:
         }
     }
 
-    if (LLM_DONE == final_state) {
-        __hist_push(s_job_text, s_reply);
+    /* 只有完整收到回复才入历史：半截回复（取消/出错/断流）不入，否则追问
+     * 会基于一句残句，反而更错。判定收在 llm_ctx_commit_ok（与主机测试同源）。 */
+    if (llm_ctx_commit_ok(complete, s_abort, '\0' != s_reply[0])) {
+        __hist_push_turn(s_job_text, s_reply);
         if (s_truncated) {
             __set_error("回复超过 1024 字已截断");
         }
@@ -901,6 +920,9 @@ static bool __ensure_inited(void)
     if (OPRT_OK != tal_semaphore_create_init(&s_sem, 0, 1)) {
         return false;
     }
+    /* 初始化即清空上下文：静态区本来就是全零，这里显式写一次，避免以后
+     * 改成堆分配/改上限时依赖零初始化 */
+    llm_ctx_init(&s_ctx);
 
     memset(&thrd_cfg, 0, sizeof(thrd_cfg));
     thrd_cfg.stackDepth = LLM_THREAD_STACK;
