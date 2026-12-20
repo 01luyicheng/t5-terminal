@@ -253,9 +253,14 @@ void ui_ds_list_delete(ui_ds_list_t *ls);
 
 typedef struct {
     const char *title;             /* 面板首行（TEXT_HI；常量串） */
-    const char *msg;               /* 次行（danger=ERR_TEXT，否则 TEXT_MID） */
+    const char *msg;               /* 次行（danger=ERR_TEXT，否则 TEXT_MID）；
+                                    * 可含 '\n' 分 2 行（每行 ≤17 汉字），组件按行数定高 */
     const char *ok_text;           /* NULL="确定" */
     bool        danger;            /* true：面板描边/确认钮 DANGER 红（删除/放弃/重置） */
+    /* 确认钮宽（M3.6 增量，0=默认 UI_MODAL_BTN_W 72）：文案超过 4 个汉字时
+     * 用它加宽（如"信任新指纹" 80px），取消钮自动左让 8px，右对齐不变；
+     * 不设时按钮几何与旧版逐像素一致 */
+    int         ok_w;
     void      (*on_ok)(void *ud);  /* 点确定（回调返回后弹窗自动关闭） */
     /* prompt 型专用（M3.1 增量）：点确定时组件在关弹窗【前】取输入文本传入
      * （换行→空格，同 ui_ds_textfield_text 口径）——on_ok 在关闭后执行，

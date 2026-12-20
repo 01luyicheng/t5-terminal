@@ -870,21 +870,50 @@ ui_ds_modal_t *ui_ds_modal_open(ui_ds_page_t *pg, const ui_ds_modal_cfg_t *cfg)
         /* 内容用户区型（M3.1）：标题下留整块内容区（列表弹层挂 ui_ds_list） */
         m->content = ds_deco(panel, 10, 30, UI_MODAL_PANEL_W - 20, cfg->content_h);
     } else if (NULL != cfg->msg) {
-        ds_label(panel, 10, 46, 280, cfg->msg,
-                 cfg->danger ? UI_COL_ERR_TEXT : UI_COL_TEXT_MID);
+        lv_obj_t *ml = ds_label(panel, 10, 46, 280, cfg->msg,
+                                cfg->danger ? UI_COL_ERR_TEXT : UI_COL_TEXT_MID);
+
+        /* 显式 '\n' 分行的正文：DOT 单行会把第 2 行之后全点掉，改按行宽换行
+         * 并按行数定高。面板高 150，正文区 y46..102 = 56px，只放得下 2 行
+         * （2*20=40，底 86 < 按钮 y102）；调用方须保证每行 ≤17 汉字（280px）。 */
+        if (NULL != ml && NULL != strchr(cfg->msg, '\n')) {
+            int lines = 1;
+            int lh = (int)lv_font_get_line_height(&lv_font_cjk_16);
+            const char *p = NULL;
+
+            for (p = cfg->msg; '\0' != *p; p++) {
+                if ('\n' == *p && lines < 2) {
+                    lines++;
+                }
+            }
+            lv_label_set_long_mode(ml, LV_LABEL_LONG_WRAP);
+            lv_obj_set_height(ml, (int32_t)(lines * lh));
+            ds_check_bounds(panel, ml, 46, lines * lh, "modal msg");
+        }
     }
 
-    if (!content_mode || NULL != cfg->on_ok) {
-        ok = ui_ds_btn_at(panel, 130, panel_h - 48, UI_MODAL_BTN_W,
-                          (NULL != cfg->ok_text) ? cfg->ok_text : "确定",
-                          cfg->danger ? UI_DS_BTN_DANGER : UI_DS_BTN_PRIMARY, modal_ok_btn_cb);
-        lv_obj_set_user_data(ok, m);
+    {
+        /* 确认钮宽可调（cfg->ok_w>0）：文案 >4 个汉字时加宽，取消钮左让 8px，
+         * 右对齐不变；ok_w=0 时几何与旧版逐像素一致 */
+        int ok_w = (cfg->ok_w > 0) ? cfg->ok_w : UI_MODAL_BTN_W;
+        int ok_x = (cfg->ok_w > 0) ? (UI_MODAL_PANEL_W - 10 - ok_w) : 130;
+        int cancel_x = (cfg->ok_w > 0 && (!content_mode || NULL != cfg->on_ok))
+                           ? (ok_x - 8 - UI_MODAL_BTN_W)
+                           : 210;
+
+        if (!content_mode || NULL != cfg->on_ok) {
+            ok = ui_ds_btn_at(panel, ok_x, panel_h - 48, ok_w,
+                              (NULL != cfg->ok_text) ? cfg->ok_text : "确定",
+                              cfg->danger ? UI_DS_BTN_DANGER : UI_DS_BTN_PRIMARY,
+                              modal_ok_btn_cb);
+            lv_obj_set_user_data(ok, m);
+        }
+        cancel = ui_ds_btn_at(panel, cancel_x, panel_h - 48, UI_MODAL_BTN_W,
+                              (content_mode && NULL == cfg->on_ok)
+                                  ? ((NULL != cfg->ok_text) ? cfg->ok_text : "关闭") : "取消",
+                              UI_DS_BTN_SECONDARY, modal_cancel_btn_cb);
+        lv_obj_set_user_data(cancel, m);
     }
-    cancel = ui_ds_btn_at(panel, 210, panel_h - 48, UI_MODAL_BTN_W,
-                          (content_mode && NULL == cfg->on_ok)
-                              ? ((NULL != cfg->ok_text) ? cfg->ok_text : "关闭") : "取消",
-                          UI_DS_BTN_SECONDARY, modal_cancel_btn_cb);
-    lv_obj_set_user_data(cancel, m);
     /* 取消钮不走 style 表的白字：规范=禁用灰底（UI_COL_MODAL_CANCEL）+ 白字 */
     lv_obj_set_style_bg_color(cancel, lv_color_hex(UI_COL_MODAL_CANCEL), 0);
     clbl = (lv_obj_get_child_cnt(cancel) > 0) ? lv_obj_get_child(cancel, 0) : NULL;

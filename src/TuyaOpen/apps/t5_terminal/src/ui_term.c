@@ -40,10 +40,16 @@
  *   返回键 = back_gate 关面板不放行。
  * - 连接形态（s_cfg_ok=true）：ui_ds_page_workspace(true) 沉浸（页头/状态行隐、
  *   body 铺满 412），全部控件收进透明容器 s_conn_box（挂 body (0,0) 320x412）：
- *   信息条 (0,0) 320x32 = 状态字 (4,0,184) + "断开"(228,0,92x32)；canvas
+ *   信息条 (0,0) 320x32 = 状态字 (4,0,212) + "断开"(228,0,92x32)；canvas
  *   (0,34) 320x336；键条 9 键 y=378。键盘让位（键盘顶页内 y=196，弹出时容器
- *   移 y=-216）、自动重连（3 s 退避）、终端渲染、断开清屏逻辑与 r3a 一致，
- *   本次未改动。连接期间没有列表入口，要换主机先"断开"。
+ *   移 y=-216）、终端渲染、断开清屏逻辑与 r3a 一致。连接期间没有列表入口，
+ *   要换主机先"断开"。
+ * - 主机指纹与失败处理：连接失败按 ssh_client 的类别（SSH_ERR_KIND_E）给文案；
+ *   连接阶段（握手/指纹/认证）的失败不自动重试，直接回未连接形态。指纹不符
+ *   弹 danger 确认框（取消=留在列表；信任新指纹=删掉该主机指纹后只重连一次）；
+ *   认证失败只给状态行"登录被拒绝：…"。只有进过 shell 之后断开才自动重连
+ *   （3 s 退避、上限 5 次）。首次记录指纹时信息条提示 3 s。编辑面板对存过指纹
+ *   的主机多一个"忘记已保存的密钥"入口。
  * - r11 起终端页不再挂 ui_sessions 会话覆盖层（VNC 页照旧用自己那份）；全局
  *   "ssh_cfg" 的读写由本页直接经 cfg_store 完成（拆行/拼行自实现，不经设置页
  *   函数；r12 设置页 SSH 子页删除后，设置页侧的 apply_cfg/set_target 一并撤销）。
@@ -94,7 +100,12 @@
 #define TERM_NP_TA_X  88
 #define TERM_NP_TA_W  208
 #define TERM_NP_BTN_Y 204
+#define TERM_NP_FORGET_Y 300 /* "忘记已保存的密钥"钮 y（说明/提示行下方，底 340 < 396） */
 #define TERM_SSH_CFG_KV "ssh_cfg" /* 全局 SSH 凭据 KV（格式见 ssh_cfg_load） */
+
+/* 断线自动重连次数上限：只对"连接建立过（进过 shell）之后断开"生效；
+ * 到顶回未连接形态，避免网络长期不通时一直打服务器 */
+#define TERM_RETRY_MAX 5
 
 /* ---- 公钥面板（覆盖层挂页根，pad 8 → 内容坐标相对 (8,8)，内容高 396）---- */
 #define TERM_PK_BODY_Y 28  /* 公钥全文 y（高度自适应，说明行按实际高动态排） */
@@ -128,6 +139,7 @@ static lv_obj_t *s_np_ta_user = NULL;
 static lv_obj_t *s_np_ta_pass = NULL;
 static lv_obj_t *s_np_msg = NULL;
 static lv_obj_t *s_np_btn_del = NULL;
+static lv_obj_t *s_np_btn_forget = NULL; /* "忘记已保存的密钥"（仅编辑存过指纹的主机） */
 static lv_obj_t *s_np_btn_cancel = NULL;
 static lv_obj_t *s_np_btn_save = NULL;
 static bool s_np_new = true;      /* true=新建 false=编辑 */
@@ -141,8 +153,9 @@ static lv_obj_t *s_pk_auth = NULL;
 static lv_obj_t *s_pk_reset = NULL;
 static lv_obj_t *s_pk_close = NULL;
 
-/* 二次确认弹窗次行缓冲（静态存储，弹窗 cfg 引用语义） */
-static char s_dlg_msg[96];
+/* 二次确认弹窗正文/次行缓冲（静态存储，弹窗 cfg 引用语义）：
+ * 160 是因为指纹不符弹窗要放三行（两行说明 + 指纹末位），96 不够 */
+static char s_dlg_msg[160];
 
 static uint16_t *s_buf = NULL;
 
@@ -175,6 +188,11 @@ static SSH_CFG_T s_cfg;
 static bool s_cfg_ok = false;
 static uint32_t s_retry_at = 0;
 static int s_retry_cnt = 0;
+/* 本轮（用户发起的）连接是否进过 shell：只有"连接建立过之后断开"才自动重连；
+ * 连接阶段（握手/指纹/认证）的失败重试也不会成功，直接回未连接形态 */
+static bool s_connected_once = false;
+/* 指纹不符弹窗本轮只弹一次（取消后不反复弹；补救入口在编辑面板"忘记密钥"） */
+static bool s_hk_prompted = false;
 
 /* 底部特殊键：^C ^D ESC TAB 方向键 KBD。
  * 波 2b 字表结论：lv_font_cjk_16 的 --symbols 不含 U+2190~2193（←↑↓→），
@@ -222,6 +240,31 @@ static void page_status_flash(const char *text, ui_ds_st_t st)
     page_status_set(text, st);
 }
 
+/* 失败类别 → 文案。类别码由 ssh_client 在设置错误处归类，界面不匹配英文错误串。
+ * 宽度按页壳状态行 304px（≈19 个 16px 汉字）控制，超长由 DOT 截断。 */
+static const char *term_err_text(SSH_ERR_KIND_E kind)
+{
+    switch (kind) {
+    case SSH_ERR_NETWORK:
+        return "无法连接服务器：检查网络和地址";
+    case SSH_ERR_HOSTKEY:
+        return "这台主机的密钥变了";
+    case SSH_ERR_AUTH:
+        return "登录被拒绝：检查用户名、密码或公钥";
+    case SSH_ERR_REFUSED:
+        return "服务器拒绝或限流，稍后再试";
+    case SSH_ERR_PROTO:
+        return "协议出错，连接失败";
+    case SSH_ERR_NONE:
+        /* 本次还没归类就失败了（open 提前返回等）：给通用文案 */
+        return "连接失败";
+    case SSH_ERR_UNKNOWN:
+    default:
+        /* 未归类（内部错误等）：退回原有的错误串翻译，兜底不空 */
+        return ui_text_err(ssh_client_last_error());
+    }
+}
+
 /* ---------- 状态显示 ---------- */
 
 /* M3.3：五态着色收敛为语义枚举（组件内映射令牌，应用不再持色值） */
@@ -260,8 +303,8 @@ static void info_refresh(void)
         st_text = "?";
     }
     if (SSH_ST_ERROR == ssh_client_state()) {
-        /* 出错时把底层原因翻成人话（超时/认证失败/主机密钥不符…） */
-        snprintf(buf, sizeof(buf), "SSH: 出错  %s", ui_text_err(ssh_client_last_error()));
+        /* 出错时按类别给文案（超时/指纹/认证/被拒…），不再靠错误串里的英文 */
+        snprintf(buf, sizeof(buf), "SSH: 出错  %s", term_err_text(ssh_client_err_kind()));
     } else {
         snprintf(buf, sizeof(buf), "SSH: %s %s", ui_text_ssh_state(st_text), s_conn_text);
     }
@@ -603,6 +646,17 @@ static void host_panel_refill(void)
         lv_obj_set_pos(s_np_btn_save, 192, TERM_NP_BTN_Y);
         lv_obj_set_width(s_np_btn_save, 88);
     }
+
+    /* "忘记已保存的密钥"只对存过指纹的主机显示（新建/没存过都没什么可忘的）。
+     * 放在说明/提示行下方：键盘弹出时被盖住、收起后可见（与那两行同口径）；
+     * 指纹不符又错过了弹窗时，这里是唯一补救入口 */
+    if (NULL != s_np_btn_forget) {
+        if (!s_np_new && ssh_client_has_hostkey(s_np_snap.host)) {
+            lv_obj_remove_flag(s_np_btn_forget, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(s_np_btn_forget, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
 }
 
 static void host_panel_open(const SESSION_T *s)
@@ -739,6 +793,38 @@ static void host_del_btn_cb(void *ud)
     ui_ds_modal_open(s_pg, &dlg); /* 防重入组件内建（先关旧弹窗） */
 }
 
+/* 忘记执行体：danger 弹窗确认后走到这里（主机按打开面板时的快照） */
+static void host_forget_apply(void *ud)
+{
+    (void)ud;
+    (void)ssh_client_forget_hostkey(s_np_snap.host);
+    if (NULL != s_np_btn_forget) {
+        lv_obj_add_flag(s_np_btn_forget, LV_OBJ_FLAG_HIDDEN);
+    }
+    ui_ds_status_line_set(s_np_msg, "已忘记，下次连接会重新记录", UI_DS_ST_OK);
+    PR_NOTICE("TERM hostkey: forgot %s from edit panel", s_np_snap.host);
+}
+
+static void host_forget_btn_cb(void *ud)
+{
+    ui_ds_modal_cfg_t dlg = {0};
+
+    (void)ud;
+    if (s_np_new) {
+        return;
+    }
+    /* 次行两行（ui_ds modal 按 '\n' 分行）：第一行主机名，第二行后果说明。
+     * 名字限 24 字节 ≈ 192px，保证第一行不折行（折行会压到按钮） */
+    snprintf(s_dlg_msg, sizeof(s_dlg_msg), "%.24s\n下次连接会重新信任新指纹",
+             ('\0' != s_np_snap.name[0]) ? s_np_snap.name : s_np_snap.host);
+    dlg.title = "忘掉这台主机的密钥？";
+    dlg.msg = s_dlg_msg;
+    dlg.ok_text = "忘记";
+    dlg.danger = true;
+    dlg.on_ok = host_forget_apply;
+    ui_ds_modal_open(s_pg, &dlg);
+}
+
 static void host_row_edit_cb(const ui_ds_list_item_t *it)
 {
     host_panel_open((const SESSION_T *)it->ud);
@@ -788,10 +874,16 @@ static void host_panel_build(lv_obj_t *root)
     s_np_btn_save =
         ui_ds_btn_at(s_np, 192, TERM_NP_BTN_Y, 88, "保存", UI_DS_BTN_PRIMARY, host_save_cb);
 
-    /* 说明行 (0,252) 与校验提示 (0,276)：键盘弹出时被盖住，收起后可见。
-     * 文案须单行放得下（304 宽 ≈19 个中文字），否则与提示行重叠 */
+    /* 说明行 (0,252)、校验提示 (0,276)、忘记密钥钮 (0,300)：都在键盘顶之下，
+     * 键盘弹出时被盖住，收起后可见。文案须单行放得下（304 宽 ≈19 个中文字），
+     * 否则与提示行重叠 */
     term_label(s_np, 0, 252, 304, "密码留空：只能用公钥登录", UI_COL_TEXT_LO);
     s_np_msg = ui_ds_status_line(s_np, 0, 276, 304, "", UI_DS_ST_INFO);
+    /* 忘记已保存的主机密钥（次要入口）：只在编辑存过指纹的主机时显示，
+     * 见 host_panel_refill；点击走 danger 确认 */
+    s_np_btn_forget = ui_ds_btn_at(s_np, 0, TERM_NP_FORGET_Y, 304, "忘记已保存的密钥",
+                                   UI_DS_BTN_SECONDARY, host_forget_btn_cb);
+    lv_obj_add_flag(s_np_btn_forget, LV_OBJ_FLAG_HIDDEN);
 
     lv_obj_add_flag(s_np, LV_OBJ_FLAG_HIDDEN);
 }
@@ -1105,6 +1197,8 @@ static void term_open(const SSH_CFG_T *cfg, const char *name)
     s_cfg_ok = true;
     s_retry_at = 0;
     s_retry_cnt = 0;
+    s_connected_once = false; /* 新一轮连接：还没进过 shell */
+    s_hk_prompted = false;    /* 指纹不符弹窗按轮次重置 */
     if (0 != ssh_client_open(cfg)) {
         PR_ERR("TERM CONN: ssh_client_open(%s) failed", cfg->host);
     } else {
@@ -1126,6 +1220,7 @@ static void term_disconnect(void)
     s_cfg_ok = false;
     s_retry_at = 0;
     s_retry_cnt = 0;
+    s_connected_once = false;
     s_active_host[0] = '\0';
     s_active_port = 0;
     ui_term_set_conn_text("-");
@@ -1147,6 +1242,130 @@ static void disconnect_cb(void *ud)
 {
     (void)ud;
     term_disconnect();
+}
+
+/* ---------- 连接失败 / 主机指纹 ---------- */
+
+/* 清终端缓冲并清屏重画（切目标/回未连接/重连前统一走这里） */
+static void term_clear_canvas(void)
+{
+    vt_reset();
+    if (NULL != s_buf) {
+        vt_render(s_buf, TERM_STRIDE);
+        vt_take_update();
+        lv_obj_invalidate(s_canvas);
+    }
+}
+
+/* 取指纹末 8 位（"SHA256:xxxx" 的尾部 base64 区分度最高）：只显示这一截 */
+static void fp_tail8(const char *fp, char *out, size_t cap)
+{
+    size_t n = (NULL != fp) ? strlen(fp) : 0;
+    size_t k = (n > 8) ? 8 : n;
+
+    snprintf(out, cap, "%s", (0 != k) ? (fp + n - k) : "");
+}
+
+/* 回未连接形态（连接阶段失败/放弃自动重连共用）：清掉重连状态与活动目标，
+ * 清屏，状态行给失败文案。文案保持 8 s（比动作提示 3 s 长，够看清原因） */
+static void term_idle_restore(const char *text, ui_ds_st_t st)
+{
+    s_cfg_ok = false;
+    s_retry_at = 0;
+    s_retry_cnt = 0;
+    s_connected_once = false;
+    s_active_host[0] = '\0';
+    s_active_port = 0;
+    ui_term_set_conn_text("-");
+    term_clear_canvas();
+    s_status_hold_until = (uint32_t)tal_system_get_millisecond() + 8000;
+    page_status_set(text, st);
+}
+
+/* 指纹不符弹窗：danger 二次确认。"取消"=留在未连接形态（已在此处）；
+ * "信任新指纹"=清掉这台主机已存的指纹并立即重连一次 */
+static void hostkey_trust_apply(void *ud)
+{
+    SSH_CFG_T cfg = s_cfg; /* 弹窗期间 s_cfg 不会被改，取快照防回调里自赋值 */
+    char host[64];
+
+    (void)ud;
+    snprintf(host, sizeof(host), "%s", cfg.host);
+    /* 走到这里说明刚才确实比对到了已存指纹，删除数为 0 只能是删失败
+     * （KV 读/写异常），直接重连只会再报一次指纹不符 */
+    if (0 == ssh_client_forget_hostkey(host)) {
+        page_status_set("清除旧指纹失败，仍连不上", UI_DS_ST_ERR);
+        PR_ERR("TERM hostkey: forget %s failed", host);
+        return;
+    }
+    PR_NOTICE("TERM hostkey: trusted new key of %s, reconnect once", host);
+    /* 先等失败的线程退净（ERROR 状态是线程在收尾前设的，可能还在退出路上），
+     * 否则 ssh_client_open 会以 "previous ssh session still alive" 失败，
+     * 又把刚才的指纹不符弹窗弹回来 */
+    ssh_client_close();
+    term_open(&cfg, host); /* 只重连这一次，失败不再自动重试 */
+}
+
+static void hostkey_prompt_open(void)
+{
+    ui_ds_modal_cfg_t dlg = {0};
+    ui_ds_modal_t *m = NULL;
+    lv_obj_t *c = NULL;
+    char tail[9];
+
+    if (s_hk_prompted) {
+        return;
+    }
+    s_hk_prompted = true;
+    fp_tail8(ssh_client_hostkey_fp(), tail, sizeof(tail));
+    dlg.title = "这台主机的密钥变了";
+    /* 正文两行 + 指纹一行（每行 ≤17 汉字 ≈272px），字高 20 → 60px。
+     * 默认确认型面板高 150、正文区只有 y46..102（56px）放不下三行，
+     * 所以用 content 型：面板高 content_h+92=156，按钮 y=108 */
+    dlg.content_h = 64;
+    dlg.ok_text = "信任新指纹";
+    dlg.ok_w = 96; /* 5 个汉字 80px，默认 72 放不下 */
+    dlg.danger = true;
+    dlg.on_ok = hostkey_trust_apply;
+    m = ui_ds_modal_open(s_pg, &dlg);
+    c = ui_ds_modal_content(m);
+    if (NULL == c) {
+        return;
+    }
+    ui_ds_status_line(c, 0, 0, 280, "可能是服务器重装，也可能是", UI_DS_ST_ERR);
+    ui_ds_status_line(c, 0, 20, 280, "有人在冒充它。确认无误后再信任。", UI_DS_ST_ERR);
+    snprintf(s_dlg_msg, sizeof(s_dlg_msg), "新指纹 …%s", tail);
+    ui_ds_status_line(c, 0, 40, 280, s_dlg_msg, UI_DS_ST_DIM);
+}
+
+/* 重试也不可能成功的类别（指纹不符/认证失败/协议错误）：自动重连到一半撞上
+ * 它们时立即停下，别把 5 次退避白白打出去 */
+static bool err_no_retry(SSH_ERR_KIND_E kind)
+{
+    return (SSH_ERR_HOSTKEY == kind) || (SSH_ERR_AUTH == kind) || (SSH_ERR_PROTO == kind);
+}
+
+/* 连接阶段失败（含握手/指纹/认证）：不自动重试——这些错误重试也不会成功，
+ * 每 3 s 重来只会把服务器 sshd 的未认证连接数占满（真机上就被限流成
+ * "Not allowed at this time"）。按类别给文案后直接回未连接形态 */
+static void term_conn_failed(void)
+{
+    SSH_ERR_KIND_E kind = ssh_client_err_kind();
+
+    PR_ERR("TERM conn failed (kind %d): %s", (int)kind, ssh_client_last_error());
+    term_idle_restore(term_err_text(kind),
+                      (SSH_ERR_AUTH == kind || SSH_ERR_PROTO == kind) ? UI_DS_ST_ERR
+                                                                     : UI_DS_ST_WARN);
+    if (SSH_ERR_HOSTKEY == kind) {
+        hostkey_prompt_open();
+    }
+}
+
+/* 自动重连次数用尽：停下回未连接形态（继续重试只会一直打服务器） */
+static void term_retry_giveup(void)
+{
+    PR_ERR("TERM reconnect gave up after %d attempts", s_retry_cnt);
+    term_idle_restore("重连多次失败，请稍后再试", UI_DS_ST_ERR);
 }
 
 /* ---------- 定时器 ---------- */
@@ -1181,6 +1400,18 @@ static void term_timer_cb(lv_timer_t *t)
 
     st = ssh_client_state();
     if (SSH_ST_SHELL == st) {
+        if (!s_connected_once) {
+            char tail[9];
+
+            s_connected_once = true; /* 只有"进过 shell 之后断开"才自动重连 */
+            /* 首次连接记下了这台主机的密钥：走信息条 3 s 提示，不弹窗 */
+            if (ssh_client_hostkey_new()) {
+                fp_tail8(ssh_client_hostkey_fp(), tail, sizeof(tail));
+                snprintf(s_note, sizeof(s_note), "已记住主机密钥（%s）", tail);
+                s_note_until = now + 3000;
+                PR_NOTICE("TERM hostkey: remembered new key of %s (...%s)", s_cfg.host, tail);
+            }
+        }
         s_retry_at = 0;
         s_retry_cnt = 0;
         if (!s_shell_resized) {
@@ -1193,16 +1424,37 @@ static void term_timer_cb(lv_timer_t *t)
         }
     } else {
         s_shell_resized = false;
-        /* 断线自动重连：仅在 TERM 页可见且本次会话由用户发起时生效，3 s 退避 */
-        if (s_cfg_ok && (SSH_ST_ERROR == st || SSH_ST_IDLE == st) && 0 == s_retry_at) {
-            s_retry_at = now + 3000;
-        }
-        if (s_cfg_ok && 0 != s_retry_at && now >= s_retry_at) {
-            s_retry_at = now + 3000;
-            s_retry_cnt++;
-            PR_NOTICE("TERM RECONNECT #%d -> %s:%u (%s)", s_retry_cnt, s_cfg.host,
-                      (unsigned)s_cfg.port, ssh_client_last_error());
-            (void)ssh_client_open(&s_cfg);
+        if (s_cfg_ok && (SSH_ST_ERROR == st || SSH_ST_IDLE == st)) {
+            if (!s_connected_once) {
+                /* 连接阶段（含握手/指纹/认证）失败：不自动重试，回未连接形态 */
+                term_conn_failed();
+            } else if (0 == s_retry_at) {
+                SSH_ERR_KIND_E kind = ssh_client_err_kind();
+
+                if (err_no_retry(kind)) {
+                    /* 已建立过连接，但重连时撞上指纹/认证/协议错误：重试也不会
+                     * 成功（服务器重装、口令改了…），停下并给对应文案 */
+                    term_conn_failed();
+                } else if (s_retry_cnt >= TERM_RETRY_MAX) {
+                    term_retry_giveup();
+                } else {
+                    /* 连接建立过之后断开：3 s 退避自动重连 */
+                    s_retry_at = now + 3000;
+                    snprintf(s_note, sizeof(s_note), "连接断开，3 秒后重连");
+                    s_note_until = now + 3000;
+                }
+            } else if (now >= s_retry_at) {
+                if (s_retry_cnt >= TERM_RETRY_MAX) {
+                    /* 已重连满 5 次仍未回到 shell：停下，别再打服务器 */
+                    term_retry_giveup();
+                } else {
+                    s_retry_at = now + 3000;
+                    s_retry_cnt++;
+                    PR_NOTICE("TERM RECONNECT #%d -> %s:%u (%s)", s_retry_cnt, s_cfg.host,
+                              (unsigned)s_cfg.port, ssh_client_last_error());
+                    (void)ssh_client_open(&s_cfg);
+                }
+            }
         }
     }
 
@@ -1272,8 +1524,9 @@ lv_obj_t *ui_term_create(lv_obj_t *page)
     lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, 0);
     lv_obj_remove_flag(bar, LV_OBJ_FLAG_SCROLLABLE);
 
-    /* 状态行：语义色五态 + DOT 截断（组件内建）；状态字加宽 150→184（右让"断开"） */
-    s_info_lbl = ui_ds_status_line(bar, 4, 0, 184, "SSH: 空闲 -", UI_DS_ST_INFO);
+    /* 状态行：语义色五态 + DOT 截断（组件内建）；状态字加宽 150→184→212（右让
+     * "断开"；212 恰好放下"已记住主机密钥（xxxxxxxx）"（7 汉字+括号+8 位=208px） */
+    s_info_lbl = ui_ds_status_line(bar, 4, 0, 212, "SSH: 空闲 -", UI_DS_ST_INFO);
 
     /* 信息条内嵌按钮：高 = TERM_INFO_H 32（32 高信息条内按钮豁免口径，
      * 见 ui_ds.h ui_ds_btn_bar_at 注释） */

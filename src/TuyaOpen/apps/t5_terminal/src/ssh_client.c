@@ -133,8 +133,13 @@ static uint8_t *s_kdf_buf = NULL;
 
 static int s_fd = -1;
 static char s_last_error[128];
+/* 与 s_last_error 同时刻写入的类别码：界面按枚举选文案/决定是否重连，
+ * 不去匹配错误串里的英文（错误串只给人看日志） */
+static volatile SSH_ERR_KIND_E s_err_kind = SSH_ERR_NONE;
 static char s_hostkey_fp[80];
 static char s_hostkey_type[24];
+/* 本次连接是否第一次见该主机的密钥（__ssh_check_hostkey 写入，open 时清零） */
+static bool s_hostkey_new = false;
 
 static volatile uint32_t s_rx_bytes = 0;
 static uint32_t s_tcp_ms = 0;
@@ -303,16 +308,34 @@ static bool __name_list_has(const uint8_t *list, uint32_t len, const char *name)
     return false;
 }
 
+static void __ssh_set_err_v(SSH_ERR_KIND_E kind, const char *fmt, va_list ap)
+{
+    vsnprintf(s_last_error, sizeof(s_last_error), fmt, ap);
+    s_err_kind = kind;
+
+    PR_ERR("ssh error: %s", s_last_error);
+    s_state = SSH_ST_ERROR;
+}
+
+/* 显式类别：网络断开、指纹不符、认证被拒、服务器主动拒绝等"界面需要区别
+ * 对待"的失败用它；协议/解析/内存类失败走下面的默认类别 */
+static void __ssh_set_err_k(SSH_ERR_KIND_E kind, const char *fmt, ...)
+{
+    va_list ap;
+
+    va_start(ap, fmt);
+    __ssh_set_err_v(kind, fmt, ap);
+    va_end(ap);
+}
+
+/* 大多数调用点（解析失败、算法不支持、加解密/内存错误）都是协议类 */
 static void __ssh_set_err(const char *fmt, ...)
 {
     va_list ap;
 
     va_start(ap, fmt);
-    vsnprintf(s_last_error, sizeof(s_last_error), fmt, ap);
+    __ssh_set_err_v(SSH_ERR_PROTO, fmt, ap);
     va_end(ap);
-
-    PR_ERR("ssh error: %s", s_last_error);
-    s_state = SSH_ST_ERROR;
 }
 
 /******************************************************************************
@@ -429,7 +452,7 @@ static int __ssh_send_raw(const void *buf, uint32_t len)
         int n = tal_net_send(s_fd, (const uint8_t *)buf + sent, (size_t)(len - sent));
 
         if (n <= 0) {
-            __ssh_set_err("tcp send failed");
+            __ssh_set_err_k(SSH_ERR_NETWORK, "tcp send failed");
             return OPRT_COM_ERROR;
         }
         sent += (uint32_t)n;
@@ -455,14 +478,15 @@ static int __ssh_read_exact(uint8_t *dst, uint32_t n, uint32_t timeout_ms)
             continue;
         }
         if (0 == r) {
-            __ssh_set_err("peer closed connection");
+            __ssh_set_err_k(SSH_ERR_NETWORK, "peer closed connection");
             return OPRT_COM_ERROR;
         }
         /* recv 超时（socket 设了 500 ms），未到总超时就继续等 */
         if ((__ssh_now() - start) >= timeout_ms) {
             if (got > 0) {
                 /* 半包状态下超时无法重新对齐字节流，只能按连接异常处理 */
-                __ssh_set_err("packet timeout after %u bytes", (unsigned int)got);
+                __ssh_set_err_k(SSH_ERR_NETWORK, "packet timeout after %u bytes",
+                                (unsigned int)got);
                 return OPRT_COM_ERROR;
             }
             return OPRT_TIMEOUT;
@@ -665,7 +689,7 @@ static int __ssh_do_version(void)
 
             rt = __ssh_read_exact(&ch, 1, SSH_HS_TIMEOUT_MS);
             if (OPRT_OK != rt) {
-                __ssh_set_err("version exchange timeout");
+                __ssh_set_err_k(SSH_ERR_NETWORK, "version exchange timeout");
                 return rt;
             }
             if ('\n' == ch) {
@@ -765,11 +789,11 @@ static int __ssh_do_kexinit(void)
     for (i = 0; i < 3; i++) {
         rt = __ssh_recv_packet(&pl, &plen, SSH_HS_TIMEOUT_MS);
         if (OPRT_OK != rt) {
-            __ssh_set_err("wait kexinit failed");
+            __ssh_set_err_k(SSH_ERR_NETWORK, "wait kexinit failed");
             return rt;
         }
         if (SSH_MSG_DISCONNECT == pl[0]) {
-            __ssh_set_err("server disconnect during kexinit");
+            __ssh_set_err_k(SSH_ERR_REFUSED, "server disconnect during kexinit");
             return OPRT_COM_ERROR;
         }
         if (SSH_MSG_KEXINIT == pl[0]) {
@@ -1022,44 +1046,104 @@ out:
     return rt;
 }
 
+/* 本客户端能协商出的主机密钥类型（顺序无关，只用于"忘记/是否存过"两处
+ * 无法列举 KV 的场景；与 __ssh_verify_signature 接受的两类保持同步） */
+static const char *const s_hostkey_types[] = {"ecdsa-sha2-nistp256", "ssh-rsa"};
+
+/* KV 键名 hostkey_<host>_<type>；host 的 ':' 换成 '_'（带端口的写法与旧键同口径）。
+ * type 传 NULL 得到旧版键名 hostkey_<host>（升级前只记主机，不区类型）。
+ *
+ * 为什么按类型分键：服务器同时开 ECDSA 与 RSA 时，两次连接可能协商出不同
+ * 类型，K_S（进而指纹）自然不同；只按主机存会把正常情形误报成"密钥变了"。 */
+static void __ssh_hostkey_kv_key(char *buf, size_t cap, const char *host, const char *type)
+{
+    size_t pos;
+    size_t i;
+
+    snprintf(buf, cap, "hostkey_");
+    pos = strlen(buf);
+    for (i = 0; host[i] && pos + 1 < cap; i++) {
+        buf[pos++] = (':' == host[i]) ? '_' : host[i];
+    }
+    if (NULL != type && '\0' != type[0]) {
+        if (pos + 1 < cap) {
+            buf[pos++] = '_';
+        }
+        for (i = 0; type[i] && pos + 1 < cap; i++) {
+            buf[pos++] = type[i];
+        }
+    }
+    buf[pos] = '\0';
+}
+
+/* KV 里的指纹与本次握手的一致？KV 值不带结尾 0，按长度比 */
+static bool __ssh_hostkey_fp_same(const uint8_t *val, size_t len)
+{
+    return (len == strlen(s_hostkey_fp)) && (0 == memcmp(val, s_hostkey_fp, len));
+}
+
 static int __ssh_check_hostkey(void)
 {
-    char kv_key[96];
+    char kv_key[128];
+    char legacy_key[96];
     uint8_t *val = NULL;
     size_t len = 0;
-    size_t i;
-    size_t pos;
     int rt;
 
-    snprintf(kv_key, sizeof(kv_key), "hostkey_");
-    pos = strlen(kv_key);
-    for (i = 0; s_cfg.host[i] && pos + 1 < sizeof(kv_key); i++) {
-        kv_key[pos++] = (':' == s_cfg.host[i]) ? '_' : s_cfg.host[i];
-    }
-    kv_key[pos] = '\0';
+    __ssh_hostkey_kv_key(kv_key, sizeof(kv_key), s_cfg.host, s_hostkey_type);
+    __ssh_hostkey_kv_key(legacy_key, sizeof(legacy_key), s_cfg.host, NULL);
 
+    /* 1) 新键（主机+类型）存在就以它为准 */
     rt = tal_kv_get(kv_key, &val, &len);
     if (0 == rt && NULL != val && len > 0) {
-        bool same = (len == strlen(s_hostkey_fp)) &&
-                    (0 == memcmp(val, s_hostkey_fp, len));
+        bool same = __ssh_hostkey_fp_same(val, len);
 
         tal_kv_free(val);
         if (!same) {
-            __ssh_set_err("HOST KEY CHANGED for %s", s_cfg.host);
+            __ssh_set_err_k(SSH_ERR_HOSTKEY, "HOST KEY CHANGED for %s", s_cfg.host);
             return OPRT_COM_ERROR;
         }
-        PR_NOTICE("host key matched kv");
+        PR_NOTICE("host key matched kv (%s)", s_hostkey_type);
+        return OPRT_OK;
+    }
+    if (NULL != val) {
+        tal_kv_free(val);
+        val = NULL;
+    }
+
+    /* 2) 新键不存在、旧键（类型未知）存在：相同则通过并把新键写上（迁移），
+     *    不同一律算不符——旧记录是用户当初信过的指纹，宁可让用户再确认一次，
+     *    也不悄悄换成新的（可能是真重装，也可能是中间人换了类型来绕过） */
+    rt = tal_kv_get(legacy_key, &val, &len);
+    if (0 == rt && NULL != val && len > 0) {
+        bool same = __ssh_hostkey_fp_same(val, len);
+
+        tal_kv_free(val);
+        val = NULL;
+        if (!same) {
+            __ssh_set_err_k(SSH_ERR_HOSTKEY, "HOST KEY CHANGED for %s", s_cfg.host);
+            return OPRT_COM_ERROR;
+        }
+        if (0 == tal_kv_set(kv_key, (const uint8_t *)s_hostkey_fp, strlen(s_hostkey_fp))) {
+            PR_NOTICE("host key migrated to %s", kv_key);
+        } else {
+            PR_ERR("migrate host key to %s failed", kv_key);
+        }
+        /* 迁移等于"这台主机早已被信任过"，不按首次记录提示 */
         return OPRT_OK;
     }
     if (NULL != val) {
         tal_kv_free(val);
     }
 
+    /* 3) 首次见到这台主机：只写新键。旧键不删（KV 无法列举，且新键存在后
+     *    旧键不再参与判断） */
     rt = tal_kv_set(kv_key, (const uint8_t *)s_hostkey_fp, strlen(s_hostkey_fp));
     if (0 != rt) {
         PR_ERR("save host key fp failed: %d", rt);
     } else {
-        PR_NOTICE("new host key %s", s_hostkey_fp);
+        s_hostkey_new = true;
+        PR_NOTICE("new host key %s (%s)", s_hostkey_fp, s_hostkey_type);
     }
     return OPRT_OK;
 }
@@ -1129,11 +1213,11 @@ static int __ssh_do_ecdh(void)
     for (i = 0; i < 3; i++) {
         rt = __ssh_recv_packet(&pl, &plen, SSH_HS_TIMEOUT_MS);
         if (OPRT_OK != rt) {
-            __ssh_set_err("wait ecdh reply failed");
+            __ssh_set_err_k(SSH_ERR_NETWORK, "wait ecdh reply failed");
             goto out;
         }
         if (SSH_MSG_DISCONNECT == pl[0]) {
-            __ssh_set_err("server disconnect during ecdh");
+            __ssh_set_err_k(SSH_ERR_REFUSED, "server disconnect during ecdh");
             goto out;
         }
         if (SSH_MSG_KEX_ECDH_REPLY == pl[0]) {
@@ -1424,11 +1508,11 @@ static int __ssh_do_newkeys(void)
     for (i = 0; i < 4; i++) {
         rt = __ssh_recv_packet(&pl, &plen, SSH_HS_TIMEOUT_MS);
         if (OPRT_OK != rt) {
-            __ssh_set_err("wait newkeys failed");
+            __ssh_set_err_k(SSH_ERR_NETWORK, "wait newkeys failed");
             return rt;
         }
         if (SSH_MSG_DISCONNECT == pl[0]) {
-            __ssh_set_err("server disconnect before newkeys");
+            __ssh_set_err_k(SSH_ERR_REFUSED, "server disconnect before newkeys");
             return OPRT_COM_ERROR;
         }
         if (SSH_MSG_NEWKEYS == pl[0]) {
@@ -1478,11 +1562,11 @@ static int __ssh_do_service(void)
     for (i = 0; i < 8; i++) {
         rt = __ssh_recv_packet(&pl, &plen, 10000);
         if (OPRT_OK != rt) {
-            __ssh_set_err("wait service accept failed");
+            __ssh_set_err_k(SSH_ERR_NETWORK, "wait service accept failed");
             return rt;
         }
         if (SSH_MSG_DISCONNECT == pl[0]) {
-            __ssh_set_err("server disconnect on service request");
+            __ssh_set_err_k(SSH_ERR_REFUSED, "server disconnect on service request");
             return OPRT_COM_ERROR;
         }
         if (SSH_MSG_SERVICE_ACCEPT == pl[0]) {
@@ -1501,6 +1585,14 @@ static int __ssh_do_service(void)
     return OPRT_COM_ERROR;
 }
 
+/* 记下"认证被拒"的类别与文案，但不切状态：公钥失败还要回落密码，不能在这里
+ * 把会话判死；最终失败由密码路径或 __ssh_do_auth_all 收尾 */
+static void __ssh_note_auth_failure(void)
+{
+    s_err_kind = SSH_ERR_AUTH;
+    snprintf(s_last_error, sizeof(s_last_error), "authentication failed");
+}
+
 static void __ssh_log_auth_failure(const uint8_t *pl, uint32_t plen)
 {
     SSH_RD_T r;
@@ -1515,6 +1607,7 @@ static void __ssh_log_auth_failure(const uint8_t *pl, uint32_t plen)
     } else {
         PR_ERR("userauth failure");
     }
+    __ssh_note_auth_failure();
 }
 
 static int __ssh_auth_password(void)
@@ -1546,7 +1639,7 @@ static int __ssh_auth_password(void)
     for (i = 0; i < 8; i++) {
         rt = __ssh_recv_packet(&pl, &plen, 15000);
         if (OPRT_OK != rt) {
-            __ssh_set_err("password auth wait failed");
+            __ssh_set_err_k(SSH_ERR_NETWORK, "password auth wait failed");
             return rt;
         }
         switch (pl[0]) {
@@ -1571,7 +1664,7 @@ static int __ssh_auth_password(void)
             break;
         }
         case SSH_MSG_DISCONNECT:
-            __ssh_set_err("server disconnect during password auth");
+            __ssh_set_err_k(SSH_ERR_REFUSED, "server disconnect during password auth");
             return OPRT_COM_ERROR;
         default:
             PR_NOTICE("ignore auth msg %u", (unsigned int)pl[0]);
@@ -1579,7 +1672,7 @@ static int __ssh_auth_password(void)
         }
     }
 
-    __ssh_set_err("password auth no response");
+    __ssh_set_err_k(SSH_ERR_AUTH, "password auth no response");
     return OPRT_COM_ERROR;
 }
 
@@ -1701,7 +1794,7 @@ static int __ssh_auth_pubkey(void)
     for (i = 0; i < 6; i++) {
         rt = __ssh_recv_packet(&pl, &plen, 15000);
         if (OPRT_OK != rt) {
-            __ssh_set_err("pubkey probe wait failed");
+            __ssh_set_err_k(SSH_ERR_NETWORK, "pubkey probe wait failed");
             return rt;
         }
         if (SSH_MSG_USERAUTH_PK_OK == pl[0]) {
@@ -1722,7 +1815,7 @@ static int __ssh_auth_pubkey(void)
             return OPRT_COM_ERROR;
         }
         if (SSH_MSG_DISCONNECT == pl[0]) {
-            __ssh_set_err("server disconnect on pubkey probe");
+            __ssh_set_err_k(SSH_ERR_REFUSED, "server disconnect on pubkey probe");
             return OPRT_COM_ERROR;
         }
         PR_NOTICE("ignore probe msg %u", (unsigned int)pl[0]);
@@ -1797,7 +1890,7 @@ static int __ssh_auth_pubkey(void)
     for (i = 0; i < 6; i++) {
         rt = __ssh_recv_packet(&pl, &plen, 15000);
         if (OPRT_OK != rt) {
-            __ssh_set_err("pubkey auth wait failed");
+            __ssh_set_err_k(SSH_ERR_NETWORK, "pubkey auth wait failed");
             return rt;
         }
         if (SSH_MSG_USERAUTH_SUCCESS == pl[0]) {
@@ -1810,13 +1903,13 @@ static int __ssh_auth_pubkey(void)
             return OPRT_COM_ERROR;
         }
         if (SSH_MSG_DISCONNECT == pl[0]) {
-            __ssh_set_err("server disconnect during pubkey auth");
+            __ssh_set_err_k(SSH_ERR_REFUSED, "server disconnect during pubkey auth");
             return OPRT_COM_ERROR;
         }
         PR_NOTICE("ignore pubkey auth msg %u", (unsigned int)pl[0]);
     }
 
-    __ssh_set_err("pubkey auth no response");
+    __ssh_set_err_k(SSH_ERR_AUTH, "pubkey auth no response");
     return OPRT_COM_ERROR;
 }
 
@@ -1849,7 +1942,7 @@ static int __ssh_do_auth_all(void)
     }
 
     if ('\0' == s_last_error[0]) {
-        __ssh_set_err("no usable authentication method");
+        __ssh_set_err_k(SSH_ERR_AUTH, "no usable authentication method");
     }
     return OPRT_COM_ERROR;
 }
@@ -1887,18 +1980,18 @@ static int __ssh_do_channel(void)
     for (i = 0; i < 6; i++) {
         rt = __ssh_recv_packet(&pl, &plen, 15000);
         if (OPRT_OK != rt) {
-            __ssh_set_err("wait channel open failed");
+            __ssh_set_err_k(SSH_ERR_NETWORK, "wait channel open failed");
             return rt;
         }
         if (SSH_MSG_CHANNEL_OPEN_CONFIRMATION == pl[0]) {
             break;
         }
         if (SSH_MSG_CHANNEL_OPEN_FAILURE == pl[0]) {
-            __ssh_set_err("server refused session channel");
+            __ssh_set_err_k(SSH_ERR_REFUSED, "server refused session channel");
             return OPRT_COM_ERROR;
         }
         if (SSH_MSG_DISCONNECT == pl[0]) {
-            __ssh_set_err("server disconnect on channel open");
+            __ssh_set_err_k(SSH_ERR_REFUSED, "server disconnect on channel open");
             return OPRT_COM_ERROR;
         }
         PR_NOTICE("ignore channel open msg %u", (unsigned int)pl[0]);
@@ -2014,7 +2107,7 @@ static void __ssh_read_loop(void)
                 continue; /* 空闲超时，继续等 */
             }
             if ('\0' == s_last_error[0]) {
-                __ssh_set_err("connection lost");
+                __ssh_set_err_k(SSH_ERR_NETWORK, "connection lost");
             }
             break;
         }
@@ -2086,7 +2179,7 @@ static void __ssh_read_loop(void)
         case SSH_MSG_CHANNEL_CLOSE:
             PR_NOTICE("remote close");
             if (!s_abort) {
-                __ssh_set_err("remote closed channel");
+                __ssh_set_err_k(SSH_ERR_NETWORK, "remote closed channel");
             }
             return;
         case SSH_MSG_CHANNEL_SUCCESS:
@@ -2120,10 +2213,10 @@ static void __ssh_read_loop(void)
             uint32_t desc_len = 0;
 
             if (0 == __rd_u32(&r, &reason) && 0 == __rd_str(&r, &desc, &desc_len)) {
-                __ssh_set_err("server disconnect(%u): %.*s", (unsigned int)reason,
-                              (int)desc_len, (const char *)desc);
+                __ssh_set_err_k(SSH_ERR_REFUSED, "server disconnect(%u): %.*s",
+                                (unsigned int)reason, (int)desc_len, (const char *)desc);
             } else {
-                __ssh_set_err("server disconnect");
+                __ssh_set_err_k(SSH_ERR_REFUSED, "server disconnect");
             }
             return;
         }
@@ -2151,7 +2244,7 @@ static int __ssh_tcp_connect(void)
     if (0 == addr) {
         rt = tal_net_gethostbyname(s_cfg.host, &addr);
         if (OPRT_OK != rt || 0 == addr) {
-            __ssh_set_err("resolve host %s failed", s_cfg.host);
+            __ssh_set_err_k(SSH_ERR_NETWORK, "resolve host %s failed", s_cfg.host);
             return OPRT_COM_ERROR;
         }
     }
@@ -2160,7 +2253,7 @@ static int __ssh_tcp_connect(void)
     start = __ssh_now();
     s_fd = tal_net_socket_create(PROTOCOL_TCP);
     if (s_fd < 0) {
-        __ssh_set_err("socket create failed");
+        __ssh_set_err_k(SSH_ERR_NETWORK, "socket create failed");
         return OPRT_COM_ERROR;
     }
 
@@ -2171,7 +2264,8 @@ static int __ssh_tcp_connect(void)
     s_tcp_ms = __ssh_now() - start;
 
     if (OPRT_OK != rt) {
-        __ssh_set_err("tcp connect %s:%u failed", s_cfg.host, (unsigned int)s_cfg.port);
+        __ssh_set_err_k(SSH_ERR_NETWORK, "tcp connect %s:%u failed", s_cfg.host,
+                        (unsigned int)s_cfg.port);
         tal_net_close(s_fd);
         s_fd = -1;
         return OPRT_COM_ERROR;
@@ -2226,6 +2320,11 @@ static void __ssh_thread(void *arg)
     if (OPRT_OK == rt) {
         rt = __ssh_do_channel();
         if (OPRT_OK == rt) {
+            /* 进 shell 前清掉握手/认证阶段的告警（公钥失败回落密码成功时
+             * s_last_error 还留着 "authentication failed"），否则会话中途断开
+             * 时界面会把旧文案当成断开原因 */
+            s_last_error[0] = '\0';
+            s_err_kind = SSH_ERR_NONE;
             s_state = SSH_ST_SHELL;
             PR_NOTICE("ssh shell ready");
             __ssh_read_loop();
@@ -2237,6 +2336,7 @@ static void __ssh_thread(void *arg)
         s_state = SSH_ST_IDLE;
     } else if (OPRT_OK != rt && SSH_ST_ERROR != s_state) {
         s_state = SSH_ST_ERROR;
+        s_err_kind = SSH_ERR_UNKNOWN;
         if ('\0' == s_last_error[0]) {
             snprintf(s_last_error, sizeof(s_last_error), "internal error %d", rt);
         }
@@ -2399,6 +2499,12 @@ int ssh_client_open(const SSH_CFG_T *cfg)
         return OPRT_INVALID_PARM;
     }
 
+    /* 新一次尝试：清掉上一次的失败类别/文案/指纹标志。放在最前面，open 提前
+     * 失败（线程未退净等）时界面读到的也是"本次还没失败"，不会误用旧类别 */
+    s_err_kind = SSH_ERR_NONE;
+    s_last_error[0] = '\0';
+    s_hostkey_new = false;
+
     rt = ssh_client_init();
     if (OPRT_OK != rt) {
         return rt;
@@ -2426,6 +2532,8 @@ int ssh_client_open(const SSH_CFG_T *cfg)
     s_abort = false;
     s_state = SSH_ST_CONNECTING;
     s_last_error[0] = '\0';
+    s_err_kind = SSH_ERR_NONE;
+    s_hostkey_new = false;
     s_hostkey_fp[0] = '\0';
     s_hostkey_type[0] = '\0';
     s_rx_bytes = 0;
@@ -2634,6 +2742,75 @@ const char *ssh_client_hostkey_fp(void)
 const char *ssh_client_hostkey_type(void)
 {
     return s_hostkey_type;
+}
+
+SSH_ERR_KIND_E ssh_client_err_kind(void)
+{
+    return s_err_kind;
+}
+
+bool ssh_client_hostkey_new(void)
+{
+    return s_hostkey_new;
+}
+
+int ssh_client_forget_hostkey(const char *host)
+{
+    char key[128];
+    size_t i;
+    int n = 0;
+
+    if (NULL == host || '\0' == host[0]) {
+        return 0;
+    }
+    /* KV 没有列举接口，只能按已知键名逐个删：两种带类型的键 + 旧版无类型键。
+     * 旧键必须一起删——不删的话"信任新指纹"后重连，新键虽写上了，但只要新键
+     * 写失败（flash 满等）就又会撞上旧的"类型未知"记录，永远连不上 */
+    for (i = 0; i < sizeof(s_hostkey_types) / sizeof(s_hostkey_types[0]); i++) {
+        __ssh_hostkey_kv_key(key, sizeof(key), host, s_hostkey_types[i]);
+        if (0 == tal_kv_del(key)) {
+            n++;
+        }
+    }
+    __ssh_hostkey_kv_key(key, sizeof(key), host, NULL);
+    if (0 == tal_kv_del(key)) {
+        n++;
+    }
+    PR_NOTICE("forget host key of %s: %d record(s) removed", host, n);
+    return n;
+}
+
+bool ssh_client_has_hostkey(const char *host)
+{
+    char key[128];
+    uint8_t *val = NULL;
+    size_t len = 0;
+    size_t i;
+    bool found = false;
+
+    if (NULL == host || '\0' == host[0]) {
+        return false;
+    }
+    for (i = 0; i < sizeof(s_hostkey_types) / sizeof(s_hostkey_types[0]) && !found; i++) {
+        __ssh_hostkey_kv_key(key, sizeof(key), host, s_hostkey_types[i]);
+        if (0 == tal_kv_get(key, &val, &len) && NULL != val && len > 0) {
+            found = true;
+        }
+        if (NULL != val) {
+            tal_kv_free(val);
+            val = NULL;
+        }
+    }
+    if (!found) {
+        __ssh_hostkey_kv_key(key, sizeof(key), host, NULL);
+        if (0 == tal_kv_get(key, &val, &len) && NULL != val && len > 0) {
+            found = true;
+        }
+        if (NULL != val) {
+            tal_kv_free(val);
+        }
+    }
+    return found;
 }
 
 const char *ssh_client_kex_info(void)
