@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# pre-commit：机密泄漏扫描（只扫 git diff --cached 的新增行）
+#
+# 由 tools/install_hooks.py 安装（core.hooksPath = tools/hooks），
+# 不要手工 cp 到 .git/hooks（那样不会跟着仓库走）。
+#
+# 跳过方式（仅在确认无误时使用）：
+#   git commit --no-verify
+# 或在命令前临时关闭（CI 里模拟时用）：
+#   SECRET_SCAN_SKIP=1 git commit ...
+#
+# 超时 60 秒：扫描器卡住时不阻塞提交，但会打印明显提示要求人工复核。
+
+set -u
+
+# 钩子所在目录是 tools/hooks，仓库根是上两级
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+SCANNER="$ROOT/tools/secret_scan.py"
+TIMEOUT_SEC=60
+
+if [ "${SECRET_SCAN_SKIP:-0}" = "1" ]; then
+  echo "[pre-commit] SECRET_SCAN_SKIP=1，已跳过机密扫描（请确认这是有意的）"
+  exit 0
+fi
+
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "[pre-commit] 找不到 python3，机密扫描无法执行。" >&2
+  echo "            装好 python3 后重试；若确认本次提交不含凭据，可用 --no-verify 跳过，" >&2
+  echo "            但**只在确认无误时**使用。" >&2
+  exit 1
+fi
+
+if [ ! -f "$SCANNER" ]; then
+  echo "[pre-commit] 找不到 $SCANNER" >&2
+  echo "            若确认本次提交不含凭据，可用 --no-verify 跳过，但**只在确认无误时**使用。" >&2
+  exit 1
+fi
+
+cd "$ROOT" || exit 1
+
+if command -v timeout >/dev/null 2>&1; then
+  timeout "$TIMEOUT_SEC" python3 "$SCANNER" --staged
+  rc=$?
+  if [ "$rc" -eq 124 ]; then
+    echo "" >&2
+    echo "[pre-commit] 机密扫描超过 ${TIMEOUT_SEC}s 超时，已放行本次提交。" >&2
+    echo "            请手工跑一次：python3 tools/secret_scan.py --staged" >&2
+    echo "            确认无误前不要用 --no-verify 之外的方式绕过；--no-verify 只在确认无误时使用。" >&2
+    exit 0
+  fi
+else
+  # 没有 timeout 命令（如 Git for Windows 的精简环境）：直接跑
+  python3 "$SCANNER" --staged
+  rc=$?
+fi
+
+if [ "$rc" -eq 0 ]; then
+  exit 0
+fi
+
+echo "" >&2
+echo "[pre-commit] 机密扫描未通过，提交已中止。" >&2
+echo "            处理办法：删除明文凭据 / 改成占位符或环境变量；" >&2
+echo "            确属误报时把条目写进 tools/secret_scan.allow 并注明原因。" >&2
+echo "            确认本次提交确实不含凭据时，可用 --no-verify 跳过——只在确认无误时使用。" >&2
+exit 1

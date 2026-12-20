@@ -1,0 +1,78 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  guards:
+    name: 静态护栏（机密扫描 / 设计系统 / 字表）
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # secret_scan --history 要扫全部历史 blob，浅克隆只有一个提交，必须取全量
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # 只依赖 Python 标准库，不装任何第三方包；固件编译需要 5G 的涂鸦 SDK，
+      # 不在 CI 里做（见 README 的仓库收录范围）。
+      - name: 环境自检
+        run: |
+          python3 --version
+          git --version
+          git rev-list --all --count
+
+      # R1~R7：私钥块、已知前缀令牌、涂鸦授权字段、口令赋值、私有/公网 IP、ssh 目标。
+      # 公网 IP 只算警告（R6），同一行有令牌时自动升级为失败。
+      - name: 机密扫描（工作区）
+        run: python3 tools/secret_scan.py --all
+
+      # 历史全量复核：扫 git rev-list --all 的每个 blob（用 git cat-file --batch 流式读）。
+      # 白名单条目及其原因见 tools/secret_scan.allow。
+      - name: 机密扫描（全历史）
+        run: python3 tools/secret_scan.py --history
+
+      # ds_lint.py 现状：只有 --strict 才会在有问题时 exit 1；默认永远 exit 0。
+      # 这里不用 --strict（存量 37 条 C3/C4 警告会让 CI 常红），而是包一层：
+      # 只把"违规数"（VIOLATION）当作失败条件，警告不计。
+      - name: 设计系统护栏（ds_lint，基线违规 0）
+        run: |
+          set -o pipefail
+          python3 tools/ds_lint.py --summary | tee /tmp/ds_lint.txt
+          python3 tools/ci_ds_lint_gate.py /tmp/ds_lint.txt
+
+      # font_audit.py 口径：有缺字形 exit 1。
+      # 已知存量误报：ui_app.c 注释里的 "§"（U+00A7）不在 lv_font_cjk_16 的 --symbols 里。
+      # 注释默认就被剥离（脚本不传 --comments），所以现在不会报；这里再加一层过滤，
+      # 防止将来有人加 --comments 或误报换到字符串字面量里导致 CI 无故变红。
+      # 过滤只针对"§ 的缺字形"这一条，不改 font_audit.py 的判定逻辑。
+      - name: 字表审计（font_audit）
+        run: |
+          set -o pipefail
+          python3 tools/font_audit.py src/TuyaOpen/apps/t5_terminal/src/ui_*.c \
+            | tee /tmp/font_audit.txt
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" -eq 0 ]; then
+            exit 0
+          fi
+          # 过滤掉 § 缺字形这一条；剩下的才是真失败
+          grep -v "缺字形 U+00A7 '§'" /tmp/font_audit.txt > /tmp/font_audit.filtered || true
+          if grep -q "缺字形" /tmp/font_audit.filtered; then
+            echo "[ci] font_audit 存在 § 之外的缺字形："
+            grep "缺字形" /tmp/font_audit.filtered
+            exit 1
+          fi
+          echo "[ci] font_audit 仅命中已知的 § 注释误报，视为通过"
+
+      # 钩子是否已随仓库分发（core.hooksPath 是本地配置，CI 里不装，只检查文件在位可执行）
+      - name: 钩子文件检查
+        run: |
+          test -x tools/hooks/pre-commit || { echo "tools/hooks/pre-commit 缺失或不可执行"; exit 1; }
+          python3 tools/install_hooks.py --check || true   # 本地未安装不算 CI 失败
+          python3 tools/secret_scan.py --list-rules
