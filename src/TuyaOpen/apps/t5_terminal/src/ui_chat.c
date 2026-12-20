@@ -343,12 +343,11 @@ void ui_chat_on_show(void)
     if (NULL == s_pg) {
         return;
     }
-    /* 首次进入放一条系统提示（未配置时引导去"配置"，r4a2 设计变更版） */
+    /* 首次进入放一条系统提示（r12：已配置不再引导去"配置"；未配置时引导） */
     if (!s_entered) {
         s_entered = true;
         if (llm_has_key()) {
-            log_add("", "输入问题后点「发送」。首次使用先点「配置」填 key 与服务地址。",
-                    UI_COL_TEXT_LO);
+            log_add("", "输入问题后点「发送」。", UI_COL_TEXT_LO);
         } else {
             log_add("", "还没有配置 API 密钥，点右上角「配置」填写", UI_COL_TEXT_LO);
         }

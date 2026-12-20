@@ -35,7 +35,7 @@
  *   / 公钥全文（key_app_pubkey_line，可换行，只读；未就绪显示"公钥未就绪"）/
  *   说明行（按公钥全文实际高度动态排位，lv_obj_update_layout 后取实际高）/
  *   认证方式切换（改全局 "ssh_cfg" 第 5 字段后立即落盘）/ 重置密钥
- *   （danger 二次确认，动作照设置页 reset_key_cb/reset_key_apply）/ 关闭。
+ *   （danger 二次确认；r12 起设置页 SSH 子页删除，本页是唯一入口）/ 关闭。
  *   r11b：两面板容器清 CLICKABLE（lv_obj 默认可点，满层面板会挡住页头返回键），
  *   返回键 = back_gate 关面板不放行。
  * - 连接形态（s_cfg_ok=true）：ui_ds_page_workspace(true) 沉浸（页头/状态行隐、
@@ -44,9 +44,9 @@
  *   (0,34) 320x336；键条 9 键 y=378。键盘让位（键盘顶页内 y=196，弹出时容器
  *   移 y=-216）、自动重连（3 s 退避）、终端渲染、断开清屏逻辑与 r3a 一致，
  *   本次未改动。连接期间没有列表入口，要换主机先"断开"。
- * - r11 起终端页不再挂 ui_sessions 会话覆盖层（VNC 页照旧用自己那份），也不
- *   再调用 ui_settings_apply_cfg / ui_settings_set_target；全局 "ssh_cfg" 的
- *   读写由本页直接经 cfg_store 完成（拆行/拼行自实现，不经设置页函数）。
+ * - r11 起终端页不再挂 ui_sessions 会话覆盖层（VNC 页照旧用自己那份）；全局
+ *   "ssh_cfg" 的读写由本页直接经 cfg_store 完成（拆行/拼行自实现，不经设置页
+ *   函数；r12 设置页 SSH 子页删除后，设置页侧的 apply_cfg/set_target 一并撤销）。
  */
 
 #include "ui_term.h"
@@ -775,7 +775,7 @@ static void host_panel_build(lv_obj_t *root)
     term_label(s_np, 0, 106, TERM_NP_LBL_W, "用户", UI_COL_TEXT_MID);
     term_label(s_np, 0, 158, TERM_NP_LBL_W, "密码", UI_COL_TEXT_MID);
     s_np_ta_host = ui_ds_textfield(s_pg, s_np, TERM_NP_TA_X, 44, TERM_NP_TA_W, 40,
-                                   "主机[:端口]，如 192.168.1.5 或 192.168.1.5:2222", 72, false);
+                                   "主机[:端口]，如 192.0.2.1 或 192.0.2.1:2222", 72, false);
     s_np_ta_user =
         ui_ds_textfield(s_pg, s_np, TERM_NP_TA_X, 96, TERM_NP_TA_W, 40, "用户名", 64, false);
     s_np_ta_pass =
@@ -814,8 +814,9 @@ static void pubkey_auth_cb(void *ud)
     page_status_flash(ssh_cfg_get_use_key() ? "认证方式：公钥" : "认证方式：密码", UI_DS_ST_INFO);
 }
 
-/* 重置密钥执行体（照设置页 reset_key_apply）：私钥存 KV "ssh_key_ec"，删除后
- * 重启由 key_app_init 重新生成并打印新公钥（key_app.h 未暴露运行时 reset） */
+/* 重置密钥执行体（r12 起设置页同名逻辑已删，此处为唯一实现）：私钥存 KV
+ * "ssh_key_ec"，删除后重启由 key_app_init 重新生成并打印新公钥
+ * （key_app.h 未暴露运行时 reset） */
 static void pubkey_reset_apply(void *ud)
 {
     (void)ud;

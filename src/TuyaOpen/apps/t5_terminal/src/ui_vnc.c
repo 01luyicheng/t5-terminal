@@ -37,6 +37,9 @@
  * - VNC 画布 + 触摸指针手势（长按右键/拖动）+ 键盘 RFB 转发、键条键值、
  *   vnc_client 协议层、断线重试（RETRYING 3 次）、帧拷链路、配置面板内部
  *   （布局/回填/保存/协议钮）、会话覆盖层业务行为全部不碰。
+ *
+ * r12 小修：配置面板容器清 CLICKABLE（满层面板默认可点会挡住页头返回键，同
+ * ui_term r11b）+ 页壳加 back_gate——面板开着时按返回只关面板，不回启动器。
  */
 
 #include "ui_vnc.h"
@@ -675,6 +678,19 @@ static void cfg_close_cb(void *ud)
     idle_refresh(); /* 主机/协议可能已变：未连接行的目标/说明/状态行跟着刷 */
 }
 
+/* r12：返回键拦截（与 ui_term.c term_back_gate 同构）：配置面板开着 → 先关
+ * 面板（走「关闭」钮同款 cfg_close_cb，含其既有保存语义）不放行导航，再按
+ * 一次返回才离开页面。r11b 教训：满层面板默认 CLICKABLE 会挡住页头返回键，
+ * 见 build_overlay */
+static bool vnc_back_gate(void)
+{
+    if (NULL != s_overlay && !lv_obj_has_flag(s_overlay, LV_OBJ_FLAG_HIDDEN)) {
+        cfg_close_cb(NULL);
+        return false;
+    }
+    return true;
+}
+
 /* 协议钮运行时同步：文本随协议切换，style 随协议切 TEAL（VNC）/PURPLE（RDP）
  * （M3.3：原"取 child(0) 改 label+手写 bg_color"收敛为组件 set_text/set_style） */
 static void __proto_btn_sync(void)
@@ -985,6 +1001,10 @@ static void build_overlay(lv_obj_t *page)
     ui_ds_btn_at(ov, 0, 216, 140, "保存并连接", UI_DS_BTN_PRIMARY, cfg_save_conn_cb);
     ui_ds_btn_at(ov, 156, 216, 140, "关闭", UI_DS_BTN_SECONDARY, cfg_close_cb);
 
+    /* r12（r11b 同款修复）：lv_obj 默认 CLICKABLE（liblvgl v9），满层面板会
+     * 挡住页头返回键——清掉，让返回键穿透到页壳（vnc_back_gate 负责关面板） */
+    lv_obj_remove_flag(ov, LV_OBJ_FLAG_CLICKABLE);
+
     /* RDP 入口：不实现原生 RDP 协议栈，走 xrdp 的 VNC 后端（仍是 RFB 客户端）；
      * 初始 TEAL，__proto_btn_sync 按协议切 TEAL/PURPLE */
     s_proto_btn = ui_ds_btn_at(ov, 0, 260, 296, "协议：VNC（原生 RFB）", UI_DS_BTN_TEAL, proto_cb);
@@ -1023,6 +1043,7 @@ lv_obj_t *ui_vnc_create(lv_obj_t *page)
      * 由页面按主机是否已配置写 */
     page_cfg.title = "VNC 远程";
     page_cfg.back = UI_DS_BACK_LAUNCHER;
+    page_cfg.back_gate = vnc_back_gate; /* r12：配置面板开着时返回只关面板 */
     page_cfg.primary_text = "配置";
     page_cfg.primary_cb = cfg_open_cb;
     page_cfg.status0 = "";

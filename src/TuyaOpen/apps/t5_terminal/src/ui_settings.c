@@ -1,17 +1,18 @@
 /**
  * @file ui_settings.c
- * @brief SET 页（r3）：中心页分组导航 + 5 个子页（Wi-Fi/SSH/网关/显示/关于）
+ * @brief SET 页（r3）：中心页分组导航 + 子页（Wi-Fi/网关/显示/关于，另挂
+ *        扫描/对话/AI 配置/蓝牙四个外部提供的页壳）
  *
- * SSH 配置除写入 KV（host\nport\nuser\npass\nuse_key）外，还供 TERM 页
- * 通过 ui_settings_apply_cfg() 取用，避免 TERM 重复解析。
+ * r12：SSH 连接子页删除——SSH 主机管理统一在 SSH 终端页（ui_term 主机列表），
+ * 全局 "ssh_cfg" KV 的读写由终端页经 cfg_store 直接完成，不再经本页。
  *
  * 布局（r3 中心页 + 子页）：页不再是一张长滚动页。中心页（hub，320x412）=
- * 标题"设置" + 两组 ui_ds_nav_row 卡片（Wi-Fi/SSH 连接/服务网关/AI 助手/蓝牙、
- * 显示与声音/关于，每行"名称……状态 >"）+ 底部操作结果行；5 个子页
- * （Wi-Fi/SSH 连接/服务网关/显示与声音/关于）= ui_ds_page_shell 骨架
- * （返回键 → sub_close），body 为竖向弹性列，初始隐藏。控件仍只在
- * ui_settings_create 里创建一次，子页切换只做挪容器/显隐（sub_open/sub_close）。
- * 键盘避让：SSH 密码行在键盘顶（屏幕 y=264）之下，聚焦时 ta_focus_cb 沿
+ * 标题"设置" + 两组 ui_ds_nav_row 卡片（Wi-Fi/服务网关/AI 助手/蓝牙、
+ * 显示与声音/关于，每行"名称……状态 >"）+ 底部操作结果行；子页
+ * = ui_ds_page_shell 骨架（返回键 → sub_close），body 为竖向弹性列，
+ * 初始隐藏。控件仍只在 ui_settings_create 里创建一次，子页切换只做
+ * 挪容器/显隐（sub_open/sub_close）。
+ * 键盘避让：密码类输入行在键盘顶（屏幕 y=264）之下，聚焦时 ta_focus_cb 沿
  * 祖先找可滚动的 body 滚动让位。500ms 定时器同时刷新中心页行值
  * （hub_refresh，文本没变不重绘）。
  */
@@ -28,9 +29,7 @@
 #include "ui_wifi.h"
 #include "gateway_client.h"
 #include "net_app.h"
-#include "key_app.h"
 #include "fs_app.h" /* r3：关于页存储空间（fs_app_space 总量/可用） */
-#include "cfg_store.h" /* 阶段2-B：SSH 凭据 / 网关 token 的读写唯一入口 */
 #include "ui_theme.h" /* 波 1：设计令牌（内存信息行由状态栏迁入本页） */
 #include "ui_ds.h"    /* 阶段3-B：标签/文本框/按钮统一走 ui_ds 工厂 */
 #include "tal_api.h"
@@ -50,9 +49,6 @@
  * （构建产物名 t5_terminal_0.13.0 同源），工程无运行时可读版本宏 */
 #define SET_VERSION_STR "0.13.0"
 
-#define SSH_CFG_KV_KEY "ssh_cfg"
-#define SSH_CFG_KV_LEN 256
-
 /* ---------- 全局铃声音量三档（v0.12.1 惊艳包 B）----------
  * KV `bell_vol` 0/1/2（安静/标准/最大，默认标准）；系数表为唯一权威取值。
  * 消费点见 ui_settings.h 的 getter 注释；按键音 v0.13 再接（本批不做） */
@@ -66,16 +62,9 @@ static const uint32_t BELL_VOL_GAIN[3] = {30, 70, 100};
 
 static lv_obj_t *s_ssid_ta = NULL;
 static lv_obj_t *s_wpass_ta = NULL;
-static lv_obj_t *s_host_ta = NULL;
-static lv_obj_t *s_port_ta = NULL;
-static lv_obj_t *s_user_ta = NULL;
-static lv_obj_t *s_pass_ta = NULL;
 
-static lv_obj_t *s_auth_btn = NULL;
-static lv_obj_t *s_auth_lbl = NULL;
 static lv_obj_t *s_msg_lbl = NULL;
 static lv_obj_t *s_wifi_lbl = NULL;
-static lv_obj_t *s_key_lbl = NULL;
 static lv_obj_t *s_idle_btn = NULL;
 static lv_obj_t *s_idle_lbl = NULL;
 static lv_obj_t *s_exempt_btn = NULL;
@@ -90,8 +79,6 @@ static lv_obj_t *s_bright_lbl = NULL;
 /* 波 2b：危险操作二次确认弹窗（UI_MODAL 规范：黑 60% 遮罩 + 300 面板） */
 static lv_obj_t *s_confirm = NULL;
 static void (*s_confirm_ok_fn)(void) = NULL;
-
-static bool s_use_key = false;
 
 /* ---------- v0.13 ECS 服务网关分组（HOST/TOKEN/测连/指纹重置）----------
  * 布局紧凑塞进设置页中部空隙：HOST/TOKEN 两行输入 + 一行操作钮（测连/指纹
@@ -113,25 +100,25 @@ static bool s_ai_cfg_from_chat = false; /* 配置页来源：true=从对话页�
 
 /* ---------- r3：中心页（hub）+ 子页（shell）导航结构 ----------
  * 控件仍只建一次（ui_settings_create 内），改的是挂载容器与显隐：hub 常驻
- * 分组列表；5 个子页 = ui_ds_page_shell 骨架（back=UI_DS_BACK_CB → sub_close）。
- * 打开 = 隐 hub + 显子页 + msg 行挪到子页 body 底部；关闭逆向。 */
+ * 分组列表；子页 = ui_ds_page_shell 骨架（back=UI_DS_BACK_CB → sub_close）。
+ * 打开 = 隐 hub + 显子页 + msg 行挪到子页 body 底部；关闭逆向。
+ * r12：SET_SUB_SSH 删除（SSH 主机管理在终端页），其后枚举值前移。 */
 typedef enum {
     SET_SUB_WIFI = 0,
-    SET_SUB_SSH,
     SET_SUB_GW,
     SET_SUB_DISP,
     SET_SUB_ABOUT,
-    SET_SUB_WIFI_SCAN, /* r4a1：Wi-Fi 扫描列表（ui_wifi 提供，第 6 子页） */
-    SET_SUB_CHAT,      /* r4a2：AI 助手对话子页（ui_chat 提供页壳，第 7 子页） */
-    SET_SUB_AI_CFG,    /* r4a2：AI 配置子页（本文件表单自建，第 8 子页） */
-    SET_SUB_BT,        /* r4a3：蓝牙子页（ui_bt 提供页壳，第 9 子页） */
+    SET_SUB_WIFI_SCAN, /* r4a1：Wi-Fi 扫描列表（ui_wifi 提供） */
+    SET_SUB_CHAT,      /* r4a2：AI 助手对话子页（ui_chat 提供页壳） */
+    SET_SUB_AI_CFG,    /* r4a2：AI 配置子页（本文件表单自建） */
+    SET_SUB_BT,        /* r4a3：蓝牙子页（ui_bt 提供页壳） */
     SET_SUB_N
 } set_sub_e;
 
-#define SET_NAV_N 7 /* 中心页行数：5 + 2 */
+#define SET_NAV_N 6 /* 中心页行数：4 + 2 */
 
 static lv_obj_t *s_hub = NULL;                  /* 中心页容器 320x412 */
-static lv_obj_t *s_nav_row[SET_NAV_N] = {0};    /* 中心页 7 行 */
+static lv_obj_t *s_nav_row[SET_NAV_N] = {0};    /* 中心页 6 行 */
 static char s_hub_txt[SET_NAV_N][24] = {{0}};   /* 行状态值缓存（没变不重绘） */
 static ui_ds_page_t *s_sub_pg[SET_SUB_N] = {0}; /* 子页 shell */
 static lv_obj_t *s_sub_body[SET_SUB_N] = {0};   /* 子页 body（flex 列） */
@@ -264,90 +251,7 @@ static void confirm_show(const char *text, const char *ok_text, void (*on_ok)(vo
     s_confirm_ok_fn = on_ok;
 }
 
-/* ---------- r3b D8：SSH 公钥全文查看面板（仿 confirm_show：遮罩 + 面板） ---------- */
-
-static lv_obj_t *s_key_panel = NULL; /* scrim 根；删除即整组回收 */
-
-static void key_view_close(void)
-{
-    if (NULL != s_key_panel) {
-        lv_obj_del(s_key_panel);
-        s_key_panel = NULL;
-    }
-}
-
-static void key_view_close_cb(lv_event_t *e)
-{
-    (void)e;
-    key_view_close();
-}
-
-/* 点公钥行弹出全文：正文超一屏时面板可竖向滚动，保证最后一行可见 */
-static void key_view_cb(lv_event_t *e)
-{
-    lv_obj_t *scrim = NULL;
-    lv_obj_t *panel = NULL;
-    lv_obj_t *lbl = NULL;
-    const char *pub = key_app_pubkey_line();
-
-    (void)e;
-    key_view_close(); /* 幂等 */
-
-    scrim = lv_obj_create(lv_screen_active());
-    lv_obj_remove_style_all(scrim);
-    lv_obj_set_pos(scrim, 0, 0);
-    lv_obj_set_size(scrim, 320, 480);
-    lv_obj_set_style_bg_color(scrim, lv_color_hex(UI_COL_MODAL_SCRIM), 0);
-    lv_obj_set_style_bg_opa(scrim, UI_MODAL_SCRIM_OPA, 0);
-    lv_obj_add_flag(scrim, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(scrim, key_view_close_cb, LV_EVENT_CLICKED, NULL);
-
-    panel = lv_obj_create(scrim);
-    lv_obj_set_pos(panel, 10, 80);
-    lv_obj_set_size(panel, UI_MODAL_PANEL_W, 320);
-    lv_obj_set_style_bg_color(panel, lv_color_hex(UI_COL_PANEL), 0);
-    lv_obj_set_style_radius(panel, UI_RADIUS_MODAL, 0);
-    lv_obj_set_style_border_color(panel, lv_color_hex(UI_COL_BORDER), 0);
-    lv_obj_set_style_border_width(panel, 1, 0);
-    /* R4：默认主题自带 pad（约 13px）+ 可滚动，把正文顶出面板右缘（实测
-     * [36..311] 比面板右边 310 还宽 1px）并触发滚动条。pad 归一 12、关滚动。
-     * LVGL 子件 pos 相对 content 区原点（面板 + 边框 1 + pad 12 = +13），
-     * pos 按"面板内目标坐标 - 13"反算：标题/正文/关闭落到面板内 (13,13)/
-     * (12,44)/(16,272)，正文 x 23..298（左右各留 12px），不再出滚动条 */
-    lv_obj_set_style_pad_all(panel, 12, 0);
-    lv_obj_remove_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
-
-    lbl = label_new(panel, "SSH 公钥", UI_COL_TEXT_HI);
-    lv_obj_set_pos(lbl, 0, 0);
-
-    /* 正文标签高度自适应（LV_SIZE_CONTENT），宽度 = 面板宽 - 24 */
-    lbl = label_new(panel, (NULL != pub) ? pub : "", UI_COL_TEXT_MID);
-    lv_obj_set_pos(lbl, 0, 31);
-    lv_obj_set_width(lbl, UI_MODAL_PANEL_W - 24);
-    lv_label_set_long_mode(lbl, LV_LABEL_LONG_WRAP);
-
-    /* r4a1：面板高度随正文自适应（原固定 320 高、正文 140 时空一大块）：
-     * 取正文实际高 h → 关闭钮面板内 y = 44 + h + 16（content 原点偏移 13，
-     * 反算 pos = 47 + h）；面板高 = (44 + h + 16) + 40 + 12 = 112 + h */
-    {
-        lv_area_t ta = {0};
-        int body_h = 0;
-        int close_y = 0;
-
-        lv_obj_update_layout(lbl);
-        lv_obj_get_coords(lbl, &ta);
-        body_h = (int)ta.y2 - (int)ta.y1 + 1;
-        close_y = 47 + body_h;
-        btn_new(panel, 3, close_y, UI_MODAL_PANEL_W - 32, UI_MODAL_BTN_H, "关闭",
-                UI_DS_BTN_PRIMARY, key_view_close_cb);
-        lv_obj_set_size(panel, UI_MODAL_PANEL_W, 112 + body_h);
-    }
-
-    lv_obj_move_foreground(scrim);
-    s_key_panel = scrim;
-}
-
-/* 取文本框内容，并把换行替换成空格（KV 用 '\n' 分隔字段） */
+/* ---------- 取文本框内容，并把换行替换成空格（KV 用 '\n' 分隔字段） ---------- */
 static void text_copy(char *dst, size_t dst_len, lv_obj_t *ta)
 {
     const char *src = (ta != NULL) ? lv_textarea_get_text(ta) : "";
@@ -406,132 +310,11 @@ static void msg_clear(void)
 
 /* ---------- 配置 ---------- */
 
-static void cfg_from_ui(SSH_CFG_T *cfg)
+lv_obj_t *ui_settings_wifi_ssid_ta(void)
 {
-    char port_text[16] = {0};
-    long port = 0;
-
-    memset(cfg, 0, sizeof(*cfg));
-
-    text_copy(cfg->host, sizeof(cfg->host), s_host_ta);
-    text_copy(cfg->user, sizeof(cfg->user), s_user_ta);
-    text_copy(cfg->password, sizeof(cfg->password), s_pass_ta);
-
-    text_copy(port_text, sizeof(port_text), s_port_ta);
-    port = (port_text[0] != '\0') ? atol(port_text) : 0;
-    if (port < 1 || port > 65535) {
-        port = 22;
-    }
-    cfg->port = (uint16_t)port;
-    cfg->use_key = s_use_key;
-}
-
-int ui_settings_apply_cfg(SSH_CFG_T *cfg)
-{
-    if (NULL == cfg) {
-        return -1;
-    }
-    cfg_from_ui(cfg);
-
-    return (cfg->host[0] != '\0') ? 0 : -1;
-}
-
-void ui_settings_set_target(const SSH_CFG_T *cfg)
-{
-    char port_buf[8];
-
-    if (NULL == cfg) {
-        return;
-    }
-    if (NULL != s_host_ta) {
-        lv_textarea_set_text(s_host_ta, cfg->host);
-    }
-    if (NULL != s_port_ta) {
-        snprintf(port_buf, sizeof(port_buf), "%u", (unsigned)((0 != cfg->port) ? cfg->port : 22));
-        lv_textarea_set_text(s_port_ta, port_buf);
-    }
-    if (NULL != s_user_ta) {
-        lv_textarea_set_text(s_user_ta, cfg->user);
-    }
-    if (NULL != s_pass_ta && '\0' != cfg->password[0]) {
-        lv_textarea_set_text(s_pass_ta, cfg->password);
-    }
-
-    s_use_key = cfg->use_key;
-    if (NULL != s_auth_lbl) {
-        lv_label_set_text(s_auth_lbl, s_use_key ? "公钥认证" : "密码认证");
-    }
-    if (NULL != s_auth_btn) {
-        ui_ds_btn_set_style(s_auth_btn, s_use_key ? UI_DS_BTN_PRIMARY : UI_DS_BTN_SECONDARY);
-    }
-    msg_set("已切换目标主机", UI_COL_TEXT_MID);
-}
-
-lv_obj_t *ui_settings_selftest_ta(void)
-{
-    /* P2 键盘自测借用 host 框（见 ui_settings.h 注释）：调用方负责恢复原文本 */
-    return s_host_ta;
-}
-
-/* 从 KV 的 host\nport\nuser\npass\nuse_key 恢复界面（密码属凭据，经 cfg_store 读） */
-static void load_ssh_cfg(void)
-{
-    char buf[SSH_CFG_KV_LEN + 1];
-    size_t n = 0;
-
-    if (CFG_STORE_OK != cfg_store_get_cred(SSH_CFG_KV_KEY, buf, sizeof(buf), &n) || 0 == n) {
-        return;
-    }
-
-    char *p = buf;
-    char *line = NULL;
-    char *nl = NULL;
-
-    /* host */
-    nl = strchr(p, '\n');
-    if (nl != NULL) {
-        *nl = '\0';
-    }
-    lv_textarea_set_text(s_host_ta, p);
-    if (nl == NULL) {
-        return;
-    }
-    p = nl + 1;
-
-    /* port */
-    line = p;
-    nl = strchr(p, '\n');
-    if (nl == NULL) {
-        return;
-    }
-    *nl = '\0';
-    lv_textarea_set_text(s_port_ta, line);
-    p = nl + 1;
-
-    /* user */
-    line = p;
-    nl = strchr(p, '\n');
-    if (nl == NULL) {
-        return;
-    }
-    *nl = '\0';
-    lv_textarea_set_text(s_user_ta, line);
-    p = nl + 1;
-
-    /* password */
-    line = p;
-    nl = strchr(p, '\n');
-    if (nl == NULL) {
-        return;
-    }
-    *nl = '\0';
-    lv_textarea_set_text(s_pass_ta, line);
-    p = nl + 1;
-
-    /* use_key */
-    s_use_key = (atoi(p) != 0);
-    lv_label_set_text(s_auth_lbl, s_use_key ? "公钥认证" : "密码认证");
-    ui_ds_btn_set_style(s_auth_btn, s_use_key ? UI_DS_BTN_PRIMARY : UI_DS_BTN_SECONDARY);
+    /* P2 键盘自测借用 Wi-Fi SSID 框（见 ui_settings.h 注释）：调用方负责
+     * 恢复原文本，不触发保存 */
+    return s_ssid_ta;
 }
 
 static void load_wifi_cfg(void)
@@ -557,7 +340,6 @@ static void load_wifi_cfg(void)
  * 设置页零重绘。文本变了才刷新。三个缓冲各自独立（长度差异大，复用同一缓冲
  * 需处理前缀，直接各留一份更直白）。内存项含动态数字，变化时才写。 */
 static char s_wifi_txt[120] = {0};
-static char s_key_txt[120] = {0};
 static char s_mem_txt[48] = {0};
 
 static void status_set_text(lv_obj_t *lbl, const char *txt, char *cache, size_t cache_sz)
@@ -576,7 +358,6 @@ static void status_refresh(void)
 {
     NET_APP_STATE_E st = net_app_state();
     const char *ip = net_app_ip();
-    const char *pub = key_app_pubkey_line();
     char buf[120];
     uint32_t color = UI_COL_TEXT_MID;
 
@@ -613,16 +394,6 @@ static void status_refresh(void)
     status_set_text(s_wifi_lbl, buf, s_wifi_txt, sizeof(s_wifi_txt));
     lv_obj_set_style_text_color(s_wifi_lbl, lv_color_hex(color), 0);
 
-    /* r3b D8：公钥全文移入点击弹出的信息面板，行内只放入口文案 */
-    if (NULL == pub || '\0' == pub[0]) {
-        status_set_text(s_key_lbl, "公钥：未就绪", s_key_txt, sizeof(s_key_txt));
-        color = UI_COL_TEXT_MID;
-    } else {
-        status_set_text(s_key_lbl, "公钥（点击查看）", s_key_txt, sizeof(s_key_txt));
-        color = UI_COL_ACCENT;
-    }
-    lv_obj_set_style_text_color(s_key_lbl, lv_color_hex(color), 0);
-
     /* 波 1：内存只读行（原状态栏右侧迁入）。格式沿用状态栏旧文案（字表已
      * 核对）：内存=SRAM 空闲，斜杠后=PSRAM 空闲；三级灰只读，不可交互 */
     if (NULL != s_mem_lbl) {
@@ -658,17 +429,15 @@ static void hub_set(int idx, const char *txt)
 static void hub_refresh(void)
 {
     char buf[64];
-    const char *host = (NULL != s_host_ta) ? lv_textarea_get_text(s_host_ta) : "";
 
     hub_set(0, (NET_APP_ONLINE == net_app_state()) ? "已连接" : "未连接");
-    /* r3b D1：只显示主机地址（拼用户名会被截成 luyicheng@19...） */
-    hub_set(1, (NULL == host || '\0' == host[0]) ? "未设置" : host);
-    hub_set(2, gw_available() ? "已连接" : "未连接");
-    hub_set(3, llm_has_key() ? "已配置" : "未配置");
-    hub_set(4, bt_app_enabled() ? "开" : "关");
+    /* r12：SSH 连接行删除（主机管理在 SSH 终端页），后续行前移一位 */
+    hub_set(1, gw_available() ? "已连接" : "未连接");
+    hub_set(2, llm_has_key() ? "已配置" : "未配置");
+    hub_set(3, bt_app_enabled() ? "开" : "关");
     snprintf(buf, sizeof(buf), "亮度 %d%%", (int)ui_power_brightness());
-    hub_set(5, buf);
-    /* 行 6（关于）无状态 */
+    hub_set(4, buf);
+    /* 行 5（关于）无状态 */
 }
 
 /* ---------- r3：子页显隐（中心页 ↔ 子页；控件与回调不动，只挪 msg 行） ---------- */
@@ -861,15 +630,6 @@ static void ta_focus_cb(lv_event_t *e)
     }
 }
 
-static void auth_cb(lv_event_t *e)
-{
-    (void)e;
-    s_use_key = !s_use_key;
-    lv_label_set_text(s_auth_lbl, s_use_key ? "公钥认证" : "密码认证");
-    ui_ds_btn_set_style(s_auth_btn, s_use_key ? UI_DS_BTN_PRIMARY : UI_DS_BTN_SECONDARY);
-    msg_set(s_use_key ? "认证方式：公钥" : "认证方式：密码", UI_COL_TEXT_MID);
-}
-
 /* r3b A1：Wi-Fi 页保存 = 写凭据 + 立即发起连接（原 save_cb 只存不连，用户
  * 填完点保存毫无反应）。net_app_wifi_connect 返回 tal_wifi_station_connect
  * 的返回值：0（OPRT_OK）=已发起，非 0=未能发起。
@@ -919,33 +679,6 @@ static void wifi_save_cb(lv_event_t *e)
         PR_ERR("SET wifi connect not started: %d", rt);
     }
     status_refresh();
-}
-
-/* r3b A2：SSH 页保存只管 SSH（Wi-Fi 走 wifi_save_cb），职责分离 */
-static void ssh_save_cb(lv_event_t *e)
-{
-    SSH_CFG_T cfg;
-    char kv[SSH_CFG_KV_LEN];
-    int krt = 0;
-
-    (void)e;
-    cfg_from_ui(&cfg);
-    if ('\0' == cfg.host[0]) {
-        msg_set("请先填写主机", UI_COL_WARN);
-        return;
-    }
-    snprintf(kv, sizeof(kv), "%s\n%u\n%s\n%s\n%d", cfg.host, (unsigned)cfg.port, cfg.user,
-             cfg.password, cfg.use_key ? 1 : 0);
-    /* 凭据含 SSH 密码：经 cfg_store 落盘；if_changed 避免"打开→保存"空写 flash */
-    krt = cfg_store_set_cred_if_changed(SSH_CFG_KV_KEY, kv, strlen(kv));
-    if (0 != krt) {
-        msg_set("保存失败：存储写入出错", UI_COL_ERR_TEXT);
-        PR_ERR("SET ssh save failed: kv=%d", krt);
-    } else {
-        msg_set("SSH 配置已保存", UI_COL_OK);
-        PR_NOTICE("SET saved ssh_cfg: host=%s port=%u key=%d", cfg.host, (unsigned)cfg.port,
-                  cfg.use_key ? 1 : 0);
-    }
 }
 
 /* 忘记（清 Wi-Fi 凭据）的执行体：confirm_show 确认后才走到这里 */
@@ -1116,37 +849,6 @@ static void scan_pick_cb(int idx)
 static void wifi_scan_cb(void)
 {
     sub_open(SET_SUB_WIFI_SCAN);
-}
-
-/* 重置密钥的执行体：confirm_show 确认后才走到这里 */
-static void reset_key_apply(void)
-{
-    int drt = 0;
-
-    /* key_app.h 没有暴露 key_app_reset()：按其头文件约定，私钥存在 KV "ssh_key_ec"，
-     * 删掉它并提示重启，key_app_init() 下次启动会重新生成并打印新公钥 */
-    if (0 != key_app_init()) {
-        msg_set("密钥初始化失败，未重置", UI_COL_ERR_TEXT);
-        PR_ERR("SET key init failed, cannot reset");
-        return;
-    }
-
-    drt = cfg_store_set_cred("ssh_key_ec", NULL, 0); /* len=0 → 删除该凭据 */
-    if (CFG_STORE_OK != drt) {
-        msg_set("密钥重置失败", UI_COL_ERR_TEXT);
-        PR_ERR("SET key reset failed: %d", drt);
-    } else {
-        msg_set("密钥已删除，重启后请重新添加公钥", UI_COL_WARN);
-        PR_NOTICE("SET key deleted from kv, reboot to regenerate and re-add the pubkey");
-    }
-    status_refresh();
-}
-
-/* 波 2b：删私钥不可逆（本机登录凭据全失效），加二次确认（UI_MODAL 规范） */
-static void reset_key_cb(lv_event_t *e)
-{
-    (void)e;
-    confirm_show("确认重置密钥？删除后需重新添加公钥，重启生效。", "确认重置", reset_key_apply);
 }
 
 /* ---------- v0.13 ECS 服务网关分组 ---------- */
@@ -1548,8 +1250,8 @@ static void sub_shell_new(int idx, lv_obj_t *page, const char *title, void (*on_
     lv_obj_set_style_pad_top(s_sub_body[idx], UI_PAD_PAGE, 0);
     lv_obj_set_style_pad_bottom(s_sub_body[idx], UI_PAD_PAGE, 0);
     lv_obj_set_style_pad_row(s_sub_body[idx], UI_GAP, 0);
-    /* 竖向可滚动：SSH 密码行在键盘顶（屏幕 264）之下，聚焦时 ta_focus_cb
-     * 沿祖先找到 body 滚动让位（SSH 页另加大 pad_bottom 给行程，见 create） */
+    /* 竖向可滚动：密码类输入行在键盘顶（屏幕 264）之下，聚焦时 ta_focus_cb
+     * 沿祖先找到 body 滚动让位 */
     lv_obj_add_flag(s_sub_body[idx], LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_scroll_dir(s_sub_body[idx], LV_DIR_VER);
 
@@ -1563,8 +1265,6 @@ lv_obj_t *ui_settings_create(lv_obj_t *page)
     lv_obj_t *lbl = NULL;
     lv_obj_t *card = NULL;
     lv_obj_t *row = NULL;
-    static const char *ssh_names[4] = {"主机", "端口", "用户", "密码"};
-    lv_obj_t **ssh_tas[4] = {&s_host_ta, &s_port_ta, &s_user_ta, &s_pass_ta};
     char buf[48];
     uint64_t fs_total = 0;
     uint64_t fs_free = 0;
@@ -1578,28 +1278,27 @@ lv_obj_t *ui_settings_create(lv_obj_t *page)
     lv_obj_set_style_text_color(lbl, lv_color_hex(UI_COL_ACCENT), 0);
     lv_obj_set_pos(lbl, UI_PAD_PAGE, 8);
 
-    /* 第一组（5 行，y41..281）：Wi-Fi/SSH 连接/服务网关/AI 助手/蓝牙 */
-    card = card_new(s_hub, UI_PAD_PAGE, 41, SET_CARD_W, 5 * SET_NAV_H);
+    /* 第一组（4 行，y41..233）：Wi-Fi/服务网关/AI 助手/蓝牙（r12：SSH 连接行
+     * 删除，主机管理在 SSH 终端页） */
+    card = card_new(s_hub, UI_PAD_PAGE, 41, SET_CARD_W, 4 * SET_NAV_H);
     s_nav_row[0] = ui_ds_nav_row(card, "Wi-Fi", hub_nav_cb);
     lv_obj_set_user_data(s_nav_row[0], (void *)(intptr_t)SET_SUB_WIFI);
-    s_nav_row[1] = ui_ds_nav_row(card, "SSH 连接", hub_nav_cb);
-    lv_obj_set_user_data(s_nav_row[1], (void *)(intptr_t)SET_SUB_SSH);
-    s_nav_row[2] = ui_ds_nav_row(card, "服务网关", hub_nav_cb);
-    lv_obj_set_user_data(s_nav_row[2], (void *)(intptr_t)SET_SUB_GW);
+    s_nav_row[1] = ui_ds_nav_row(card, "服务网关", hub_nav_cb);
+    lv_obj_set_user_data(s_nav_row[1], (void *)(intptr_t)SET_SUB_GW);
     /* r4a2：AI 助手改走统一导航（sub_open(SET_SUB_CHAT)）——未配置时对话页
      * 内有引导提示 + 页头「配置」按钮，无需跳过子页；r4a3：蓝牙同走统一导航
      * （sub_open(SET_SUB_BT)，ui_bt 已迁为子页，ui_bt_open 覆盖层废除） */
-    s_nav_row[3] = ui_ds_nav_row(card, "AI 助手", hub_nav_cb);
-    lv_obj_set_user_data(s_nav_row[3], (void *)(intptr_t)SET_SUB_CHAT);
-    s_nav_row[4] = ui_ds_nav_row(card, "蓝牙", hub_nav_cb);
-    lv_obj_set_user_data(s_nav_row[4], (void *)(intptr_t)SET_SUB_BT);
+    s_nav_row[2] = ui_ds_nav_row(card, "AI 助手", hub_nav_cb);
+    lv_obj_set_user_data(s_nav_row[2], (void *)(intptr_t)SET_SUB_CHAT);
+    s_nav_row[3] = ui_ds_nav_row(card, "蓝牙", hub_nav_cb);
+    lv_obj_set_user_data(s_nav_row[3], (void *)(intptr_t)SET_SUB_BT);
 
-    /* 第二组（2 行，y295..391）：显示与声音/关于 */
-    card = card_new(s_hub, UI_PAD_PAGE, 295, SET_CARD_W, 2 * SET_NAV_H);
-    s_nav_row[5] = ui_ds_nav_row(card, "显示与声音", hub_nav_cb);
-    lv_obj_set_user_data(s_nav_row[5], (void *)(intptr_t)SET_SUB_DISP);
-    s_nav_row[6] = ui_ds_nav_row(card, "关于", hub_nav_cb);
-    lv_obj_set_user_data(s_nav_row[6], (void *)(intptr_t)SET_SUB_ABOUT);
+    /* 第二组（2 行，y247..343，与第一组保持 14px 间距）：显示与声音/关于 */
+    card = card_new(s_hub, UI_PAD_PAGE, 247, SET_CARD_W, 2 * SET_NAV_H);
+    s_nav_row[4] = ui_ds_nav_row(card, "显示与声音", hub_nav_cb);
+    lv_obj_set_user_data(s_nav_row[4], (void *)(intptr_t)SET_SUB_DISP);
+    s_nav_row[5] = ui_ds_nav_row(card, "关于", hub_nav_cb);
+    lv_obj_set_user_data(s_nav_row[5], (void *)(intptr_t)SET_SUB_ABOUT);
 
     /* 底部操作结果行（y391..411，屏幕 459..479；打开子页时挪到子页 body）。
      * r3b B1：默认隐藏（空文本），只有 msg_set 有话要说时才出现 */
@@ -1610,9 +1309,9 @@ lv_obj_t *ui_settings_create(lv_obj_t *page)
     msg_clear();
 
     /* ============ 子页骨架（初始隐藏；shell 根 320x412 挂 tab 页） ============ */
-    /* r9：Wi-Fi 子页页头主操作 = "扫描"（与扫描页/蓝牙页同形态） */
+    /* r9：Wi-Fi 子页页头主操作 = "扫描"（与扫描页/蓝牙页同形态）。
+     * r12：SSH 连接子页删除（SSH 主机管理在终端页） */
     sub_shell_new(SET_SUB_WIFI, page, "Wi-Fi", sub_close, "扫描", wifi_scan_cb);
-    sub_shell_new(SET_SUB_SSH, page, "SSH 连接", sub_close, NULL, NULL);
     sub_shell_new(SET_SUB_GW, page, "服务网关", sub_close, NULL, NULL);
     sub_shell_new(SET_SUB_DISP, page, "显示与声音", sub_close, NULL, NULL);
     sub_shell_new(SET_SUB_ABOUT, page, "关于", sub_close, NULL, NULL);
@@ -1650,28 +1349,6 @@ lv_obj_t *ui_settings_create(lv_obj_t *page)
          * 主操作槽（sub_shell_new 的 primary 参数），逻辑不变 */
         btn_new(row, 0, 0, 140, UI_TOUCH_MIN, "保存", UI_DS_BTN_PRIMARY, wifi_save_cb);
         btn_new(row, 156, 0, 140, UI_TOUCH_MIN, "忘记", UI_DS_BTN_DANGER, forget_cb);
-    }
-
-    /* ---- SSH 连接子页：主机/端口/用户/密码 四行 + 公钥行 + 认证/保存/重置密钥 ---- */
-    {
-        lv_obj_t *body = s_sub_body[SET_SUB_SSH];
-
-        for (int i = 0; i < 4; i++) {
-            form_row(body, ssh_names[i], ssh_tas[i], (3 == i));
-        }
-        lv_textarea_set_text(s_port_ta, "22");
-        /* r3b D8：公钥全文移入点击弹出的信息面板，行只做入口（整行可点） */
-        s_key_lbl = line_new(body, "公钥：未就绪", UI_COL_ACCENT);
-        lv_obj_add_flag(s_key_lbl, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_add_event_cb(s_key_lbl, key_view_cb, LV_EVENT_CLICKED, NULL);
-        row = btn_row_new(body);
-        s_kbd_anchor[SET_SUB_SSH] = row; /* C1：锚点 = 末输入框后的按钮行 */
-        /* r3b D2/D3：三等分 94 宽（x=0/101/202），认证按钮文案去前缀 */
-        s_auth_btn = btn_new(row, 0, 0, 94, UI_TOUCH_MIN, "密码认证", UI_DS_BTN_SECONDARY,
-                             auth_cb);
-        s_auth_lbl = lv_obj_get_child(s_auth_btn, 0);
-        btn_new(row, 101, 0, 94, UI_TOUCH_MIN, "保存", UI_DS_BTN_PRIMARY, ssh_save_cb);
-        btn_new(row, 202, 0, 94, UI_TOUCH_MIN, "重置密钥", UI_DS_BTN_DANGER, reset_key_cb);
     }
 
     /* ---- 服务网关子页：地址 / 令牌 两行 + 可用状态行 + 测连/保存/指纹重置 ---- */
@@ -1825,7 +1502,6 @@ lv_obj_t *ui_settings_create(lv_obj_t *page)
     }
 
     load_wifi_cfg();
-    load_ssh_cfg();
     load_gw_cfg();
     power_labels_refresh();
     status_refresh();
@@ -1833,7 +1509,7 @@ lv_obj_t *ui_settings_create(lv_obj_t *page)
     lv_timer_create(status_timer_cb, 500, NULL);
     lv_timer_create(kbd_hide_timer_cb, 100, NULL); /* C4：键盘收起回弹检测 */
 
-    PR_NOTICE("SET page ready: hub + %d sub pages, kv key=%s", SET_SUB_N, SSH_CFG_KV_KEY);
+    PR_NOTICE("SET page ready: hub + %d sub pages", SET_SUB_N);
 
     return page;
 }
@@ -1882,5 +1558,4 @@ void ui_settings_on_hide(void)
      * 页根），on_hide 不关会残留在新页之上遮住整屏。confirm_close 幂等，
      * 无弹窗时安全空操作。 */
     confirm_close();
-    key_view_close(); /* D8 公钥面板同挂屏幕级：切页不关会残留遮住整屏（同 P3-4） */
 }

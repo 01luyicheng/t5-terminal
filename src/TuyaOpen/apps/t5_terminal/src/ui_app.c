@@ -54,6 +54,7 @@
 #include "camera_app.h"
 #include "net_app.h"
 #include "ssh_client.h"
+#include "cfg_store.h" /* r12：P4 自测直读全局 "ssh_cfg" KV（设置页 SSH 子页已删） */
 #include "vnc_client.h"
 #include "key_app.h"
 #include "vt.h"
@@ -747,6 +748,79 @@ void ui_app_create(void)
 
 /* ---------- 板上自测 ---------- */
 
+/* P4 自测读全局 "ssh_cfg"（host\nport\nuser\npass\nuse_key）。
+ * r12：设置页 SSH 子页删除、ui_settings_apply_cfg 撤销，自测改为直接经
+ * cfg_store 读 KV 拆行（语义同旧 apply_cfg：端口空/越界 → 22；host 空 → -1） */
+static int selftest_ssh_cfg_load(SSH_CFG_T *cfg)
+{
+    char buf[257];
+    char *p = buf;
+    char *nl = NULL;
+    long port = 0;
+
+    if (NULL == cfg) {
+        return -1;
+    }
+    memset(cfg, 0, sizeof(*cfg));
+    if (CFG_STORE_OK != cfg_store_get_cred("ssh_cfg", buf, sizeof(buf) - 1, NULL) ||
+        '\0' == buf[0]) {
+        return -1;
+    }
+    buf[sizeof(buf) - 1] = '\0';
+
+    /* host */
+    nl = strchr(p, '\n');
+    if (NULL != nl) {
+        *nl = '\0';
+    }
+    snprintf(cfg->host, sizeof(cfg->host), "%s", p);
+    if (NULL == nl) {
+        return ('\0' != cfg->host[0]) ? 0 : -1;
+    }
+    p = nl + 1;
+
+    /* port */
+    nl = strchr(p, '\n');
+    if (NULL != nl) {
+        *nl = '\0';
+    }
+    port = ('\0' != p[0]) ? atol(p) : 0;
+    if (port < 1 || port > 65535) {
+        port = 22;
+    }
+    cfg->port = (uint16_t)port;
+    if (NULL == nl) {
+        return 0;
+    }
+    p = nl + 1;
+
+    /* user */
+    nl = strchr(p, '\n');
+    if (NULL != nl) {
+        *nl = '\0';
+    }
+    snprintf(cfg->user, sizeof(cfg->user), "%s", p);
+    if (NULL == nl) {
+        return 0;
+    }
+    p = nl + 1;
+
+    /* password */
+    nl = strchr(p, '\n');
+    if (NULL != nl) {
+        *nl = '\0';
+    }
+    snprintf(cfg->password, sizeof(cfg->password), "%s", p);
+    if (NULL == nl) {
+        return 0;
+    }
+    p = nl + 1;
+
+    /* use_key */
+    cfg->use_key = (0 != atoi(p));
+    return 0;
+}
+
 static int selftest_count_cb(const char *name, BOOL_T is_dir, uint32_t size, void *arg)
 {
     (void)name;
@@ -790,19 +864,20 @@ void ui_selftest(void)
     }
 
     /* 2. 键盘输入序列：a SHIFT b 1 123 ! DEL SPACE ENTER HIDE
-     * HOME 输入框 M2 已删（产品决策），借用配置页 SSH host 输入框，
-     * 测完恢复原文本，不污染 KV（KV 只在用户点"保存"时写） */
+     * HOME 输入框 M2 已删（产品决策）；r12 起 SSH host 框随设置页子页删除，
+     * 改借配置页 Wi-Fi SSID 输入框（常驻创建），测完恢复原文本，
+     * 不污染 KV（KV 只在用户点"保存"时写） */
     {
-        lv_obj_t *ta = ui_settings_selftest_ta();
+        lv_obj_t *ta = ui_settings_wifi_ssid_ta();
 
         if (ta == NULL) {
             ok = 0;
-            PR_ERR("P2 INPUT FAIL settings ta=NULL");
+            PR_ERR("P2 INPUT FAIL wifi ssid ta=NULL");
         } else {
-            char saved[128]; /* host 框允许 63 字符，64 会截断恢复文本（审查建议 8） */
+            char saved[128]; /* SSID 框允许 63 字符，64 会截断恢复文本（审查建议 8） */
 
             snprintf(saved, sizeof(saved), "%s", lv_textarea_get_text(ta));
-            /* host 框平时是单行模式（lv_textarea_set_one_line(true)），回车断言
+            /* SSID 框平时是单行模式（lv_textarea_set_one_line(true)），回车断言
              * 需临时放开多行；测完恢复单行并回填原文本 */
             lv_textarea_set_one_line(ta, false);
             lv_textarea_set_text(ta, "");
@@ -848,7 +923,7 @@ void ui_selftest(void)
                 PR_NOTICE("P2 KBD HIDE OK");
             }
 
-            lv_textarea_set_text(ta, saved); /* 恢复 host 字段原文本 */
+            lv_textarea_set_text(ta, saved); /* 恢复 SSID 字段原文本 */
             lv_textarea_set_one_line(ta, true);
         }
     }
@@ -1089,7 +1164,7 @@ void ui_selftest(void)
         if (NET_APP_ONLINE != net_app_state()) {
             w2env++;
         }
-        PR_NOTICE("W2 DL net=%s (real net->TF download: manual per INTEGRATION §9)",
+        PR_NOTICE("W2 DL net=%s (real net->TF download: manual per INTEGRATION sec9)",
                   net_app_state_text());
 
         /* --- 7.3 POMO：3 秒级迷你专注（mute 包裹，giveup 不记账不写盘） --- */
@@ -1230,9 +1305,11 @@ void ui_selftest(void)
 
         lv_vendor_disp_lock();
         ui_app_launch(UI_APP_ID_TERM);
-        int crt = ui_settings_apply_cfg(&cfg);
 
         lv_vendor_disp_unlock();
+
+        /* r12：改由本文件直接读 KV（selftest_ssh_cfg_load），不再依赖设置页控件 */
+        int crt = selftest_ssh_cfg_load(&cfg);
 
         if (0 != crt || '\0' == cfg.host[0]) {
             PR_NOTICE("P4 SSH skipped: no ssh_cfg in kv");
