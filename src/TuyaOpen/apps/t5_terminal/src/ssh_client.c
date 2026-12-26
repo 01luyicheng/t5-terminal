@@ -2335,8 +2335,13 @@ static void __ssh_thread(void *arg)
     if (s_abort) {
         s_state = SSH_ST_IDLE;
     } else if (OPRT_OK != rt && SSH_ST_ERROR != s_state) {
+        /* 认证失败只记类别不切状态（公钥失败还要回落密码），会话由这里收尾：
+         * 已归类的类别（如 SSH_ERR_AUTH）必须保留，只有完全没归类时才落
+         * UNKNOWN——否则界面会把"登录被拒"显示成通用的"连接失败" */
+        if (SSH_ERR_NONE == s_err_kind) {
+            s_err_kind = SSH_ERR_UNKNOWN;
+        }
         s_state = SSH_ST_ERROR;
-        s_err_kind = SSH_ERR_UNKNOWN;
         if ('\0' == s_last_error[0]) {
             snprintf(s_last_error, sizeof(s_last_error), "internal error %d", rt);
         }
