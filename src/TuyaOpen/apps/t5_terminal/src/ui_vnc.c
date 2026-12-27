@@ -72,9 +72,11 @@
 #define KEY_NUM      9
 #define PANEL_H      412
 
-/* 键盘让位：软键盘占屏幕 y>=264，页面容器顶在 y=68 → 键盘顶在页内 y=196 */
-#define VNC_KBD_TOP     196
-#define VNC_KBD_SHIFT_Y (VNC_KBD_TOP - PANEL_H) /* 键盘弹出时 s_conn_box 让位 y=-216 */
+/* 键盘让位：页面容器顶在屏幕 y=68。中文输入激活时软键盘顶 232（含 32 候选栏）
+ * → 页内 164；关闭时仍是 264 → 196。运行时统一取 ui_kbd_top_y()-VNC_PAGE_TOP。 */
+#define VNC_PAGE_TOP     68
+#define VNC_KBD_TOP      164 /* 中文输入激活时页内键盘顶（232-68）；关闭时动态 196 */
+#define VNC_KBD_SHIFT_Y  (VNC_KBD_TOP - PANEL_H) /* 激活时让位 -248（关闭时 -216） */
 
 #define KV_HOST      "vnc_host"
 #define KV_PASS      "vnc_pass"
@@ -127,6 +129,7 @@ static lv_obj_t *s_lbl_idle = NULL;   /* 未连接：提示行 */
 
 static bool s_conn_form = false; /* 当前形态：false=未连接 true=连接（沉浸） */
 static bool s_kbd_shift = false; /* 键盘弹出、s_conn_box 已让位 */
+static int s_kbd_shift_top = 0;  /* 上次让位时的键盘顶（IME 候选栏显隐会变） */
 
 /* 页壳状态行缓存：文案+语义色都没变就不重复 set */
 static char s_pstat[96];
@@ -606,13 +609,19 @@ static void form_apply(void)
  * 问题），所以单独补回。form_apply 首次进连接形态、定时器轮询、on_show 三处共用 */
 static void kbd_shift_apply(bool kbd)
 {
+    int top = 0;
+    int shift = 0;
+
     if (NULL == s_conn_box) {
         return;
     }
+    top = kbd ? ui_kbd_top_y() : 0;
+    shift = kbd ? (top - VNC_PAGE_TOP - PANEL_H) : 0;
     s_kbd_shift = kbd;
-    lv_obj_set_pos(s_conn_box, 0, kbd ? VNC_KBD_SHIFT_Y : 0);
+    s_kbd_shift_top = top;
+    lv_obj_set_pos(s_conn_box, 0, shift);
     if (NULL != s_info_bar) {
-        lv_obj_set_pos(s_info_bar, 0, kbd ? -VNC_KBD_SHIFT_Y : 0);
+        lv_obj_set_pos(s_info_bar, 0, -shift);
         if (kbd) {
             /* canvas 上移后其顶部会压到信息条这一带：信息条必须盖在上面 */
             lv_obj_move_foreground(s_info_bar);
@@ -625,8 +634,12 @@ static void kbd_shift_apply(bool kbd)
 static void kbd_shift_sync(void)
 {
     bool kbd = ui_kbd_is_visible();
+    int top = kbd ? ui_kbd_top_y() : 0;
 
-    if (kbd == s_kbd_shift || NULL == s_conn_box) {
+    if (NULL == s_conn_box) {
+        return;
+    }
+    if (kbd == s_kbd_shift && top == s_kbd_shift_top) {
         return;
     }
     kbd_shift_apply(kbd);

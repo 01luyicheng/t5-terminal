@@ -22,7 +22,7 @@
 #include <string.h>
 
 #define CHAT_LOG_MAX    10
-#define CHAT_KBD_TOP    264 /* 键盘顶（480 - 216，见 ui_kbd.c；同 ui_settings 口径） */
+#define CHAT_KBD_TOP    232 /* 开启中文输入时键盘顶（480 - 248，含 32 候选栏）；关时动态取 264 */
 #define CHAT_BODY_PAD_B 8   /* body 常态底部内边距（弹性列铺满用） */
 
 static ui_ds_page_t *s_pg = NULL;       /* 页壳（根容器常驻，显隐由设置页管） */
@@ -34,6 +34,7 @@ static bool s_btn_busy = false;         /* 按钮当前态（没变不重绘） 
 static lv_timer_t *s_timer = NULL;      /* 100ms 流式/状态轮询（on_show 起） */
 static lv_timer_t *s_kbd_timer = NULL;  /* 100ms 键盘收起检测（on_show 起） */
 static bool s_kbd_vis_last = false;     /* 上次键盘可见态（true→false 时回弹） */
+static int s_kbd_top_last = 0;          /* 上次键盘顶（IME 候选栏显隐会变 232/264） */
 static bool s_entered = false;          /* 首次进入提示只放一次 */
 
 static lv_obj_t *s_log_items[CHAT_LOG_MAX];
@@ -128,10 +129,10 @@ static void chat_kbd_pad(bool on)
     }
     if (on) {
         lv_area_t a;
+        int top = ui_kbd_top_y(); /* 264（无候选栏）/232（中文输入激活），关时不变 */
 
         lv_obj_get_coords(ui_ds_page_body(s_pg), &a);
-        lv_obj_set_style_pad_bottom(ui_ds_page_body(s_pg),
-                                    (int)a.y2 - (CHAT_KBD_TOP - 8), 0);
+        lv_obj_set_style_pad_bottom(ui_ds_page_body(s_pg), (int)a.y2 - (top - 8), 0);
     } else {
         lv_obj_set_style_pad_bottom(ui_ds_page_body(s_pg), CHAT_BODY_PAD_B, 0);
     }
@@ -149,12 +150,17 @@ static void ta_focus_pad_cb(lv_event_t *e)
 static void kbd_timer_cb(lv_timer_t *t)
 {
     bool vis = ui_kbd_is_visible();
+    int top = vis ? ui_kbd_top_y() : 0;
 
     (void)t;
     if (s_kbd_vis_last && !vis) {
         chat_kbd_pad(false);
+    } else if (vis && top != s_kbd_top_last) {
+        /* 键盘在屏期间几何变化（中文输入开关/网关可用态）→ 重新让位 */
+        chat_kbd_pad(true);
     }
     s_kbd_vis_last = vis;
+    s_kbd_top_last = top;
 }
 
 /* ---------- 对话（发送/停止/清空/流式逻辑与原实现逐字一致，仅状态行换壳） ---------- */

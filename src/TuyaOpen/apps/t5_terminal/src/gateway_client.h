@@ -26,7 +26,7 @@
  *   - gw_*_snapshot / gw_status / gw_available：LVGL 线程（或任何读侧）持锁
  *     拷贝，与工作线程互斥。
  *   - 内存：TTS PCM 走 PSRAM（≤700KB），调用方 gw_tts_pcm_take 拿到所有权后
- *     负责 tal_psram_free；ASR 文本 ≤512B、IME 候选 ≤9×16B 均在模块内静态缓冲。
+ *     负责 tal_psram_free；ASR 文本 ≤512B、IME 候选 ≤9×64B 均在模块内静态缓冲。
  */
 #ifndef __GATEWAY_CLIENT_H__
 #define __GATEWAY_CLIENT_H__
@@ -48,7 +48,7 @@ extern "C" {
 #define GW_IME_PY_MAX   40   /* IME 拼音串上限（只含 a-z） */
 #define GW_IME_CTX_MAX  8    /* IME ctx 联想词项数上限 */
 #define GW_IME_CAND_MAX 9    /* IME 候选数上限（服务端约束） */
-#define GW_IME_WORD_MAX 16   /* IME 单词节上限 */
+#define GW_IME_WORD_MAX 64   /* IME 单词节上限（20 汉字 + JSON/NUL 余量；服务端 MAX_CAND_BYTES=60） */
 
 /* 任务类型（与状态机正交：一次任务 = 一种类型） */
 typedef enum {
@@ -86,7 +86,7 @@ typedef struct {
     char         err_text[64]; /* 人话错误文案（UTF-8，UI 直显） */
 } gw_status_t;
 
-/* ---------- 配置（KV 键 gw_host / gw_token / gw_pin） ---------- */
+/* ---------- 配置（KV 键 gw_host / gw_token / gw_pin / ime_cn） ---------- */
 
 /**
  * @brief 读取配置到界面缓冲（用于配置页回显）
@@ -133,10 +133,23 @@ int gw_tts(const char *text, uint32_t *gen);
 int gw_asr(const uint8_t *wav, size_t len, uint32_t *gen);
 
 /**
- * @brief 发起 IME：py 为拼音串（≤GW_IME_PY_MAX，只含 a-z）
+ * @brief 发起 IME：py 为拼音串（≤GW_IME_PY_MAX，只含 a-z），page 从 0 起翻页
+ * @param[out] gen 非 NULL 时回填本次任务代数（UI 据此过滤上一轮残留候选）
  * @return 0 已受理；-1 忙/参数错/未配置；-2 未配置 host
  */
+int gw_ime_page(const char *py, const char *const *ctx, int ctx_n, int page, uint32_t *gen);
+
+/** 兼容旧调用：第 0 页（等价 gw_ime_page(py, ctx, ctx_n, 0, NULL)） */
 int gw_ime(const char *py, const char *const *ctx, int ctx_n);
+
+/** 读取“中文输入”开关（KV ime_cn，默认关；首次读取后缓存） */
+bool gw_ime_enabled(void);
+
+/**
+ * @brief 保存“中文输入”开关（KV ime_cn "0"/"1"）
+ * @return OPRT_OK 成功；其他 KV 写失败
+ */
+int gw_ime_set_enabled(bool on);
 
 /* UI 收尾：DONE/ERROR → IDLE（消费事件后调用，与 llm_ack 同惯例） */
 void gw_ack(void);
@@ -153,9 +166,10 @@ bool gw_tts_pcm_take(uint8_t **buf, size_t *len, uint32_t gen);
 bool gw_asr_text(char *out, size_t cap, uint32_t gen);
 
 /* 拷贝 IME 候选到二维数组（每项 ≤GW_IME_WORD_MAX，共 max 项）；partial 为剩余
- * 拼音提示串（服务端 partial 数组以空格拼接）。无新结果返回 false */
+ * 拼音提示串（服务端 partial 数组以空格拼接）；more 回填是否还有下一页。
+ * 无新结果返回 false */
 bool gw_ime_cands(char out[][GW_IME_WORD_MAX], int max, char *partial, size_t pcap,
-                  uint32_t gen);
+                  bool *more, uint32_t gen);
 
 /* 拷贝完整状态快照（state/type/result/err_code/elapsed_ms/err_text） */
 void gw_status(gw_status_t *out);

@@ -91,6 +91,9 @@ static lv_obj_t *s_gw_avail_lbl = NULL; /* 可用状态行（在线/离线/检�
 static lv_obj_t *s_gw_test_btn = NULL;
 static lv_obj_t *s_gw_test_lbl = NULL;
 static bool s_gw_testing = false;       /* 测连进行中（禁用按钮 + 轮询） */
+/* “中文输入”开关（KV ime_cn，默认关）：控制键盘层云输入法激活 */
+static lv_obj_t *s_ime_btn = NULL;
+static lv_obj_t *s_ime_lbl = NULL;
 
 /* ---------- r4a2：AI 配置子页（key/服务/模型 + 指纹重置 + 清空对话/保存）---------- */
 static lv_obj_t *s_ai_key_ta = NULL;    /* API 密钥（掩码，永不回填，留空=不修改） */
@@ -520,13 +523,17 @@ static void hub_nav_cb(void *ud)
  * 锚点（s_kbd_anchor）；聚焦时 kbd_pad_apply 先加大 body 底部内边距给行程，
  * 再按 need/limit 公式滚 body——锚点按钮行完整可见优先、聚焦框完整可见保底、
  * 聚焦框顶不滚出 body 顶为限。收起由 100ms 定时器检测 true→false 回弹。 */
-#define SET_KBD_TOP_ABS 264 /* 480 - 216（ui_kbd.c KBD_H） */
-#define SET_KBD_VIEW_BOT (SET_KBD_TOP_ABS - 1) /* 键盘弹出时可视区底边（闭区间 263） */
-#define SET_KBD_H 216 /* 键盘高度（480 - SET_KBD_TOP_ABS，即 ui_kbd.c KBD_H） */
+/* 键盘顶/高度：开启中文输入时键盘总高 216+32（候选栏），顶 232；关闭时
+ * 仍是 216/顶 264。运行时统一用 ui_kbd_top_y()/ui_kbd_height() 取值，
+ * 确保不开中文输入的用户让位与改造前逐像素一致。 */
+#define SET_KBD_TOP_ABS 232 /* 480 - 248（ui_kbd.c KBD_H 216 + 候选栏 32） */
+#define SET_KBD_VIEW_BOT (ui_kbd_top_y() - 1) /* 键盘弹出时可视区底边（263/231） */
+#define SET_KBD_H 248 /* 开启中文输入时的最大键盘高度（关闭时 216） */
 
 static lv_obj_t *s_kbd_anchor[SET_SUB_N] = {0}; /* C1：各子页锚点（显示/关于页为 NULL） */
 static lv_obj_t *s_kbd_hide[SET_SUB_N] = {0}; /* R1：键盘弹出时隐藏的状态行（Wi-Fi/网关页登记，其余 NULL） */
 static bool s_kbd_vis_last = false; /* C4：上次键盘可见态（100ms 定时器判定） */
+static int s_kbd_top_last = 0;      /* 上次键盘顶（IME 候选栏显隐会变 264/232） */
 
 /* C2：键盘弹出期间给当前子页 body 加大底部内边距，给内容留出滚上来的行程；
  * 收起时恢复默认并回顶。中心页（s_sub_cur<0）无子页 body，直接忽略 */
@@ -541,9 +548,9 @@ static void kbd_pad_apply(bool on)
     if (SET_SUB_CHAT == idx) {
         return; /* r4a2：对话页 body 自管键盘让位（flex 收缩），锚点/加 pad 机制不适用 */
     }
-    /* SET_KBD_H = 键盘高度（480 - SET_KBD_TOP_ABS） */
+    /* 键盘高度动态：关中文输入 216 / 开且网关可用 248（含 32 候选栏） */
     lv_obj_set_style_pad_bottom(s_sub_body[idx],
-                                on ? (UI_PAD_PAGE + SET_KBD_H + UI_GAP) : UI_PAD_PAGE, 0);
+                                on ? (UI_PAD_PAGE + ui_kbd_height() + UI_GAP) : UI_PAD_PAGE, 0);
     /* R1：键盘弹出时隐藏当前子页登记的状态行（Wi-Fi=s_wifi_lbl / 网关=
      * s_gw_avail_lbl，其余子页为 NULL），flex 重排后按钮行整行升入键盘上方
      * 可视区；status_refresh 照常写文本，与 HIDDEN 标志互不影响。收起时还原
@@ -567,16 +574,22 @@ static void kbd_pad_apply(bool on)
 static void kbd_hide_timer_cb(lv_timer_t *t)
 {
     bool vis = ui_kbd_is_visible();
+    int top = vis ? ui_kbd_top_y() : 0;
 
     (void)t;
     if (s_sub_cur < 0) {
         s_kbd_vis_last = false;
+        s_kbd_top_last = 0;
         return;
     }
     if (s_kbd_vis_last && !vis) {
         kbd_pad_apply(false);
+    } else if (vis && top != s_kbd_top_last) {
+        /* 键盘在屏期间中文输入开关/网关可用态变化 → 让位量随 232/264 更新 */
+        kbd_pad_apply(true);
     }
     s_kbd_vis_last = vis;
+    s_kbd_top_last = top;
 }
 
 static void ta_focus_cb(lv_event_t *e)
@@ -1010,6 +1023,34 @@ static void gw_reset_pin_cb(lv_event_t *e)
     (void)e;
     confirm_show("清除网关证书指纹？下次连接将重新固定新证书指纹。", "确认清除",
                  gw_forget_pin_apply);
+}
+
+/* 中文输入开关状态刷新：开=绿(SECONDARY→SUCCESS)，关=灰(SECONDARY) */
+static void ime_sw_refresh(void)
+{
+    bool on = gw_ime_enabled();
+
+    if (NULL != s_ime_lbl) {
+        lv_label_set_text(s_ime_lbl, on ? "开" : "关");
+    }
+    if (NULL != s_ime_btn) {
+        ui_ds_btn_set_style(s_ime_btn, on ? UI_DS_BTN_SUCCESS : UI_DS_BTN_SECONDARY);
+    }
+}
+
+/* 点按切换并落 KV（ime_cn）：立即通知键盘层重新判定激活态 */
+static void ime_sw_cb(lv_event_t *e)
+{
+    bool on = !gw_ime_enabled();
+
+    (void)e;
+    if (OPRT_OK != gw_ime_set_enabled(on)) {
+        msg_set("保存失败：存储写入出错", UI_COL_ERR_TEXT);
+        return;
+    }
+    ime_sw_refresh();
+    msg_set(on ? "中文输入已开启" : "中文输入已关闭", UI_COL_OK);
+    ui_kbd_ime_poll(); /* 键盘若开着，立即切换 216/248 几何与候选栏 */
 }
 
 /* 从 KV 回填网关 HOST/TOKEN
@@ -1809,6 +1850,15 @@ lv_obj_t *ui_settings_create(lv_obj_t *page)
         lv_textarea_set_max_length(s_gw_host_ta, GW_HOST_MAX);
         form_row(body, "令牌", &s_gw_token_ta, true);
         lv_textarea_set_max_length(s_gw_token_ta, GW_TOKEN_MAX);
+        /* 中文输入开关：左标签 + 右侧 132x40 切换钮（沿用显示页规格） */
+        row = box_new(body, LV_PCT(100), SET_FORM_H);
+        lbl = label_new(row, "中文输入", UI_COL_TEXT_MID);
+        lv_obj_set_pos(lbl, 0, 16);
+        lv_obj_set_width(lbl, SET_FLBL_W);
+        s_ime_btn = btn_new(row, 96, 4, 132, UI_TOUCH_MIN, "关", UI_DS_BTN_SECONDARY,
+                            ime_sw_cb);
+        s_ime_lbl = lv_obj_get_child(s_ime_btn, 0);
+        ime_sw_refresh();
         s_gw_avail_lbl = line_new(body, "网关：未连接", UI_COL_TEXT_MID);
         s_kbd_hide[SET_SUB_GW] = s_gw_avail_lbl; /* R1：登记键盘弹出时要隐藏的状态行 */
         row = btn_row_new(body);

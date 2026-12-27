@@ -9,8 +9,8 @@
 - 整句候选来自词图的 DP（k-best），简拼来自首字母索引，上下文 ctx 用“与上一词
   能组成词典里的词”做轻量重排（没有完整二元语言模型，见 README 已知限制）。
 
-候选输出约束：每个候选不含空白、≤15 个 UTF-8 字节（设备侧每候选 16 字节缓冲，
-留给结尾 NUL 1 字节）；超长候选按完整字符截断，不会切出半截多字节字符。
+候选输出约束：每个候选不含空白、≤20 个 UTF-8 字节（60B，设备侧每候选 64 字节
+缓冲，留给结尾 NUL 1 字节）；超长候选按完整字符截断，不会切出半截多字节字符。
 """
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ from ..errors import CAP_NOT_READY, IME_BAD_PY, IME_INTERNAL, IME_PY_TOO_LONG, G
 logger = logging.getLogger("t5gw.ime")
 
 MAGIC = b"T5IMELX3\n"
-MAX_CAND_BYTES = 15  # 设备 GW_IME_WORD_MAX=16（含 NUL）
+MAX_CAND_BYTES = 60  # 设备 GW_IME_WORD_MAX=64（含 NUL），20 个汉字全句上屏
 MAX_PY_LEN = 40
 ENTRY_TAKE = 6  # 每个拼音键参与组句的候选词条数（按词频取前 N）
 DP_K = 12  # 每个拼音位置的 k-best 路径数

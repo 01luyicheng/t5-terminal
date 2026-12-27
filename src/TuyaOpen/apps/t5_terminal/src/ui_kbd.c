@@ -10,6 +10,7 @@
                        * 三色收编 UI_COL_KBD_BG/KEY/KEY_FN（键盘独立视觉
                        * 体系，色值口径见 ui_theme.h 键域宏注释） */
 #include "gateway_client.h"
+#include "ime_logic.h" /* 退避/排版/ctx/音节判定（纯逻辑，主机可测） */
 #include "ui_notify.h"
 #include "tal_api.h"
 
@@ -17,41 +18,62 @@
 
 #define KBD_H 216 /* r10：196→216（键帽 36→40：216 = 5*40 + 4*2 行距 + 上下 pad 8） */
 #define KEY_H 40  /* r10：36→40（达到 UI_TOUCH_MIN 触控标准，不再是豁免项，见 ui_theme.h 注释） */
+/* 候选栏高 32px 叠在键帽区上方（不计入 KBD_H）：IME 激活时键盘总高 248，
+ * 键帽区整体下移 32 使绝对位置不变（“收起”仍在 [252,436 315,475]）；
+ * IME 未激活时总高仍 216、顶仍 264，各页让位与改造前一致。 */
+#define KBD_H_IME    (KBD_H + UI_IME_BAR_H) /* 248 */
+#define KBD_KEYS_H   KBD_H
 
-/* 惊艳包 B：滑入/滑出动画的绝对 y 口径（480 屏，键盘顶 264=480-216）。
+/* 惊艳包 B：滑入/滑出动画的绝对 y 口径（480 屏）。
+ * 无候选栏：顶 264=480-216；有候选栏：顶 232=480-248。
  * create 起 s_kbd 改绝对定位（弃 BOTTOM_MID align），set_y 全程绝对值 */
-#define KBD_TOP_Y (480 - KBD_H)
+#define KBD_TOP_Y     (480 - KBD_H)
+#define KBD_TOP_Y_IME (480 - KBD_H_IME)
 
 static lv_obj_t *s_kbd = NULL;
+static lv_obj_t *s_keys = NULL; /* 键帽区容器 320x216（候选栏在其上方，不在其中） */
 static lv_obj_t *s_ta = NULL;
 static UI_KBD_RAW_CB s_raw_cb = NULL; /* 非 NULL 表示原始回调模式（TERM 页用） */
 static lv_obj_t *s_raw_owner = NULL;  /* raw 回调归属页面容器（按需应用销毁判定用） */
 static int s_mode = 0; /* 0=小写 1=大写 2=符号 */
 
 /* ---------- G3 云输入法（IME）拼音流状态机 ----------
- * 默认关闭，页面显式开启（ui_kbd_ime_enable）。仅在小写字母态（s_mode==0）生效。
- * 降级：IME 失败 1 次 → s_ime_degraded=true，后续字母直接上屏，不再触发查询；
- * 恢复：gw_available() 重新可用 或 用户重新开启 IME（ui_kbd_ime_enable 清 degraded）。
- * 线程：全部在 LVGL 线程。500ms 静默定时器为 lv_timer，禁止阻塞。 */
-#define IME_PY_MAX GW_IME_PY_MAX   /* 40 */
-#define IME_PARTIAL_MAX 64         /* partial 提示串上限（GW_IME_WORD_MAX 的 4 倍） */
-#define IME_CAND_WORD_MAX GW_IME_WORD_MAX  /* 16 */
+ * 由键盘层统一管理：ui_kbd_show()/200ms 轮询按“中文输入开关(KV ime_cn) +
+ * gw_available() + 当前目标非密码框”决定是否激活；页面无需各自调用。
+ * 仅在小写字母态（s_mode==0）生效；密码框/大写/符号按原行为直通。
+ * 失败分两类（ime_logic.c）：429/超时/网络 → 1s 起翻倍退避（上限 8s），期间
+ * 字母直通英文，到点自动恢复；401/404 等明确不可用 → 英文直通 + 状态行提示一次。
+ * 线程：全部在 LVGL 线程。500ms 静默自动触发 + 200ms 轮询均为 lv_timer，禁止阻塞。 */
+#define IME_PY_MAX GW_IME_PY_MAX           /* 40 */
+#define IME_PARTIAL_MAX UI_IME_PARTIAL_MAX /* 64 */
+#define IME_CAND_WORD_MAX GW_IME_WORD_MAX  /* 64 */
 #define IME_CAND_MAX GW_IME_CAND_MAX       /* 9 */
-#define IME_CTX_MAX GW_IME_CTX_MAX         /* 8 */
-#define IME_AUTO_TRIGGER_MS 500            /* 500ms 静默自动触发 */
 
-static bool s_ime_enabled = false;   /* IME 模式开关（默认关闭） */
-static bool s_ime_degraded = false;  /* 降级标志：失败 1 次后置 true，直通英文 */
+static bool s_ime_enabled = false;   /* IME 模式是否激活（键盘层判定结果） */
+static bool s_ime_fatal_notified = false; /* fatal 提示是否已发过（只提示一次） */
 static char s_ime_py[IME_PY_MAX + 1]; /* 拼音缓冲（≤40 字符，a-z） */
-static uint32_t s_ime_gen = 0;        /* 当前 IME 任务代数（gw_ime 提交时自增） */
-static lv_timer_t *s_ime_timer = NULL; /* 500ms 静默自动触发定时器 */
+static uint32_t s_ime_gen = 0;        /* 最近一次 IME 请求代数（gw_ime_page 回填） */
+static int s_ime_req_page = 0;        /* 最近一次请求的页码 */
+static int s_ime_cur_page = 0;        /* 当前候选页页码（“下页”=cur+1） */
+static char s_ime_req_py[IME_PY_MAX + 1]; /* 最近一次请求的拼音（响应过期判定） */
+static bool s_ime_space_pending = false; /* 空格按下时请求未回：回来后上屏首选 */
+static lv_timer_t *s_ime_timer = NULL;      /* 500ms 静默自动触发定时器 */
+static lv_timer_t *s_ime_poll_timer = NULL; /* 200ms 轮询/激活态同步定时器（键盘隐藏暂停） */
+static ime_backoff_t s_ime_backoff;   /* 失败退避状态机（ime_logic） */
+static ime_ctx_ring_t s_ime_ctx;      /* ctx 联想环形缓冲（ime_logic） */
+static uint32_t s_ime_last_req_ms = 0; /* 上次提交请求时刻（≥200ms 节流） */
 
-/* ctx 联想：最近 8 个上屏词（静态数组，环形覆盖） */
-static char s_ime_ctx[IME_CTX_MAX][IME_CAND_WORD_MAX];
-static int s_ime_ctx_n = 0;
-
-/* 记录上屏目标（textarea 或 raw 回调），候选点击时使用 */
-static bool s_ime_raw_target = false; /* true=raw 回调模式，false=textarea */
+/* 前向声明（定义在键盘重建/IME 段） */
+static void kbd_layout_apply(void);
+static void ime_mode_sync(bool snap);
+static void ime_poll_once(void);
+static void ime_handle_error(int err_code);
+static int ime_submit(int page);
+static void ime_bar_clear(const char *prompt);
+static bool ime_target_ok(void);
+static bool ime_handle_key(UI_KBD_KEY_T key, const char *ch);
+static void ime_reset_buf(void);
+static int kbd_target_top(void);
 
 static const char *s_row_digits[10] = {"1", "2", "3", "4", "5", "6", "7", "8", "9", "0"};
 static const char *s_row_l1[10] = {"q", "w", "e", "r", "t", "y", "u", "i", "o", "p"};
@@ -65,7 +87,7 @@ static const char *s_row_s3[9] = {"/", "\\", "|", ":", "'", "\"", "<", ">", "?"}
 
 static lv_obj_t *row_new(void)
 {
-    lv_obj_t *r = lv_obj_create(s_kbd);
+    lv_obj_t *r = lv_obj_create(s_keys);
 
     lv_obj_remove_style_all(r);
     lv_obj_set_width(r, lv_pct(100));
@@ -205,8 +227,22 @@ static void rebuild_async(void *arg)
     del_timer_stop(); /* 键帽重建会让按住的 DEL 悬空，先停连删表 */
     ui_ime_destroy();
     lv_obj_clean(s_kbd);
+    s_keys = NULL;
 
-    /* 候选栏重建：本函数是唯一创建点，保证每次重建后 s_bar 有效 */
+    /* 键帽区容器（320x216，绝对定位在候选栏下方）：行全挂这里，flex 只排
+     * 5 行键帽；候选栏 s_bar 是 s_kbd 的兄弟覆盖层，不占键帽区空间 */
+    s_keys = lv_obj_create(s_kbd);
+    lv_obj_remove_style_all(s_keys);
+    lv_obj_set_size(s_keys, 320, KBD_KEYS_H);
+    lv_obj_set_pos(s_keys, 0, 0);
+    lv_obj_set_style_bg_opa(s_keys, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_pad_all(s_keys, 4, 0);
+    lv_obj_set_style_pad_row(s_keys, 2, 0);
+    lv_obj_set_flex_flow(s_keys, LV_FLEX_FLOW_COLUMN);
+    lv_obj_remove_flag(s_keys, LV_OBJ_FLAG_SCROLLABLE);
+
+    /* 候选栏重建：本函数是唯一创建点，保证每次重建后 s_bar 有效。
+     * 先建键帽区再建候选栏，保证候选栏 z-order 在上、不被键帽盖住 */
     ui_ime_create(s_kbd);
     if (s_ime_enabled && ime_was_visible) {
         ui_ime_show();
@@ -304,6 +340,9 @@ static void rebuild_async(void *arg)
     lv_obj_set_flex_grow(sp, 1);
     lv_obj_add_event_cb(sp, space_cb, LV_EVENT_CLICKED, NULL);
     key_fixed(r4, "收起", 64, UI_COL_KBD_KEY_FN, hide_cb);
+
+    /* 重建后按当前 IME 态复位几何（候选栏 offset/键盘高/顶） */
+    kbd_layout_apply();
 }
 
 static void request_rebuild(void)
@@ -313,13 +352,83 @@ static void request_rebuild(void)
 
 /* ---------- G3 云输入法（IME）拼音流状态机 ---------- */
 
-/* 重置 IME 缓冲（不触发上屏，仅清拼音串） */
+static uint32_t ime_now_ms(void)
+{
+    return (uint32_t)tal_system_get_millisecond();
+}
+
+static int kbd_target_top(void)
+{
+    return s_ime_enabled ? KBD_TOP_Y_IME : KBD_TOP_Y;
+}
+
+/* 键盘几何：候选栏激活时总高 248、键帽区下移 32，键帽绝对位置不变 */
+static void kbd_layout_apply(void)
+{
+    int bar_h = s_ime_enabled ? UI_IME_BAR_H : 0;
+
+    if (NULL == s_kbd) {
+        return;
+    }
+    lv_obj_set_size(s_kbd, 320, KBD_H + bar_h);
+    if (NULL != s_keys) {
+        lv_obj_set_pos(s_keys, 0, bar_h);
+    }
+    if (s_ime_enabled) {
+        ui_ime_show();
+    } else {
+        ui_ime_hide();
+    }
+}
+
+/* 页面让位查询：当前键盘顶/总高（IME 激活与否动态返回 232/264、248/216） */
+int ui_kbd_top_y(void)
+{
+    return kbd_target_top();
+}
+
+int ui_kbd_height(void)
+{
+    return KBD_H + (s_ime_enabled ? UI_IME_BAR_H : 0);
+}
+
+bool ui_kbd_ime_bar_active(void)
+{
+    return s_ime_enabled;
+}
+
+/* 密码框判定：lv_textarea 的 pwd_mode 位（ui_ds_textfield/设置页/弹窗均走它） */
+static bool ime_ta_is_password(lv_obj_t *ta)
+{
+    if (NULL == ta) {
+        return false;
+    }
+    if (!lv_obj_check_type(ta, &lv_textarea_class)) {
+        return false;
+    }
+    return 0 != ((lv_textarea_t *)ta)->pwd_mode;
+}
+
+/* 当前上屏目标能否用拼音：raw 回调模式（终端/VNC）可用；textarea 非密码可用 */
+static bool ime_target_ok(void)
+{
+    if (NULL != s_raw_cb) {
+        return true;
+    }
+    if (NULL == s_ta) {
+        return false;
+    }
+    return !ime_ta_is_password(s_ta);
+}
+
+/* 重置 IME 缓冲（不触发上屏，仅清拼音串/待上屏态） */
 static void ime_reset_buf(void)
 {
     s_ime_py[0] = '\0';
+    s_ime_space_pending = false;
+    s_ime_cur_page = 0;
 }
 
-/* 重置 500ms 定时器（新按键重置计时） */
 static void ime_timer_reset(void)
 {
     if (NULL != s_ime_timer) {
@@ -327,7 +436,6 @@ static void ime_timer_reset(void)
     }
 }
 
-/* 停止 500ms 定时器 */
 static void ime_timer_stop(void)
 {
     if (NULL != s_ime_timer) {
@@ -335,7 +443,6 @@ static void ime_timer_stop(void)
     }
 }
 
-/* 恢复 500ms 定时器 */
 static void ime_timer_resume(void)
 {
     if (NULL != s_ime_timer) {
@@ -343,153 +450,366 @@ static void ime_timer_resume(void)
     }
 }
 
-/* ctx 联想：记录上屏词（环形覆盖，最多 8 个） */
-static void ime_ctx_push(const char *word)
+/* 清候选并按需显示提示（保留候选栏可见：IME 激活时它是键盘的一部分） */
+static void ime_bar_clear(const char *prompt)
 {
-    if (NULL == word || '\0' == word[0]) {
-        return;
-    }
-    if (s_ime_ctx_n < IME_CTX_MAX) {
-        snprintf(s_ime_ctx[s_ime_ctx_n], IME_CAND_WORD_MAX, "%s", word);
-        s_ime_ctx_n++;
-    } else {
-        /* 环形覆盖：左移一位，新词放末尾 */
-        for (int i = 0; i < IME_CTX_MAX - 1; i++) {
-            memcpy(s_ime_ctx[i], s_ime_ctx[i + 1], IME_CAND_WORD_MAX);
-        }
-        snprintf(s_ime_ctx[IME_CTX_MAX - 1], IME_CAND_WORD_MAX, "%s", word);
+    ui_ime_set_cands(NULL, 0);
+    ui_ime_set_more(false);
+    ui_ime_set_partial(prompt);
+    if (s_ime_enabled) {
+        ui_ime_show();
     }
 }
 
-/* 上屏：把文本写入当前目标（textarea 或 raw 回调），清缓冲/翻页复位 */
-static void ime_commit_text(const char *text)
+/* 上屏：把文本写入当前目标（textarea 或 raw 回调），清缓冲/翻页复位。
+ * record_ctx=true 时把上屏词压入 ctx 环形缓冲（候选/首选）；回车原文上屏不压 */
+static void ime_commit_text(const char *text, bool record_ctx)
 {
     if (NULL == text || '\0' == text[0]) {
         return;
     }
-    ime_ctx_push(text); /* 记录到 ctx 联想 */
-
-    if (s_ime_raw_target && NULL != s_raw_cb) {
-        /* raw 回调模式：逐字节回调（TERM 等场景） */
+    if (record_ctx) {
+        ime_ctx_push(&s_ime_ctx, text);
+    }
+    if (NULL != s_raw_cb) {
+        /* raw 回调模式：逐字节回调（TERM/VNC 等场景） */
         for (const char *p = text; *p; p++) {
             s_raw_cb((uint8_t)*p);
         }
     } else if (NULL != s_ta) {
-        /* textarea 模式：直接写入 */
         lv_textarea_add_text(s_ta, text);
     }
     ime_reset_buf();
-    ui_ime_reset();
     ime_timer_stop();
+    ime_bar_clear("");
 }
 
-/* 提交 gw_ime：s_ime_ctx 是 char[8][16] 二维数组，不能强转成 const char*[]；
- * 必须先构造指针数组（否则 gw_ime 把拼音字节当前 4 字节指针 → HardFault，
- * 17_复核 §4.1 额外阻断）。ctx 由 gw_ime 拷贝，返回后本数组即可失效。 */
-static int ime_gw_submit(void)
+/* 提交 gw_ime_page：ctx 从环形缓冲按旧→新拷成指针数组（gw_ime_page 内拷贝） */
+static int ime_submit(int page)
 {
     const char *ptrs[IME_CTX_MAX];
-    int i = 0;
+    int n = 0;
+    uint32_t gen = 0;
+    int rt = 0;
 
-    for (i = 0; i < s_ime_ctx_n && i < IME_CTX_MAX; i++) {
-        ptrs[i] = s_ime_ctx[i];
+    if (!s_ime_enabled || s_ime_py[0] == '\0') {
+        return -1;
     }
-    return gw_ime(s_ime_py, ptrs, s_ime_ctx_n);
+    if (!ime_backoff_allowed(&s_ime_backoff, ime_now_ms())) {
+        return -1;
+    }
+    n = ime_ctx_snapshot(&s_ime_ctx, ptrs, IME_CTX_MAX);
+    rt = gw_ime_page(s_ime_py, ptrs, n, page, &gen);
+    if (0 == rt) {
+        s_ime_gen = gen;
+        s_ime_req_page = page;
+        snprintf(s_ime_req_py, sizeof(s_ime_req_py), "%s", s_ime_py);
+        s_ime_last_req_ms = ime_now_ms();
+    }
+    return rt;
 }
 
-/* 500ms 静默自动触发：提交 gw_ime 查询 */
+/* 失败处理：区分可退避与 fatal；fatal 时状态行提示一次并把文案留在候选栏 */
+static void ime_handle_error(int err_code)
+{
+    (void)ime_backoff_on_error(&s_ime_backoff, err_code, ime_now_ms());
+    ime_reset_buf();
+    s_ime_req_py[0] = '\0';
+    if (ime_backoff_fatal(&s_ime_backoff)) {
+        if (!s_ime_fatal_notified) {
+            s_ime_fatal_notified = true;
+            ui_notify_post(UI_NOTIFY_GW_ERROR, "云端输入法不可用，请检查服务网关", -1);
+        }
+        ime_bar_clear("云端输入法不可用，请检查服务网关");
+    } else {
+        /* 退避期间字母直通英文：候选栏留空（几何不变，避免键盘跳动） */
+        ime_bar_clear("");
+    }
+}
+
+/* 500ms 静默自动触发：退避中每 500ms 重试，fatal 停表 */
 static void ime_timer_cb(lv_timer_t *t)
 {
     (void)t;
-    if (!s_ime_enabled || s_ime_degraded) {
+    if (!s_ime_enabled || s_ime_py[0] == '\0') {
+        ime_timer_stop();
         return;
     }
-    if (s_ime_py[0] == '\0') {
-        return; /* 空缓冲不查询 */
+    if (!ime_backoff_allowed(&s_ime_backoff, ime_now_ms())) {
+        if (ime_backoff_fatal(&s_ime_backoff)) {
+            ime_timer_stop();
+        }
+        return; /* 退避未到：保持正在运行，到点自动重查 */
     }
-    /* 提交 gw_ime（非阻塞，立即返回） */
-    int rt = ime_gw_submit();
-    if (0 == rt) {
-        s_ime_gen++; /* 新任务代数，快照过滤用 */
-    }
-    /* -1=忙（上一次查询还在跑，忽略本次）
-     * -2=未配置 host（降级处理） */
-    if (-2 == rt) {
-        s_ime_degraded = true;
-        ui_ime_reset();
-        ime_timer_stop();
-        ui_notify_post(UI_NOTIFY_GW_ERROR, "云输入不可用", -1);
+    {
+        int rt = ime_submit(0);
+
+        if (0 == rt) {
+            ime_timer_stop();
+        } else if (-2 == rt) {
+            ime_handle_error(-2);
+            ime_timer_stop();
+        }
+        /* -1 忙：保持定时器运行，500ms 后重试 */
     }
 }
 
-/* IME 轮询：由 ui_kbd_action 或外部 timer 调用，检查 gw_status 快照 */
-static void ime_poll(void)
+/* 检查 gw_status 快照并消费 IME 结果（只处理 type==IME，不抢其它页任务） */
+static void ime_poll_once(void)
 {
+    gw_status_t st;
+    static char cands[IME_CAND_MAX][IME_CAND_WORD_MAX];
+    static char partial[IME_PARTIAL_MAX];
+    bool more = false;
+    bool got = false;
+    int count = 0;
+
     if (!s_ime_enabled) {
         return;
     }
-    gw_status_t st;
-
     gw_status(&st);
-    if (GW_IDLE == st.state) {
-        return; /* 无任务 */
+    if (GW_IDLE == st.state || GW_BUSY == st.state) {
+        return;
     }
-    if (GW_BUSY == st.state) {
-        return; /* 任务在跑 */
+    if (GW_TASK_IME != st.type) {
+        return; /* 非 IME 任务：留给设置/备忘录等所属页面 gw_ack，绝不误消费 */
     }
-    /* GW_DONE 或 GW_ERROR */
     if (GW_ERROR == st.state) {
-        /* 降级：失败 1 次直通英文 */
-        s_ime_degraded = true;
-        ui_ime_reset();
-        ime_timer_stop();
-        ui_notify_post(UI_NOTIFY_GW_ERROR, "云输入不可用", -1);
+        int code = st.err_code;
+
+        gw_ack();
+        ime_handle_error(code);
+        return;
+    }
+    if (GW_RES_IME != st.result) {
         gw_ack();
         return;
     }
-    /* GW_DONE：检查是否是 IME 任务 */
-    if (GW_RES_IME != st.result || GW_TASK_IME != st.type) {
-        gw_ack(); /* 非 IME 任务，忽略 */
+    got = gw_ime_cands(cands, IME_CAND_MAX, partial, sizeof(partial), &more, s_ime_gen);
+    gw_ack();
+    if (!got) {
         return;
     }
-    /* 取候选（gen 过滤：仅当与提交时一致才返回） */
-    static char cands[IME_CAND_MAX][IME_CAND_WORD_MAX];
-    static char partial[IME_PARTIAL_MAX];
+    if (0 != strcmp(s_ime_req_py, s_ime_py)) {
+        /* 响应过期（用户又改了拼音）：丢弃，500ms 自动定时器会重查 */
+        return;
+    }
+    ime_backoff_on_ok(&s_ime_backoff);
+    s_ime_fatal_notified = false;
+    s_ime_cur_page = s_ime_req_page;
+    while (count < IME_CAND_MAX && '\0' != cands[count][0]) {
+        count++;
+    }
+    if (s_ime_space_pending) {
+        s_ime_space_pending = false;
+        if (count > 0) {
+            ime_commit_text(cands[0], true);
+        } else {
+            ime_commit_text(s_ime_py, false);
+        }
+        return;
+    }
+    ui_ime_set_cands(cands, count);
+    ui_ime_set_more(more);
+    ui_ime_set_partial(('\0' != partial[0]) ? partial : s_ime_py);
+    ui_ime_show();
+}
 
-    if (gw_ime_cands(cands, IME_CAND_MAX, partial, sizeof(partial), s_ime_gen)) {
-        /* 成功：写入候选栏 */
-        ui_ime_set_cands(cands, IME_CAND_MAX);
-        ui_ime_set_partial(partial);
-        ui_ime_show();
-    } else {
-        /* 取候选失败（理论不会到这，gw_ack 前已确认 DONE） */
+/* 键盘层激活态同步：开关(KV) + gw_available + 目标非密码/有绑定 */
+static void ime_mode_sync(bool snap)
+{
+    bool visible = false;
+    bool desired = false;
+    bool was = s_ime_enabled;
+
+    if (NULL == s_kbd) {
+        return;
+    }
+    visible = !lv_obj_has_flag(s_kbd, LV_OBJ_FLAG_HIDDEN);
+    desired = visible && gw_ime_enabled() && gw_available() && ime_target_ok();
+    if (desired && !s_ime_enabled) {
+        ui_kbd_ime_enable();
+    } else if (!desired && s_ime_enabled) {
+        s_ime_enabled = false;
+        ime_reset_buf();
+        s_ime_req_py[0] = '\0';
+        ime_timer_stop();
         ui_ime_reset();
     }
-    gw_ack();
+    /* 每次同步都应用几何（hide 后 s_kbd 可能还留着 248 高/键帽偏移，show 时
+     * 即使未激活 IME 也要复位成 216/偏移 0） */
+    kbd_layout_apply();
+    if (was != s_ime_enabled && snap && visible) {
+        lv_obj_set_y(s_kbd, kbd_target_top());
+    }
+}
+
+/* 200ms 轮询定时器：同步激活态 + 检查网关结果 */
+void ui_kbd_ime_poll(void)
+{
+    if (NULL == s_kbd) {
+        return;
+    }
+    ime_mode_sync(true);
+    ime_poll_once();
+}
+
+static void ime_poll_timer_cb(lv_timer_t *t)
+{
+    (void)t;
+    ui_kbd_ime_poll();
+}
+
+/* 按键入口：IME 消费返回 true；否则返回 false 走原英文/符号路径 */
+static bool ime_handle_key(UI_KBD_KEY_T key, const char *ch)
+{
+    if (!s_ime_enabled || s_mode != 0) {
+        return false;
+    }
+    if (!ime_target_ok()) {
+        return false;
+    }
+    if (!ime_backoff_allowed(&s_ime_backoff, ime_now_ms())) {
+        return false; /* 退避/fatal 期间：字母直通英文 */
+    }
+    switch (key) {
+    case UI_KBD_KEY_CHAR: {
+        char c = '\0';
+        size_t len = 0;
+
+        if (NULL == ch || '\0' == ch[0]) {
+            return false;
+        }
+        c = ch[0];
+        if (c < 'a' || c > 'z') {
+            return false; /* 数字/符号直通 */
+        }
+        len = strlen(s_ime_py);
+        if (len >= IME_PY_MAX) {
+            return true; /* 缓冲满：吞掉多余字母，不写坏缓冲 */
+        }
+        s_ime_py[len] = c;
+        s_ime_py[len + 1] = '\0';
+        s_ime_cur_page = 0;
+        s_ime_space_pending = false;
+        /* 新字母进来先清旧候选，候选栏显示已输入拼音 */
+        ui_ime_set_cands(NULL, 0);
+        ui_ime_set_more(false);
+        ui_ime_set_partial(s_ime_py);
+        ui_ime_show();
+        ime_timer_reset();
+        ime_timer_resume();
+        /* 合法音节结尾：≥200ms 节流提前出候选（避免每字母都发请求） */
+        if (ime_py_ends_with_syllable(s_ime_py)) {
+            uint32_t now = ime_now_ms();
+
+            if ((int32_t)(now - s_ime_last_req_ms) >= (int32_t)IME_MANUAL_MIN_MS) {
+                int rt = ime_submit(0);
+
+                if (0 == rt) {
+                    ime_timer_stop();
+                } else if (-2 == rt) {
+                    ime_handle_error(-2);
+                    ime_timer_stop();
+                }
+            }
+        }
+        return true;
+    }
+    case UI_KBD_KEY_DEL: {
+        size_t len = strlen(s_ime_py);
+
+        if (0 == len) {
+            return false; /* 缓冲空：走原删字符逻辑 */
+        }
+        s_ime_py[len - 1] = '\0';
+        s_ime_cur_page = 0;
+        s_ime_space_pending = false;
+        ui_ime_set_cands(NULL, 0);
+        ui_ime_set_more(false);
+        ui_ime_set_partial(s_ime_py);
+        if ('\0' != s_ime_py[0]) {
+            ime_timer_reset();
+            ime_timer_resume();
+        } else {
+            ime_timer_stop();
+        }
+        return true;
+    }
+    case UI_KBD_KEY_SPACE: {
+        static char cands[IME_CAND_MAX][IME_CAND_WORD_MAX];
+        static char partial[IME_PARTIAL_MAX];
+        bool more = false;
+        int rt = 0;
+
+        if ('\0' == s_ime_py[0]) {
+            return false; /* 缓冲空：正常空格 */
+        }
+        /* 已有当前拼音的候选 → 直接上屏首选 */
+        if (0 == strcmp(s_ime_req_py, s_ime_py) &&
+            gw_ime_cands(cands, IME_CAND_MAX, partial, sizeof(partial), &more,
+                         s_ime_gen) &&
+            '\0' != cands[0][0]) {
+            ime_commit_text(cands[0], true);
+            return true;
+        }
+        /* 还没候选：提交请求并记住待上屏（响应回来自动上屏首选） */
+        rt = ime_submit(0);
+        if (0 == rt) {
+            s_ime_space_pending = true;
+            ime_timer_stop();
+        } else if (-2 == rt) {
+            ime_handle_error(-2);
+        } else {
+            /* 忙：等当前请求返回；自动定时器保证新拼音最后仍会被查询 */
+            s_ime_space_pending = true;
+            ime_timer_reset();
+            ime_timer_resume();
+        }
+        return true;
+    }
+    case UI_KBD_KEY_ENTER: {
+        if ('\0' == s_ime_py[0]) {
+            return false; /* 缓冲空：正常回车/换行 */
+        }
+        /* 回车 = 取消候选、原始拼音上屏（不压 ctx） */
+        ime_commit_text(s_ime_py, false);
+        return true;
+    }
+    default:
+        return false;
+    }
 }
 
 /* ---------- 对外接口（IME） ---------- */
 
 void ui_kbd_ime_enable(void)
 {
+    if (!s_ime_enabled) {
+        ime_backoff_reset(&s_ime_backoff);
+        s_ime_fatal_notified = false;
+    }
     s_ime_enabled = true;
-    s_ime_degraded = false; /* 重新开启时清除降级 */
     ime_reset_buf();
+    s_ime_req_py[0] = '\0';
     ui_ime_reset();
-    /* 创建 500ms 定时器（初始暂停，有拼音时才启动） */
     if (NULL == s_ime_timer) {
         s_ime_timer = lv_timer_create(ime_timer_cb, IME_AUTO_TRIGGER_MS, NULL);
-        lv_timer_pause(s_ime_timer);
+        if (NULL != s_ime_timer) {
+            lv_timer_pause(s_ime_timer);
+        }
     }
+    kbd_layout_apply();
 }
 
 void ui_kbd_ime_disable(void)
 {
     s_ime_enabled = false;
     ime_reset_buf();
-    ui_ime_reset();
+    s_ime_req_py[0] = '\0';
     ime_timer_stop();
-    /* ctx 保留（下次开启 IME 时仍可联想） */
+    ui_ime_reset();
+    kbd_layout_apply();
 }
 
 bool ui_kbd_ime_is_enabled(void)
@@ -499,24 +819,41 @@ bool ui_kbd_ime_is_enabled(void)
 
 void ui_ime_cand_pick(int idx)
 {
-    /* 由 ui_ime 候选按钮触发，idx 为候选序号 0..8 */
+    static char cands[IME_CAND_MAX][IME_CAND_WORD_MAX];
+    static char partial[IME_PARTIAL_MAX];
+    bool more = false;
+
     if (!s_ime_enabled || idx < 0 || idx >= IME_CAND_MAX) {
         return;
     }
-    /* 从候选栏取候选词（这里简化：重新查询 gw_ime_cands 取最新候选） */
-    static char cands[IME_CAND_MAX][IME_CAND_WORD_MAX];
-    static char partial[IME_PARTIAL_MAX];
-
-    if (gw_ime_cands(cands, IME_CAND_MAX, partial, sizeof(partial), s_ime_gen)) {
-        if (idx < IME_CAND_MAX && '\0' != cands[idx][0]) {
-            ime_commit_text(cands[idx]);
+    if (!ime_backoff_allowed(&s_ime_backoff, ime_now_ms())) {
+        return;
+    }
+    if (gw_ime_cands(cands, IME_CAND_MAX, partial, sizeof(partial), &more, s_ime_gen)) {
+        if ('\0' != cands[idx][0]) {
+            ime_commit_text(cands[idx], true);
         }
     }
 }
 
-void ui_kbd_ime_poll(void)
+void ui_kbd_ime_next_page(void)
 {
-    ime_poll();
+    int rt = 0;
+
+    if (!s_ime_enabled || '\0' == s_ime_py[0]) {
+        return;
+    }
+    if (!ime_backoff_allowed(&s_ime_backoff, ime_now_ms())) {
+        return;
+    }
+    s_ime_space_pending = false;
+    rt = ime_submit(s_ime_cur_page + 1);
+    if (0 == rt) {
+        ime_timer_stop();
+    } else if (-2 == rt) {
+        ime_handle_error(-2);
+        ime_timer_stop();
+    }
 }
 
 /* ---------- 对外接口（键盘） ---------- */
@@ -532,16 +869,24 @@ void ui_kbd_create(void)
     lv_obj_set_pos(s_kbd, 0, 480);
     lv_obj_set_style_bg_color(s_kbd, lv_color_hex(UI_COL_KBD_BG), 0);
     lv_obj_set_style_bg_opa(s_kbd, LV_OPA_COVER, 0);
-    lv_obj_set_style_pad_all(s_kbd, 4, 0);
-    lv_obj_set_style_pad_row(s_kbd, 2, 0);
-    lv_obj_set_flex_flow(s_kbd, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_all(s_kbd, 0, 0);
     lv_obj_remove_flag(s_kbd, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(s_kbd, LV_OBJ_FLAG_HIDDEN);
 
-    /* 键帽 + 候选栏统一由 rebuild_async 建（候选栏必须先于键帽行创建，
-     * 才能在 flex_column 下排在最上方；旧实现先建候选栏再被 clean 删掉，
-     * 是 P0 键盘 UAF 的起点） */
+    ime_ctx_init(&s_ime_ctx);
+    ime_backoff_reset(&s_ime_backoff);
+
+    /* 键帽区 + 候选栏统一由 rebuild_async 建（旧实现先建候选栏再被 clean 删掉，
+     * 是 P0 键盘 UAF 的起点；现在 s_keys 容器 + 绝对定位候选栏，互不占布局） */
     rebuild_async(NULL);
+
+    /* 200ms IME 轮询/激活态同步：键盘显示时恢复，隐藏时暂停（见 show/hide） */
+    if (NULL == s_ime_poll_timer) {
+        s_ime_poll_timer = lv_timer_create(ime_poll_timer_cb, 200, NULL);
+        if (NULL != s_ime_poll_timer) {
+            lv_timer_pause(s_ime_poll_timer);
+        }
+    }
 }
 
 /* 键盘 y 动画（惊艳包 B）：320x196 全键盘重绘，180ms@30fps≈5 帧可扛；
@@ -557,36 +902,45 @@ static void kbd_hide_ready_cb(lv_anim_t *a)
     if (NULL != s_kbd) {
         lv_obj_add_flag(s_kbd, LV_OBJ_FLAG_HIDDEN);
     }
+    /* 滑出完成后再退出 IME 激活态：隐藏期间保持 top_y=232/264 不变，
+     * 避免各页让位在键盘尚未完全滑出时抖动 */
+    s_ime_enabled = false;
 }
 
 void ui_kbd_show(void)
 {
     lv_anim_t a;
     int32_t y0;
+    int32_t target = KBD_TOP_Y;
 
     if (s_kbd == NULL) {
         return;
     }
     lv_obj_remove_flag(s_kbd, LV_OBJ_FLAG_HIDDEN);
     lv_obj_move_foreground(s_kbd);
+    /* 键盘层统一判定 IME 激活：开关(KV ime_cn)+gw_available+目标非密码；
+     * 页面无需各自调用 ui_kbd_ime_enable（密码框自动英文直通） */
+    ime_mode_sync(false);
+    target = kbd_target_top();
+    if (NULL != s_ime_poll_timer) {
+        lv_timer_resume(s_ime_poll_timer);
+    }
     y0 = lv_obj_get_y(s_kbd);
     if (y0 <= KBD_TOP_Y) {
-        return; /* 已在屏内终点：不重播（同页 bind 第二个输入框不闪） */
+        /* 已在屏内（或正在屏内切换布局）：直接落位，不重播动画（同页 bind
+         * 第二个输入框不闪；IME 开/关切换也避免键帽滑动） */
+        lv_obj_set_y(s_kbd, target);
+        return;
     }
-    /* 滑入 180ms ease_out；滑出中途再唤起（y>264）从当前 y 起步接续 */
+    /* 滑入 180ms ease_out；滑出中途再唤起从当前 y 起步接续 */
     lv_anim_del(s_kbd, kbd_y_anim_cb);
     lv_anim_init(&a);
     lv_anim_set_var(&a, s_kbd);
     lv_anim_set_exec_cb(&a, kbd_y_anim_cb);
-    lv_anim_set_values(&a, y0, KBD_TOP_Y);
+    lv_anim_set_values(&a, y0, target);
     lv_anim_set_time(&a, 180);
     lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
     lv_anim_start(&a);
-
-    /* G3：键盘滑入时同步显示候选栏（如果 IME 模式开启且有候选） */
-    if (s_ime_enabled && ui_ime_is_visible()) {
-        ui_ime_show();
-    }
 }
 
 void ui_kbd_hide(void)
@@ -600,17 +954,23 @@ void ui_kbd_hide(void)
     if (lv_obj_has_flag(s_kbd, LV_OBJ_FLAG_HIDDEN)) {
         return;
     }
-    /* G3：键盘滑出时同步隐藏候选栏。候选栏生命周期由 rebuild_async 的
-     * ui_ime_destroy/ui_ime_create 统一管理：s_bar 要么是有效对象、要么 NULL，
-     * ui_ime_hide() 内部只做 NULL 判（不会再写已释放对象） */
-    ui_ime_hide();
+    /* 收键盘：停 IME 轮询/自动触发、清拼音与候选、隐藏候选栏（不立刻改几何，
+     * 滑出过程沿用当前尺寸；下次 show 会按激活态复位） */
+    if (NULL != s_ime_poll_timer) {
+        lv_timer_pause(s_ime_poll_timer);
+    }
+    ime_reset_buf();
+    s_ime_req_py[0] = '\0';
+    ime_timer_stop();
+    ui_ime_reset();
     /* 滑出 150ms ease_in，到底再挂 HIDDEN（ready_cb 只在自然完成时跑；
      * 中途 show 会 lv_anim_del 掉滑出动画，HIDDEN 不会被误加） */
     lv_anim_del(s_kbd, kbd_y_anim_cb);
     y0 = lv_obj_get_y(s_kbd);
     if (y0 >= 480) {
         lv_obj_add_flag(s_kbd, LV_OBJ_FLAG_HIDDEN);
-        return; /* 已在屏外（边界防御）：直接藏 */
+        s_ime_enabled = false; /* 已在屏外：无滑出动画，直接退出 IME 激活态 */
+        return; /* 边界防御：直接藏 */
     }
     lv_anim_init(&a);
     lv_anim_set_var(&a, s_kbd);
@@ -641,6 +1001,11 @@ void ui_kbd_bind(lv_obj_t *ta)
     /* 绑定文本框即回到 textarea 模式，避免 TERM 的原始回调串到别的页面 */
     s_raw_cb = NULL;
     s_ta = ta;
+    /* 换目标：清掉上一条输入的拼音/候选，避免候选从上个输入框串过来 */
+    ime_reset_buf();
+    ui_ime_set_cands(NULL, 0);
+    ui_ime_set_more(false);
+    ui_ime_set_partial("");
     lv_obj_add_state(s_ta, LV_STATE_FOCUSED);
     ui_kbd_show();
 }
@@ -664,7 +1029,12 @@ lv_obj_t *ui_kbd_active_ta(void)
 
 void ui_kbd_set_raw_cb(UI_KBD_RAW_CB cb)
 {
+    /* 切换按键目标（textarea ↔ raw）：清掉上一条输入的拼音/候选，避免串台 */
     s_raw_cb = cb;
+    ime_reset_buf();
+    ui_ime_set_cands(NULL, 0);
+    ui_ime_set_more(false);
+    ui_ime_set_partial("");
 }
 
 void ui_kbd_raw_cb_set_owner(lv_obj_t *page)
@@ -717,6 +1087,10 @@ void ui_kbd_action(UI_KBD_KEY_T key, const char *ch)
         uint8_t b = 0;
         bool hit = raw_key_byte(key, ch, &b);
 
+        /* 中文输入激活时先走拼音流（字母/DEL/空格/回车），其余键直通 raw */
+        if (ime_handle_key(key, ch)) {
+            return;
+        }
         switch (key) {
         case UI_KBD_KEY_SHIFT:
             s_mode = (s_mode == 1) ? 0 : 1;
@@ -754,92 +1128,9 @@ void ui_kbd_action(UI_KBD_KEY_T key, const char *ch)
      * raw_cb 模式不受影响（上方分支先行处理）。可发生此场景的输入路径
      * 均先经过 ui_kbd_bind（s_ta 必非 NULL），设备实际行为零变化。 */
 
-    /* G3：IME 拼音流模式（仅在小写字母态 s_mode==0 生效，大写/符号态按原行为） */
-    if (s_ime_enabled && !s_ime_degraded && s_mode == 0) {
-        switch (key) {
-        case UI_KBD_KEY_CHAR: {
-            if (s_ta == NULL || ch == NULL || ch[0] == '\0') {
-                return;
-            }
-            char c = ch[0];
-
-            /* 仅小写字母 a-z 进拼音缓冲 */
-            if (c >= 'a' && c <= 'z') {
-                size_t len = strlen(s_ime_py);
-
-                if (len < IME_PY_MAX) {
-                    s_ime_py[len] = c;
-                    s_ime_py[len + 1] = '\0';
-                    /* 重置 500ms 定时器（新按键重置计时） */
-                    ime_timer_reset();
-                    ime_timer_resume();
-                }
-                /* 缓冲满（40 字符）后不再接受新字母 */
-                return;
-            }
-            /* 非字母（数字/符号）直通上屏 */
-            break;
-        }
-        case UI_KBD_KEY_DEL: {
-            /* DEL 退格缓冲 */
-            size_t len = strlen(s_ime_py);
-
-            if (len > 0) {
-                s_ime_py[len - 1] = '\0';
-                if (len == 1) {
-                    ime_timer_stop(); /* 缓冲空，停表 */
-                } else {
-                    ime_timer_reset();
-                }
-            } else {
-                /* 缓冲空时 DEL 走原逻辑（删除 textarea 字符） */
-                if (s_ta) {
-                    lv_textarea_delete_char(s_ta);
-                }
-            }
-            return;
-        }
-        case UI_KBD_KEY_SPACE: {
-            /* 空格：立即触发查询并上屏首选（设计取舍：空格=确认上屏） */
-            if (s_ime_py[0] != '\0') {
-                ime_timer_stop();
-                ime_poll(); /* 先取已有候选（如果有） */
-                /* 如果还没有候选，提交查询 */
-                static char cands[IME_CAND_MAX][IME_CAND_WORD_MAX];
-                static char partial[IME_PARTIAL_MAX];
-
-                if (!gw_ime_cands(cands, IME_CAND_MAX, partial, sizeof(partial), s_ime_gen)) {
-                    /* 没有现成候选，提交新查询 */
-                    int rt = ime_gw_submit();
-
-                    if (0 == rt) {
-                        s_ime_gen++;
-                        /* 等待 gw_status 轮询（ime_poll 在 timer 里调） */
-                        return;
-                    }
-                } else {
-                    /* 有现成候选，上屏第一个 */
-                    if (cands[0][0] != '\0') {
-                        ime_commit_text(cands[0]);
-                    }
-                    return;
-                }
-            }
-            /* 缓冲空时空格直通 */
-            break;
-        }
-        case UI_KBD_KEY_ENTER: {
-            /* 回车：取消候选，原文拼音上屏（设计取舍：回车=原文上屏） */
-            if (s_ime_py[0] != '\0') {
-                ime_commit_text(s_ime_py);
-                return;
-            }
-            /* 缓冲空时回车走原逻辑 */
-            break;
-        }
-        default:
-            break;
-        }
+    /* 中文输入激活时先走拼音流（字母/DEL/空格/回车），其余键按原逻辑 */
+    if (ime_handle_key(key, ch)) {
+        return;
     }
 
     /* 原逻辑（非 IME 模式或 IME 不处理的键） */

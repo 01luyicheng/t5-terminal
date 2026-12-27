@@ -3,7 +3,7 @@
  * @brief 配置备份设备侧实现：白名单收集 + TF 卡读写 + 调用纯算法 codec
  *
  * 键名分类（显式白名单，不整库导出；tal_kv 无列举接口，只能这样收口）：
- *   备份——wifi_cfg / ssh_cfg / ssh_key_ec / llm_key,host,model / gw_host,token /
+ *   备份——wifi_cfg / ssh_cfg / ssh_key_ec / llm_key,host,model / gw_host,token / ime_cn /
  *          vnc_host,pass,proto / sess_list（会话表，含各会话口令）/
  *          weather_lat,lon / idle_min / pwr_exempt / bell_vol /
  *          slp_alarm_en,h,m / slp_tz / slp_vol / slp_noise / note_who /
@@ -58,6 +58,7 @@ static const char *const s_cfg_keys[] = {
     "llm_model",
     "gw_host",     /* ECS 服务网关 */
     "gw_token",
+    "ime_cn",      /* 中文输入（云输入法）开关 */
     "vnc_host",    /* VNC 默认主机/口令/协议 */
     "vnc_pass",
     "vnc_proto",

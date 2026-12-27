@@ -53,8 +53,9 @@ typedef enum {
 } ui_notify_type_t;
 
 /* 事件文本上限（字节，UTF-8）：事件区可视宽 68px ≈ 4 个 16px 汉字，
- * 超长由 UI 侧 ui_text_fit 截断；此处给足余量供波 2 存较长短文案 */
-#define UI_NOTIFY_TEXT_MAX 32
+ * 超长由 DOT 截断；此处给足余量供较长短文案（如“云端输入法不可用，请检查
+ * 服务网关” 48B）完整存入，避免 snprintf 在 UTF-8 字符中间截断产生坏码 */
+#define UI_NOTIFY_TEXT_MAX 64
 
 /* 事件区显示时长（ms）：超时自动淡出 */
 #define UI_NOTIFY_SHOW_MS 10000

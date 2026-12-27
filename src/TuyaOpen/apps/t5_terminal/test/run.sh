@@ -50,3 +50,8 @@ with open(sys.argv[1], encoding="utf-8") as f:
 print(f"\njson 复核：{n - bad}/{n} 通过")
 sys.exit(1 if bad else 0)
 PY
+
+# 云输入法纯逻辑测试（退避/排版/ctx/UTF-8/音节）：与上面的 llm_ctx 测试一条命令串跑
+if [ -x "$HERE/run_ime.sh" ]; then
+    "$HERE/run_ime.sh"
+fi

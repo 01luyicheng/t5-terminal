@@ -17,6 +17,7 @@
  */
 
 #include "gateway_client.h"
+#include "ime_logic.h" /* UTF-8 截断/候选清洗（纯逻辑，主机可测） */
 
 #include "tal_api.h"
 #include "tal_kv.h"
@@ -37,12 +38,28 @@
 #define GW_KV_HOST  "gw_host"
 #define GW_KV_TOKEN "gw_token"
 #define GW_KV_PIN   "gw_pin"
+#define GW_KV_IME   "ime_cn" /* 中文输入开关（"0"/"1"，默认关） */
 
 /* 端点/请求缓冲 */
 #define GW_EP_HOST_MAX  96
 #define GW_EP_PATH_MAX 96
 #define GW_HDR_MAX      1024
 #define GW_BODY_MAX     512
+
+/* IME 缓冲按“9 候选 × 最坏 JSON 转义 + partial + 信封”计算：
+ *   - 每候选文本 ≤GW_IME_WORD_MAX-1=63B（服务端 60B 上限），JSON 里引号/反斜杠
+ *     转义最坏翻倍 → 63*2+2 引号 +1 逗号 ≈ 129B，取 WORD_MAX*2+4；
+ *   - partial 为 ≤40 音节的字符串数组，最坏 ~40*(1+3+1)=200B，取 256B；
+ *   - 信封 code/data/id(≤40)/more/括号约 100B，取 160B 余量。
+ * 原 512B 连 9 个 16B 候选都放得下，放宽到 64B/候选后必须重算，否则响应被
+ * 截断成坏 JSON（cJSON_Parse 失败）。+1 给结尾 NUL。 */
+#define GW_IME_JSON_CAND_MAX   (GW_IME_WORD_MAX * 2 + 4)
+#define GW_IME_JSON_PARTIAL_MAX 256
+#define GW_IME_JSON_ENV_MAX    160
+#define GW_IME_RESP_MAX \
+    (GW_IME_CAND_MAX * GW_IME_JSON_CAND_MAX + GW_IME_JSON_PARTIAL_MAX + GW_IME_JSON_ENV_MAX + 1)
+/* 请求体：py ≤40 + ctx ≤8 项每项转义翻倍 + page/max 与括号余量 */
+#define GW_IME_REQ_MAX (GW_IME_PY_MAX + GW_IME_CTX_MAX * GW_IME_JSON_CAND_MAX + 64)
 
 /* 超时（设计 §5.1）：ping 3s；ime 1.5s；tts/asr 连接 12s + 总 20s */
 #define GW_PING_TIMEOUT_MS    3000
@@ -92,6 +109,11 @@ static uint8_t *s_job_wav = NULL;               /* ASR WAV 缓冲（模块 PSRAM
 static size_t s_job_wav_len = 0;
 static char s_job_ctx[GW_IME_CTX_MAX][GW_IME_WORD_MAX]; /* IME ctx 联想词（提交时拷贝） */
 static int s_job_ctx_n = 0;
+static int s_job_page = 0; /* IME 翻页页码（0 起） */
+/* IME 请求/响应缓冲放静态区：响应最坏 ~1.6KB，工作线程栈仅 8KB 且 TLS 也要
+ * 占栈，放栈上容易踩线；单队列串行执行，静态区无并发写。 */
+static char s_ime_req[GW_IME_REQ_MAX];
+static char s_ime_rbody[GW_IME_RESP_MAX];
 static uint32_t s_job_gen = 0;
 
 /* TTS 结果（PSRAM 缓冲，take 时移交所有权） */
@@ -107,7 +129,11 @@ static uint32_t s_asr_gen = 0;
 static char s_ime_cands[GW_IME_CAND_MAX][GW_IME_WORD_MAX];
 static int s_ime_cand_n = 0;
 static char s_ime_partial[GW_IME_PY_MAX + 1];
+static bool s_ime_more = false;
 static uint32_t s_ime_gen = 0;
+
+/* 中文输入开关缓存：-1=未读 KV，0=关，1=开（首次读取后缓存，避免 200ms 轮询读 flash） */
+static int8_t s_ime_cn = -1;
 
 /* 元信息（快照）：错误码 / 耗时 / 人话错误 */
 static int s_err_code = 0;
@@ -524,9 +550,15 @@ static void __parse_err(int status, const char *body, int blen, char *out, int o
 
     if (blen > 0 && NULL != body) {
         char tmp[GW_BODY_MAX];
+        int cp = blen;
 
-        memcpy(tmp, body, (size_t)blen);
-        tmp[blen] = '\0';
+        /* 错误体/业务错误 JSON 可能来自 IME 大响应（>512B）：按 tmp 容量截断，
+         * 防 memcpy 越界；msg 字段在信封前部，截断不影响取文案 */
+        if (cp > (int)sizeof(tmp) - 1) {
+            cp = (int)sizeof(tmp) - 1;
+        }
+        memcpy(tmp, body, (size_t)cp);
+        tmp[cp] = '\0';
         root = cJSON_Parse(tmp);
     }
     if (NULL != root) {
@@ -1001,7 +1033,9 @@ __done:
     __conn_close(&c, true);
 }
 
-/* IME：JSON {"py":...,"ctx":[...],"max":9} → {"code":0,"data":{"cands":[...],"partial":"..."}} */
+/* IME：JSON {"py":...,"ctx":[...],"page":N,"max":9}
+ *   → {"code":0,"data":{"cands":[...],"partial":[...],"more":bool,"id":"..."}}
+ * 请求/响应缓冲均为模块静态（GW_IME_REQ_MAX / GW_IME_RESP_MAX，算法见常量注释）。 */
 static void __run_ime(uint32_t t0)
 {
     GW_EP_T ep;
@@ -1010,14 +1044,13 @@ static void __run_ime(uint32_t t0)
     char token[GW_TOKEN_MAX + 1];
     char note[48];
     char ctype[32];
-    char body[GW_BODY_MAX];
-    char jbody[GW_BODY_MAX];
     int status = 0;
     uint32_t deadline = 0;
     cJSON *root = NULL;
     cJSON *data = NULL;
     cJSON *cands = NULL;
     cJSON *partial = NULL;
+    cJSON *more = NULL;
     uint32_t gen = s_job_gen;
 
     memset(&c, 0, sizeof(c));
@@ -1032,22 +1065,26 @@ static void __run_ime(uint32_t t0)
         goto __done;
     }
 
-    /* 请求体：{"py":"...","ctx":["..."],"max":9}（契约 §4） */
+    /* 请求体：{"py":"...","ctx":["..."],"page":N,"max":9}（契约 §4）。
+     * 逐段 append 并校验 snprintf 返回值，防截断后 sizeof-o 下溢越界。 */
     {
         size_t o = 0;
         int i = 0;
+        int w = 0;
 
-        o += (size_t)snprintf(body + o, sizeof(body) - o, "{\"py\":\"%s\",\"ctx\":[", s_job_text);
+        w = snprintf(s_ime_req, sizeof(s_ime_req), "{\"py\":\"%s\",\"ctx\":[", s_job_text);
+        if (w < 0 || (size_t)w >= sizeof(s_ime_req)) {
+            __set_error(-1, "请求体过长");
+            goto __done;
+        }
+        o = (size_t)w;
         for (i = 0; i < s_job_ctx_n; i++) {
-            /* 留 2 字节给收尾 "],\"max\":N}"（最长 11 字节），否则 sizeof-o 下溢；
-             * 数组元素间用逗号分隔，元素本身带引号（原写法把逗号与引号叠成
-             * ,""x"" 产出非法 JSON，服务端 _read_json 吞异常 → 空候选） */
             char esc[GW_IME_WORD_MAX * 2 + 1];
             size_t eo = 0;
-            const char *s = s_job_ctx[i];
+            const char *sp = s_job_ctx[i];
 
-            while ('\0' != *s && eo + 2 < sizeof(esc)) {
-                char ch = *s++;
+            while ('\0' != *sp && eo + 2 < sizeof(esc)) {
+                char ch = *sp++;
 
                 if ('"' == ch || '\\' == ch) {
                     esc[eo++] = '\\';
@@ -1055,14 +1092,21 @@ static void __run_ime(uint32_t t0)
                 esc[eo++] = ch;
             }
             esc[eo] = '\0';
-            if (o >= sizeof(body) - 2) {
-                break;
+            w = snprintf(s_ime_req + o, sizeof(s_ime_req) - o, "%s\"%s\"", (i > 0) ? "," : "",
+                         esc);
+            if (w < 0 || (size_t)w >= sizeof(s_ime_req) - o) {
+                __set_error(-1, "请求体过长");
+                goto __done;
             }
-            o += (size_t)snprintf(body + o, sizeof(body) - o, "%s\"%s\"",
-                                  (i > 0) ? "," : "", esc);
+            o += (size_t)w;
         }
-        o += (size_t)snprintf(body + o, sizeof(body) - o, "],\"max\":%d}", GW_IME_CAND_MAX);
-        (void)o;
+        w = snprintf(s_ime_req + o, sizeof(s_ime_req) - o, "],\"page\":%d,\"max\":%d}",
+                     s_job_page, GW_IME_CAND_MAX);
+        if (w < 0 || (size_t)w >= sizeof(s_ime_req) - o) {
+            __set_error(-1, "请求体过长");
+            goto __done;
+        }
+        (void)w;
     }
 
     deadline = __now_ms() + GW_IME_TIMEOUT_MS;
@@ -1070,7 +1114,8 @@ static void __run_ime(uint32_t t0)
         __set_error(-1, note);
         goto __done;
     }
-    if (!__send_request(&c, &ep, "POST", "/v1/ime", token, body, (int)strlen(body), deadline)) {
+    if (!__send_request(&c, &ep, "POST", "/v1/ime", token, s_ime_req,
+                        (int)strlen(s_ime_req), deadline)) {
         __set_error(-1, "发送失败");
         goto __done;
     }
@@ -1087,27 +1132,32 @@ static void __run_ime(uint32_t t0)
         goto __done;
     }
     {
-        int rbn = __read_body(&c, jbody, (int)sizeof(jbody) - 1, deadline);
+        int rbn = __read_body(&c, s_ime_rbody, (int)sizeof(s_ime_rbody) - 1, deadline);
 
         if (rbn <= 0) {
             __set_error(-1, "响应为空");
             goto __done;
         }
-        jbody[rbn] = '\0';
-        root = cJSON_Parse(jbody);
+        s_ime_rbody[rbn] = '\0';
+        root = cJSON_Parse(s_ime_rbody);
     }
     if (NULL == root) {
         __set_error(-1, "数据格式异常");
         goto __done;
     }
     if (0 != __gw_json_code(root)) {
-        __parse_err(0, jbody, (int)strlen(jbody), note, sizeof(note));
+        __parse_err(0, s_ime_rbody, (int)strlen(s_ime_rbody), note, sizeof(note));
         __set_error(-1, note);
         goto __done;
     }
     data = cJSON_GetObjectItem(root, "data");
+    if (NULL == data || !cJSON_IsObject(data)) {
+        __set_error(-1, "数据格式异常");
+        goto __done;
+    }
     cands = cJSON_GetObjectItem(data, "cands");
     partial = cJSON_GetObjectItem(data, "partial");
+    more = cJSON_GetObjectItem(data, "more");
     if (NULL == cands || !cJSON_IsArray(cands)) {
         __set_error(-1, "数据格式异常");
         goto __done;
@@ -1121,12 +1171,16 @@ static void __run_ime(uint32_t t0)
         }
         tal_mutex_lock(s_lock);
         s_ime_cand_n = 0;
+        s_ime_more = (NULL != more && cJSON_IsTrue(more));
         for (i = 0; i < n; i++) {
             cJSON *it = cJSON_GetArrayItem(cands, i);
 
             if (NULL != it && cJSON_IsString(it) && NULL != it->valuestring) {
-                snprintf(s_ime_cands[s_ime_cand_n], GW_IME_WORD_MAX, "%s", it->valuestring);
-                s_ime_cand_n++;
+                /* 按完整 UTF-8 字符拷贝到 64B 槽（服务端 ≤60B；超长/半截防御） */
+                if (0 != ime_utf8_copy(s_ime_cands[s_ime_cand_n], GW_IME_WORD_MAX,
+                                       it->valuestring)) {
+                    s_ime_cand_n++;
+                }
             }
         }
         if (NULL != partial && cJSON_IsArray(partial)) {
@@ -1139,21 +1193,19 @@ static void __run_ime(uint32_t t0)
             s_ime_partial[0] = '\0';
             for (pi = 0; pi < pn && po < sizeof(s_ime_partial) - 1; pi++) {
                 cJSON *it = cJSON_GetArrayItem(partial, pi);
-                const char *s = (NULL != it && cJSON_IsString(it) && NULL != it->valuestring)
-                                    ? it->valuestring
-                                    : "";
+                const char *sp = (NULL != it && cJSON_IsString(it) && NULL != it->valuestring)
+                                     ? it->valuestring
+                                     : "";
 
-                if ('\0' != s[0] && po > 0 && po < sizeof(s_ime_partial) - 1) {
+                if ('\0' != sp[0] && po > 0 && po < sizeof(s_ime_partial) - 1) {
                     s_ime_partial[po++] = ' ';
                 }
-                while (s[0] != '\0' && po < sizeof(s_ime_partial) - 1) {
-                    s_ime_partial[po++] = *s++;
+                while ('\0' != *sp && po < sizeof(s_ime_partial) - 1) {
+                    s_ime_partial[po++] = *sp++;
                 }
                 s_ime_partial[po] = '\0';
             }
-            if (po >= sizeof(s_ime_partial)) {
-                s_ime_partial[sizeof(s_ime_partial) - 1] = '\0';
-            }
+            s_ime_partial[sizeof(s_ime_partial) - 1] = '\0';
         } else {
             s_ime_partial[0] = '\0';
         }
@@ -1162,7 +1214,8 @@ static void __run_ime(uint32_t t0)
     }
     s_result = GW_RES_IME;
     __set_error(0, "");
-    PR_NOTICE("gw ime ok: %d cands (%u ms)", s_ime_cand_n, (unsigned)(__now_ms() - t0));
+    PR_NOTICE("gw ime ok: %d cands more=%d (%u ms)", s_ime_cand_n, (int)s_ime_more,
+              (unsigned)(__now_ms() - t0));
 
 __done:
     cJSON_Delete(root);
@@ -1400,7 +1453,7 @@ int gw_asr(const uint8_t *wav, size_t len, uint32_t *gen)
     return 0;
 }
 
-int gw_ime(const char *py, const char *const *ctx, int ctx_n)
+int gw_ime_page(const char *py, const char *const *ctx, int ctx_n, int page, uint32_t *gen)
 {
     char host[GW_HOST_MAX + 1];
     char token[GW_TOKEN_MAX + 1];
@@ -1420,6 +1473,9 @@ int gw_ime(const char *py, const char *const *ctx, int ctx_n)
         }
     }
     clean[o] = '\0';
+    if (page < 0) {
+        page = 0;
+    }
     if (0 != gw_cfg_load(host, sizeof(host), token, sizeof(token))) {
         return -2;
     }
@@ -1427,6 +1483,7 @@ int gw_ime(const char *py, const char *const *ctx, int ctx_n)
         return -1;
     }
     snprintf(s_job_text, sizeof(s_job_text), "%s", clean);
+    s_job_page = page;
     if (NULL != ctx && ctx_n > 0) {
         int n = (ctx_n > GW_IME_CTX_MAX) ? GW_IME_CTX_MAX : ctx_n;
         int k = 0;
@@ -1434,15 +1491,56 @@ int gw_ime(const char *py, const char *const *ctx, int ctx_n)
         s_job_ctx_n = 0;
         for (k = 0; k < n; k++) {
             if (NULL != ctx[k]) {
-                snprintf(s_job_ctx[s_job_ctx_n], GW_IME_WORD_MAX, "%s", ctx[k]);
-                s_job_ctx_n++;
+                (void)ime_utf8_copy(s_job_ctx[s_job_ctx_n], GW_IME_WORD_MAX, ctx[k]);
+                if ('\0' != s_job_ctx[s_job_ctx_n][0]) {
+                    s_job_ctx_n++;
+                }
             }
         }
     } else {
         s_job_ctx_n = 0;
     }
-    (void)__gw_post();
+    {
+        uint32_t g = __gw_post();
+
+        if (NULL != gen) {
+            *gen = g;
+        }
+    }
     return 0;
+}
+
+int gw_ime(const char *py, const char *const *ctx, int ctx_n)
+{
+    return gw_ime_page(py, ctx, ctx_n, 0, NULL);
+}
+
+bool gw_ime_enabled(void)
+{
+    if (s_ime_cn < 0) {
+        uint8_t *val = NULL;
+        size_t len = 0;
+
+        s_ime_cn = 0; /* 默认关：没配网关时打开只会得到失败 */
+        if (OPRT_OK == tal_kv_get(GW_KV_IME, &val, &len) && NULL != val && len > 0) {
+            s_ime_cn = (0 != val[0] && '0' != val[0]) ? 1 : 0;
+        }
+        if (NULL != val) {
+            tal_kv_free(val);
+        }
+    }
+    return (1 == s_ime_cn);
+}
+
+int gw_ime_set_enabled(bool on)
+{
+    const char *v = on ? "1" : "0";
+    int rt = tal_kv_set(GW_KV_IME, (const uint8_t *)v, 1);
+
+    if (OPRT_OK == rt) {
+        s_ime_cn = on ? 1 : 0;
+    }
+    return rt;
 }
 
 /* ---------- 快照 API ---------- */
@@ -1497,7 +1595,8 @@ bool gw_asr_text(char *out, size_t cap, uint32_t gen)
     return got;
 }
 
-bool gw_ime_cands(char out[][GW_IME_WORD_MAX], int max, char *partial, size_t pcap, uint32_t gen)
+bool gw_ime_cands(char out[][GW_IME_WORD_MAX], int max, char *partial, size_t pcap,
+                  bool *more, uint32_t gen)
 {
     bool got = false;
     int cpyn = 0;
@@ -1507,6 +1606,9 @@ bool gw_ime_cands(char out[][GW_IME_WORD_MAX], int max, char *partial, size_t pc
     }
     if (NULL != partial && pcap > 0) {
         partial[0] = '\0';
+    }
+    if (NULL != more) {
+        *more = false;
     }
     if (NULL == s_lock) {
         return false;
@@ -1526,6 +1628,9 @@ bool gw_ime_cands(char out[][GW_IME_WORD_MAX], int max, char *partial, size_t pc
         }
         if (NULL != partial && pcap > 0) {
             snprintf(partial, pcap, "%s", s_ime_partial);
+        }
+        if (NULL != more) {
+            *more = s_ime_more;
         }
         got = true;
     }

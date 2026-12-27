@@ -66,23 +66,35 @@ bool ui_kbd_raw_owner_in(const lv_obj_t *page);
 /* 执行一次按键动作（自测也走这里） */
 void ui_kbd_action(UI_KBD_KEY_T key, const char *ch);
 
-/* ---------- 云输入法（IME）拼音流模式（G3，默认关闭，页面显式开启） ----------
- * 仅在小写字母态（s_mode==0）生效；大写/符号态按原行为。
- * 降级：IME 失败 1 次（1.5s 超时/token 错/网关不可达）→ 本会话自动直通英文；
- * 恢复由下次 gw_available() 成功或用户重新开启 IME 触发。
- * 线程：全部接口在 LVGL 线程调用（创建/开启在页面 on_show，关闭在 on_hide）。 */
+/* ---------- 云输入法（IME）拼音流模式（G3） ----------
+ * 键盘层统一管理：ui_kbd_show()/200ms 轮询按“中文输入开关(KV ime_cn) +
+ * gw_available() + 当前目标非密码框”决定是否激活，页面无需各自调用 enable。
+ * 仅在小写字母态（s_mode==0）生效；密码框/大写/符号态按原行为直通英文。
+ * 失败分两类：429/超时/网络 → 1s 起翻倍退避（上限 8s）后恢复；401/404 等
+ * 明确不可用 → 英文直通 + 状态行提示一次。
+ * 线程：全部接口在 LVGL 线程调用。 */
 
-/** 开启 IME 拼音流模式（页面显式调用，默认关闭） */
+/** 开启 IME 拼音流模式（键盘层用；会清除退避/fatal 并重置缓冲） */
 void ui_kbd_ime_enable(void);
-/** 关闭 IME 拼音流模式（页面 on_hide 调用，清缓冲/候选/定时器） */
+/** 关闭 IME 拼音流模式（清缓冲/候选/定时器，键盘恢复 216 高） */
 void ui_kbd_ime_disable(void);
 /** 查询 IME 模式是否开启 */
 bool ui_kbd_ime_is_enabled(void);
 /** 候选词点击回调（由 ui_ime 候选按钮触发，idx 为候选序号 0..8） */
 void ui_ime_cand_pick(int idx);
+/** 候选栏“下页”点击：请求 page+1（当前拼音且 more 时由 ui_ime 调用） */
+void ui_kbd_ime_next_page(void);
 
-/** IME 轮询：检查 gw_status 快照，有候选则刷新候选栏（由页面 timer 调用） */
+/** IME 轮询：200ms 定时器调用，同步激活态并检查 gw_status 快照 */
 void ui_kbd_ime_poll(void);
+
+/* ---------- 键盘几何查询（页面让位用；IME 激活与否动态） ---------- */
+/** 当前键盘总高：216（无候选栏）或 248（IME 激活含 32px 候选栏） */
+int ui_kbd_height(void);
+/** 当前键盘顶绝对 y：264 或 232（480 - ui_kbd_height） */
+int ui_kbd_top_y(void);
+/** 候选栏是否激活（IME 模式开） */
+bool ui_kbd_ime_bar_active(void);
 
 #ifdef __cplusplus
 }

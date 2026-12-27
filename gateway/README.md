@@ -295,15 +295,13 @@ BASE=http://127.0.0.1:8443 TOKEN=<token> bash scripts/smoke.sh
 }}
 ```
 
-- `cands` 每页 ≤9 项；每项 **不含空白、≤15 个 UTF-8 字节**（设备每候选 16B 缓冲，
-  留 1B 给 NUL）；超长候选按完整字符截断，不会出现半截多字节字符。
+- `cands` 每页 ≤9 项；每项 **不含空白、≤20 个 UTF-8 字节（60B）**（设备每候选
+  64B 缓冲，留 1B 给 NUL）；超长候选按完整字符截断，不会出现半截多字节字符。
 - `more`：是否还有下一页（`page` 翻页用）。
 - `partial`：按合法音节切出的前缀拼音数组（提示用，如 `nihao` → `["ni"]`）。
 - `id`：回显 `py`（兼容旧设备）。
-- **重要限制**：受 15 字节上限，超过 5 个汉字的整句候选会被截断。任务示例
-  `jintiantianqibucuo` 的完整中文是 6 字=18B >15B，因此首选返回的是前 5 个完整
-  字符 `今天天气不`（不是 `今天天气不错`）；若要让 6 字整句上屏，需要固件把
-  `GW_IME_WORD_MAX` 调大（如 ≥20B），并把服务端 `MAX_CAND_BYTES` 同步放宽。
+- **重要限制**：候选上限 20 个汉字（60B），超过 5 个汉字的整句候选可完整上屏；
+  如还要放宽，设备侧把 `GW_IME_WORD_MAX` 调大后同步 `MAX_CAND_BYTES`。
 
 ### 6.4 chat/completions 接口
 
@@ -520,10 +518,9 @@ python3 scripts/build_ime_lexicon.py \
    （反代/多设备同出口会共享配额；可用 `T5_GW_TRUSTED_PROXIES` 还原客户端 IP）。
 3. **自签证书**：不做域名/CA 校验；设备端必须按证书 SHA256 指纹钉扎。换 IP 或
    重签证书后需更新设备钉扎值；无自动轮换。
-4. **IME 候选 15 字节上限 vs 6 字整句**：见 §6.3。`jintiantianqibucuo` 的完整
-   6 字=18B 超过设备 16B 候选缓冲，服务端严格截断为 `今天天气不`（5 字/15B）；
-   若固件放宽 `GW_IME_WORD_MAX`，改 `app/engines/ime_engine.py:MAX_CAND_BYTES`
-   并重建/重启即可。
+4. **IME 候选 60 字节上限 vs 20 字整句**：见 §6.3。`jintiantianqibucuo` 的
+   6 字=18B 在设备 64B 候选缓冲内，可完整上屏 `今天天气不错`；设备侧若改
+   `GW_IME_WORD_MAX`，同步 `app/engines/ime_engine.py:MAX_CAND_BYTES` 即可。
 5. **IME ctx 仅启发式词表搭配**：无完整 n-gram 语言模型（内存/数据约束），长句
    上下文消歧有限；部分不完整输入（如 `woyaoch`）的首选可能是前缀词而非整句。
 6. **推理超时无法取消线程**：超时后返回错误码，但 `asyncio.to_thread` 里的

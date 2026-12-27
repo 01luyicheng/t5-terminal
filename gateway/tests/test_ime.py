@@ -93,14 +93,14 @@ def test_jianpin_multi_word_phrase(ime):
     assert "今天天气" in cands
 
 
-def test_six_char_sentence_limited_by_15_bytes(ime):
-    """设备每候选 16 字节缓冲：6 个汉字 18B 超限，必须按完整字符截断到 15B。
+def test_six_char_sentence_full_within_60_bytes(ime):
+    """设备每候选 64 字节缓冲：6 个汉字 18B 在 60B 上限内，整句首选完整上屏。
 
-    这是任务书里“jintiantianqibucuo -> 今天天气不错”与“候选 ≤15 字节”的
-    冲突点：严格保证设备缓冲安全后，首选只能是前 5 个汉字。
+    设备侧已把 GW_IME_WORD_MAX 从 16B 放宽到 64B（服务端 MAX_CAND_BYTES 同步
+    60B），任务书里 “jintiantianqibucuo -> 今天天气不错” 的整句首选可直接上屏。
     """
     cands, _, _ = ime.suggest("jintiantianqibucuo", [], 9, 0)
-    assert cands[0] == "今天天气不"  # "今天天气不错" 的前 5 个完整字符
+    assert cands[0] == "今天天气不错"
     assert cands[0].startswith("今天天气")
 
 
@@ -139,17 +139,20 @@ def test_candidates_length_and_text(ime, py):
     assert cands
     for c in cands:
         raw = c.encode("utf-8")
-        assert len(raw) <= MAX_CAND_BYTES == 15
+        assert len(raw) <= MAX_CAND_BYTES == 60
         assert not any(ch.isspace() for ch in c)
         # 必须是完整 UTF-8（encode/decode 往返不炸；不会切出半截多字节字符）
         assert raw.decode("utf-8") == c
 
 
 def test_sanitize_candidate_truncates_on_char_boundary():
-    # 7 个汉字 = 21B，截到 15B = 5 个完整汉字
-    out = sanitize_candidate("中华人民共和国")
-    assert out == "中华人民共"
-    assert len(out.encode("utf-8")) == 15
+    # 7 个汉字 = 21B，截到 60B 上限内不截断
+    assert sanitize_candidate("中华人民共和国") == "中华人民共和国"
+    # 30 个汉字 = 90B，截到 60B = 前 20 个完整汉字（不切半截多字节）
+    text = "字" * 30
+    out = sanitize_candidate(text)
+    assert len(out.encode("utf-8")) == 60
+    assert out == "字" * 20
     # 含空白/控制字符的候选直接丢弃
     assert sanitize_candidate("你 好") is None
     assert sanitize_candidate("") is None
