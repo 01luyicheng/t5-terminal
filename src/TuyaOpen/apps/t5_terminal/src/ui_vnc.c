@@ -29,8 +29,10 @@
  *   非出错）与上次比较，翻转即切（form_apply）；on_show 立即同步一次。
  * - 键盘让位（仅连接形态）：软键盘占屏幕 y>=264，页面顶在 y=68 → 键盘顶在
  *   页内 y=196；50 ms 定时器轮询 ui_kbd_is_visible()，弹出时把 s_conn_box
- *   移到 y=196-412=-216（键条贴键盘上沿，canvas 露底部），收起复位。配置
- *   面板挂页根、不在连接容器里，其输入框键盘不受影响。
+ *   移到 y=196-412=-216（键条贴键盘上沿，canvas 露底部），收起复位。信息条
+ *   不跟着容器滚出屏幕：容器内反向补 +216 回到页内 y=0，并提到 canvas 之上
+ *   （信息条底色改不透明面板色，盖住上移后的 canvas 顶部）。配置面板挂页根、
+ *   不在连接容器里，其输入框键盘不受影响。
  * - "断开"（信息条 228,0,92x32）：vnc_client_close（原二态按钮的断开分支）；
  *   客户端状态回 IDLE 后形态由定时器切回。二态钮的"连接"分支迁未连接 body
  *   主按钮，信息条原"会话/配置/连接"三钮撤除（会话→未连接 body，配置→页头）。
@@ -97,6 +99,7 @@
 
 static lv_obj_t *s_page = NULL;
 static lv_obj_t *s_canvas = NULL;
+static lv_obj_t *s_info_bar = NULL; /* 顶部信息条（状态字 + "断开"），键盘弹出时反向补偿 */
 static lv_obj_t *s_info = NULL;
 static lv_obj_t *s_hint = NULL;
 static lv_obj_t *s_overlay = NULL;
@@ -157,6 +160,7 @@ static lv_point_t s_touch_p0;
 static const char *s_key_labels[KEY_NUM] = {"^C", "^D", "ESC", "TAB", "<", "^", "v", ">", "KBD"};
 
 static void info_refresh(void);
+static void kbd_shift_apply(bool kbd);
 static void __on_kbd_raw(uint8_t ch);
 
 /* ---------- 小工具 ---------- */
@@ -575,15 +579,13 @@ static void form_apply(void)
         lv_obj_add_flag(s_btn_sess, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_lbl_idle, LV_OBJ_FLAG_HIDDEN);
         ui_ds_page_workspace(s_pg, true);
-        s_kbd_shift = ui_kbd_is_visible();
-        lv_obj_set_pos(s_conn_box, 0, s_kbd_shift ? VNC_KBD_SHIFT_Y : 0);
+        kbd_shift_apply(ui_kbd_is_visible());
         lv_obj_remove_flag(s_conn_box, LV_OBJ_FLAG_HIDDEN);
         PR_NOTICE("VNC form -> connect");
     } else {
         /* 连接容器下屏，页壳回普通形态，未连接控件上屏；键盘一并收起 */
         lv_obj_add_flag(s_conn_box, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_set_pos(s_conn_box, 0, 0);
-        s_kbd_shift = false;
+        kbd_shift_apply(false); /* 容器与信息条都复位，下次连接从头算 */
         if (ui_kbd_is_visible()) {
             ui_kbd_hide();
         }
@@ -598,8 +600,28 @@ static void form_apply(void)
     }
 }
 
+/* 键盘让位同步：容器 s_conn_box 上移让键条贴键盘上沿；信息条反向补偿 +
+ * 提到 canvas 之上，页内坐标仍回到 (0,0)。信息条是容器的子对象，若跟着
+ * 一起上移会被顶出屏幕，用户看不到连接状态也点不到"断开"（与 ui_term 同款
+ * 问题），所以单独补回。form_apply 首次进连接形态、定时器轮询、on_show 三处共用 */
+static void kbd_shift_apply(bool kbd)
+{
+    if (NULL == s_conn_box) {
+        return;
+    }
+    s_kbd_shift = kbd;
+    lv_obj_set_pos(s_conn_box, 0, kbd ? VNC_KBD_SHIFT_Y : 0);
+    if (NULL != s_info_bar) {
+        lv_obj_set_pos(s_info_bar, 0, kbd ? -VNC_KBD_SHIFT_Y : 0);
+        if (kbd) {
+            /* canvas 上移后其顶部会压到信息条这一带：信息条必须盖在上面 */
+            lv_obj_move_foreground(s_info_bar);
+        }
+    }
+}
+
 /* 键盘让位轮询（仅连接形态调用）：键盘顶在页内 y=196，弹出时容器上移到
- * y=-216（键条贴键盘上沿，canvas 露底部），收起复位 */
+ * y=-216（键条贴键盘上沿，canvas 露底部），信息条补回原位，收起复位 */
 static void kbd_shift_sync(void)
 {
     bool kbd = ui_kbd_is_visible();
@@ -607,8 +629,7 @@ static void kbd_shift_sync(void)
     if (kbd == s_kbd_shift || NULL == s_conn_box) {
         return;
     }
-    s_kbd_shift = kbd;
-    lv_obj_set_pos(s_conn_box, 0, kbd ? VNC_KBD_SHIFT_Y : 0);
+    kbd_shift_apply(kbd);
 }
 
 /* ---------- 事件 ---------- */
@@ -1063,13 +1084,17 @@ lv_obj_t *ui_vnc_create(lv_obj_t *page)
     lv_obj_remove_flag(s_conn_box, LV_OBJ_FLAG_CLICKABLE); /* 透明容器自身不可点 */
 
     /* 顶部信息条：VNC 状态 + "断开"（原"会话"迁未连接 body、"配置"迁页头、
-     * 二态"连接/断开"拆为 未连接"连接"+连接中"断开"） */
+     * 二态"连接/断开"拆为 未连接"连接"+连接中"断开"）；底色改不透明面板色
+     * 同 ui_term——键盘弹出时它要盖住上移后的 canvas 顶部，透明会让远端
+     * 画面透过状态字，"断开"钮也读不清 */
     bar = lv_obj_create(s_conn_box);
     lv_obj_remove_style_all(bar);
     lv_obj_set_size(bar, VNC_W, INFO_H);
     lv_obj_set_pos(bar, 0, 0);
-    lv_obj_set_style_bg_opa(bar, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_bg_color(bar, lv_color_hex(UI_COL_PANEL), 0);
+    lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, 0);
     lv_obj_remove_flag(bar, LV_OBJ_FLAG_SCROLLABLE);
+    s_info_bar = bar;
 
     /* 状态行：语义色五态 + DOT 截断（主机名/错误原因超长按字素截断）组件内建；
      * 状态字加宽 170→224（右让"断开"） */

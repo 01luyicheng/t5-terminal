@@ -42,8 +42,10 @@
  *   body 铺满 412），全部控件收进透明容器 s_conn_box（挂 body (0,0) 320x412）：
  *   信息条 (0,0) 320x32 = 状态字 (4,0,212) + "断开"(228,0,92x32)；canvas
  *   (0,34) 320x336；键条 9 键 y=378。键盘让位（键盘顶页内 y=196，弹出时容器
- *   移 y=-216）、终端渲染、断开清屏逻辑与 r3a 一致。连接期间没有列表入口，
- *   要换主机先"断开"。
+ *   移 y=-216）、终端渲染、断开清屏逻辑与 r3a 一致。信息条不跟着容器滚出
+ *   屏幕：键盘弹出时在容器内反向补 +216，页内坐标仍回到 0，并提到 canvas
+ *   之上（canvas 上移后顶部与它重叠，被信息条盖住是预期），这样弹着键盘也
+ *   能看到连接状态、点得到"断开"。连接期间没有列表入口，要换主机先"断开"。
  * - 主机指纹与失败处理：连接失败按 ssh_client 的类别（SSH_ERR_KIND_E）给文案；
  *   连接阶段（握手/指纹/认证）的失败不自动重试，直接回未连接形态。指纹不符
  *   弹 danger 确认框（取消=留在列表；信任新指纹=删掉该主机指纹后只重连一次）；
@@ -115,6 +117,7 @@
 static lv_obj_t *s_page = NULL;
 static ui_ds_page_t *s_pg = NULL;   /* 页壳（r3a） */
 static lv_obj_t *s_conn_box = NULL; /* 连接形态容器（挂 body (0,0) 320x412） */
+static lv_obj_t *s_info_bar = NULL; /* 顶部信息条（状态字 + "断开"），键盘弹出时反向补偿 */
 static lv_obj_t *s_canvas = NULL;
 static lv_obj_t *s_info_lbl = NULL;
 
@@ -208,6 +211,7 @@ static void host_panel_open(const SESSION_T *s);
 static void host_panel_close(void);
 static void host_list_refresh(void);
 static void idle_status_refresh(void);
+static void kbd_shift_apply(bool kbd);
 static void pubkey_open(void);
 static void pubkey_close(void);
 
@@ -1067,15 +1071,13 @@ static void form_apply(void)
         lv_obj_add_flag(s_btn_new, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_btn_pub, LV_OBJ_FLAG_HIDDEN);
         ui_ds_page_workspace(s_pg, true);
-        s_kbd_shift = ui_kbd_is_visible();
-        lv_obj_set_pos(s_conn_box, 0, s_kbd_shift ? TERM_KBD_SHIFT_Y : 0);
+        kbd_shift_apply(ui_kbd_is_visible());
         lv_obj_remove_flag(s_conn_box, LV_OBJ_FLAG_HIDDEN);
         PR_NOTICE("TERM form -> connect");
     } else {
         /* 连接容器下屏，页壳回普通形态，列表上屏；键盘一并收起 */
         lv_obj_add_flag(s_conn_box, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_set_pos(s_conn_box, 0, 0);
-        s_kbd_shift = false;
+        kbd_shift_apply(false); /* 容器与信息条都复位，下次连接从头算 */
         if (ui_kbd_is_visible()) {
             ui_kbd_hide();
         }
@@ -1090,8 +1092,28 @@ static void form_apply(void)
     }
 }
 
+/* 键盘让位同步：容器 s_conn_box 上移让键条贴键盘上沿；信息条反向补偿 +
+ * 提到 canvas 之上，页内坐标仍回到 (0,0)。信息条是容器的子对象，若跟着
+ * 一起上移会被顶出屏幕，用户看不到连接状态也点不到"断开"（真机验收问题），
+ * 所以单独补回。form_apply 首次进连接形态、定时器轮询、on_show 三处共用 */
+static void kbd_shift_apply(bool kbd)
+{
+    if (NULL == s_conn_box) {
+        return;
+    }
+    s_kbd_shift = kbd;
+    lv_obj_set_pos(s_conn_box, 0, kbd ? TERM_KBD_SHIFT_Y : 0);
+    if (NULL != s_info_bar) {
+        lv_obj_set_pos(s_info_bar, 0, kbd ? -TERM_KBD_SHIFT_Y : 0);
+        if (kbd) {
+            /* canvas 上移后其顶部会压到信息条这一带：信息条必须盖在上面 */
+            lv_obj_move_foreground(s_info_bar);
+        }
+    }
+}
+
 /* 键盘让位轮询（仅连接形态调用）：键盘顶在页内 y=196，弹出时容器上移到
- * y=-216（键条贴键盘上沿，canvas 露底部），收起复位 */
+ * y=-216（键条贴键盘上沿，canvas 露底部），信息条补回原位，收起复位 */
 static void kbd_shift_sync(void)
 {
     bool kbd = ui_kbd_is_visible();
@@ -1099,8 +1121,7 @@ static void kbd_shift_sync(void)
     if (kbd == s_kbd_shift || NULL == s_conn_box) {
         return;
     }
-    s_kbd_shift = kbd;
-    lv_obj_set_pos(s_conn_box, 0, kbd ? TERM_KBD_SHIFT_Y : 0);
+    kbd_shift_apply(kbd);
 }
 
 /* ---------- 返回键拦截 ---------- */
@@ -1515,7 +1536,7 @@ lv_obj_t *ui_term_create(lv_obj_t *page)
     lv_obj_remove_flag(s_conn_box, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_remove_flag(s_conn_box, LV_OBJ_FLAG_CLICKABLE); /* 透明容器自身不可点 */
 
-    /* 顶部信息条：ssh 状态 + "断开" */
+    /* 顶部信息条：ssh 状态 + "断开"（键盘弹出时反向补偿，见 kbd_shift_apply） */
     bar = lv_obj_create(s_conn_box);
     lv_obj_remove_style_all(bar);
     lv_obj_set_pos(bar, 0, TERM_INFO_Y);
@@ -1523,6 +1544,7 @@ lv_obj_t *ui_term_create(lv_obj_t *page)
     lv_obj_set_style_bg_color(bar, lv_color_hex(UI_COL_PANEL), 0);
     lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, 0);
     lv_obj_remove_flag(bar, LV_OBJ_FLAG_SCROLLABLE);
+    s_info_bar = bar;
 
     /* 状态行：语义色五态 + DOT 截断（组件内建）；状态字加宽 150→184→212（右让
      * "断开"；212 恰好放下"已记住主机密钥（xxxxxxxx）"（7 汉字+括号+8 位=208px） */
