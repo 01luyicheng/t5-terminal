@@ -6,6 +6,30 @@
 硬件：3.5" 320×480 RGB565（ILI9488）、GT1151QM 电容触摸、GC2145 摄像头、双麦 + 单喇叭、TF 卡槽、Wi-Fi 6 + BLE 5.4、USB-C 供电。
 详细硬件判定与可行性见 [FEASIBILITY_REPORT.md](FEASIBILITY_REPORT.md)，本阶段规格见 [spec.md](spec.md)。
 
+## 许可证
+
+本项目以 **GPL-3.0-or-later** 授权，许可证全文见根目录 [`LICENSE`](LICENSE)（GNU General Public License v3.0）。
+
+- 你可以自由使用、修改、分发本项目。
+- 分发本项目或其衍生作品时，必须提供对应的完整源码，并保留本许可证及原有版权声明。
+- 如果你希望在闭源产品中使用本项目，需要联系项目作者（GitHub [@01luyicheng](https://github.com/01luyicheng)）获得商业授权。商业授权仅覆盖作者拥有版权的部分；项目中使用的第三方组件仍受各自的许可证约束。
+
+项目编译进固件或在服务端使用的第三方组件与资源沿用各自的许可证，需要保留声明的组件简表如下，完整清单、版权声明与许可证路径见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)：
+
+| 组件 | 许可证 |
+|---|---|
+| 涂鸦 TuyaOpen SDK / T5AI 平台 | Apache-2.0 |
+| LVGL 9.1.0 | MIT |
+| mbed TLS 3.1.0 | Apache-2.0 |
+| lwIP 2.1.2、littlefs 2.8、wpa_supplicant 2.10 | BSD-3-Clause |
+| FreeRTOS Kernel、cJSON、coreHTTP、coreMQTT、backoffAlgorithm | MIT |
+| FatFs R0.13 | FatFs License（保留版权声明） |
+| Apache NimBLE、CMSIS | Apache-2.0 |
+| Noto Sans SC、Montserrat（含 LVGL 内置字体） | SIL OFL 1.1 |
+| Font Awesome Free 5.9.0（LVGL 图标字形） | 图标 CC BY 4.0 / 字体 SIL OFL 1.1 |
+| DejaVu Sans Mono（`font8x16` 点阵） | Bitstream Vera License |
+| `gateway/` 运行依赖（FastAPI、Uvicorn、piper-tts 等） | MIT / BSD-3-Clause / Apache-2.0 / GPL-3.0-or-later 等，详见 `THIRD_PARTY_NOTICES.md` |
+
 ## 阶段状态
 
 | 阶段 | 内容 | 状态 |
