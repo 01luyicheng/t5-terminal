@@ -53,6 +53,8 @@ gateway/models/funasr/
 gateway/.pytest_cache/
 gateway/.mypy_cache/
 gateway/.ruff_cache/
+gateway/data/chat_usage.json
+gateway/data/chat_usage.json.tmp
 
 # 历史固件含测试凭据（已从 git 历史清除），磁盘保留但不再入库
 firmware/p4_ssh_*.bin

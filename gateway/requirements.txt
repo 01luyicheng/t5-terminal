@@ -1,13 +1,14 @@
 # 核心依赖（CPU 友好，无 GPU）
 fastapi==0.115.6
 uvicorn[standard]==0.34.0
-python-multipart==0.0.20
-# TTS 主后端（可选：未安装则 tts=false，接口返回 503）
+# AI 转发（/v1/chat/completions）与测试客户端共用
+httpx==0.28.1
+# TTS 主后端（本地离线；未安装或模型缺失则 tts=false，接口返回业务错误）
 piper-tts==1.3.0
-# 音频重采样（可选：TTS 必需）
-ffmpeg-python==0.2.0
+# 说明：ffmpeg 用系统命令（apt install ffmpeg）做 22.05k->16k 重采样，不需要 python 包
+# 说明：IME 词库已预编译为 data/ime_lexicon.bin，运行时不需要 pypinyin/opencc
 
-# ASR（可选依赖组：安装 funasr 后 asr 才可用；缺失时 asr=false）
+# ASR（可选依赖组：安装 funasr 后 asr 才可用；本次不实现 ASR 引擎，缺失时 asr=false）
 # funasr==1.1.13
 # modelscope==1.18.0
 # torch==2.1.2
@@ -18,4 +19,3 @@ ffmpeg-python==0.2.0
 
 # 测试
 pytest==8.3.4
-httpx==0.28.1

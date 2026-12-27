@@ -28,7 +28,7 @@ ENV T5_GW_HOST=0.0.0.0 \
     T5_GW_PORT=8443 \
     T5_GW_TTS_ENGINE=piper \
     T5_GW_ASR_ENGINE=paraformer \
-    T5_GW_IME_DICT=data/ime_dict.json
+    T5_GW_IME_LEXICON=data/ime_lexicon.bin
 
 EXPOSE 8443
 

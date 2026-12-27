@@ -5,7 +5,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: t5-gateway:0.13.0
+    image: t5-gateway:0.20.0
     container_name: t5-gateway
     restart: unless-stopped
     ports:
@@ -16,7 +16,7 @@ services:
       T5_GW_PORT: "8443"
       T5_GW_TTS_ENGINE: "${T5_GW_TTS_ENGINE:-piper}"
       T5_GW_ASR_ENGINE: "${T5_GW_ASR_ENGINE:-paraformer}"
-      T5_GW_IME_DICT: "data/ime_dict.json"
+      T5_GW_IME_LEXICON: "data/ime_lexicon.bin"
     volumes:
       # 模型目录只读挂载（piper/funasr 模型放 ./models）
       - ./models:/app/models:ro

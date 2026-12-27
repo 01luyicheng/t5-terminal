@@ -62,21 +62,29 @@
 |---|---|---|
 | FastAPI | 0.115.6 | MIT |
 | Uvicorn | 0.34.0 | BSD-3-Clause |
-| python-multipart | 0.0.20 | Apache-2.0 |
+| httpx（AI 转发客户端/测试） | 0.28.1 | BSD-3-Clause |
 | Starlette | 0.41.3 | BSD-3-Clause |
 | Pydantic | 2.x | MIT |
 | piper-tts（含内置 espeak-ng 数据与桥接库） | 1.3.0 | GPL-3.0-or-later |
 | onnxruntime | 1.x | MIT |
 | NumPy | 2.x | BSD-3-Clause（及 0BSD/MIT/Zlib/CC0-1.0 组合） |
-| ffmpeg-python | 0.2.0 | Apache-2.0 |
 | edge-tts（可选，默认未启用） | 6.1.14 | GPL-3.0 |
 | funasr（可选） | 1.1.13 | MIT（PyPI 元数据同时标注 Apache 分类器，上游仓库为 MIT） |
 | modelscope（可选） | 1.18.0 | Apache-2.0 |
 | PyTorch / torchaudio（可选） | 2.1.2 | BSD-3 / BSD-2 |
-| 测试依赖：pytest、httpx | 8.3.4 / 0.28.1 | MIT / BSD-3-Clause |
+| 测试依赖：pytest | 8.3.4 | MIT |
+| 输入法词频数据：rime-essay（essay.txt，经 OpenCC t2s 转换） | Debian `rime-essay` 0.0~git20260105 | LGPL-3.0（上游 rime/rime-essay） |
+| 输入法词表数据：jieba dict.txt | 0.x（fxsjy/jieba） | MIT |
+| 输入法注音工具：pypinyin（仅构建词典时使用，运行时不随附） | 0.55 | MIT |
+| 繁简转换工具：OpenCC（仅构建词典时使用） | 系统包 | Apache-2.0 |
 
-系统依赖：`gateway/Dockerfile` 通过 `apt` 安装 `ffmpeg`（Debian 打包，GPL-2.0-or-later，
-作为独立进程调用）与 `curl`。
+输入法词典 `gateway/data/ime_lexicon.bin` 随仓库分发，是由上述 LGPL-3.0 / MIT 词表
+与词频生成的衍生数据；发布时需保留 `gateway/README.md` §10.2 与本文件的许可证说明。
+运行时不需要 pypinyin/OpenCC/原始语料文件。
+
+系统依赖：目标机需要 `ffmpeg`（Debian 打包，GPL-2.0-or-later，作为独立进程调用）、
+`openssl`（生成部署用自签证书与随机 token）与 `python3-venv`；不使用 docker。
+`gateway/Dockerfile` 为可选本地开发路径，通过 `apt` 安装 `ffmpeg` 与 `curl`。
 
 模型文件（`gateway/models/*.onnx`、`gateway/models/funasr/`）被 `.gitignore` 排除，
 不随仓库分发；使用前需自行下载并核对其各自的许可条款。
