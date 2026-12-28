@@ -15,6 +15,7 @@ from .chat import ChatProxy
 from .config import load_settings
 from .engines import build_app_state
 from .errors import (
+    ASR_BUSY,
     ASR_TIMEOUT,
     BAD_REQUEST,
     IME_TIMEOUT,
@@ -62,6 +63,13 @@ def create_app(state: dict[str, Any] | None = None) -> FastAPI:
             yield
         finally:
             await chat.aclose()
+            # ASR worker 是独立常驻进程：应用退出时显式停掉，避免留下孤儿进程
+            try:
+                stop = getattr(st["asr"].engine, "stop", None)
+                if callable(stop):
+                    stop()
+            except Exception:  # noqa: BLE001
+                logger.exception("停止 ASR worker 失败")
 
     app = FastAPI(title="T5 ECS Gateway", version="0.20.0", lifespan=lifespan)
     app.state.settings = st["settings"]
@@ -91,6 +99,7 @@ def create_app(state: dict[str, Any] | None = None) -> FastAPI:
         data = {
             "ver": "1.0",
             "tts": bool(tts.ready),
+            # asr 能力位如实反映 worker 是否 ready（模型缺失/加载失败/正在重启都是 false）
             "asr": bool(asr.ready),
             "ime": bool(app.state.ime.ready),
             "tts_engine": tts.engine_name,
@@ -142,20 +151,27 @@ def create_app(state: dict[str, Any] | None = None) -> FastAPI:
     @app.post("/v1/asr")
     async def asr(request: Request):
         body = await request.body()
-        async with app.state.infer_sem:  # 并发=1
-            try:
-                result = await asyncio.wait_for(
-                    asyncio.to_thread(app.state.asr.recognize, body),
-                    timeout=app.state.settings.asr_timeout,
-                )
-            except asyncio.TimeoutError:
-                logger.warning("ASR 推理超时（%ss）", app.state.settings.asr_timeout)
-                return _err(err(ASR_TIMEOUT, "语音转写超时"))
-            except Exception as e:  # noqa: BLE001
-                if isinstance(e, GwError):
-                    return _err(e)
-                logger.exception("ASR 未知错误")
-                return _err(err(INTERNAL, "语音转写失败"))
+        # 并发=1 + 排队上限：名额满了立刻返回“忙”，不进入排队（排队由业务层计数）
+        if not app.state.asr.try_enter():
+            logger.info("ASR 繁忙：在途请求已达上限（排队 %s）", app.state.settings.asr_queue_max)
+            return _err(err(ASR_BUSY, "语音识别繁忙，请稍后重试"))
+        try:
+            async with app.state.infer_sem:  # 并发=1（与 TTS 共享推理信号量）
+                try:
+                    result = await asyncio.wait_for(
+                        asyncio.to_thread(app.state.asr.recognize, body),
+                        timeout=app.state.settings.asr_timeout,
+                    )
+                except asyncio.TimeoutError:
+                    logger.warning("ASR 推理超时（%ss）", app.state.settings.asr_timeout)
+                    return _err(err(ASR_TIMEOUT, "语音转写超时"))
+                except Exception as e:  # noqa: BLE001
+                    if isinstance(e, GwError):
+                        return _err(e)
+                    logger.exception("ASR 未知错误")
+                    return _err(err(INTERNAL, "语音转写失败"))
+        finally:
+            app.state.asr.leave()
 
         return JSONResponse({
             "code": 0,

@@ -507,13 +507,85 @@ python3 scripts/build_ime_lexicon.py \
 
 > 端口 8443/systemd 下的常驻内存由 `/proc/<pid>/status` VmRSS 读取；不含内核页缓存。
 
+
 ---
 
-## 13. 已知限制
+## 13. 语音识别（sherpa-onnx + paraformer-zh-small int8）
 
-1. **ASR 未实现**：本次按任务不做 ASR 引擎；`/v1/asr` 仍做 WAV 校验与大小限制，
-   但引擎不可用时返回业务错误 503/12，`/v1/ping` 的 `asr=false`。后续接 funasr
-   模型需另配内存（~400MB+），会超出 350MB 预算，需要重新评估。
+### 13.1 部署与模型准备
+
+引擎：sherpa-onnx（Apache-2.0，https://github.com/k2-fsa/sherpa-onnx）+
+paraformer-zh-small int8（2024-03-09，阿里巴巴 DAMO/FunASR，Apache-2.0，ONNX 导出 via
+crazyant/sherpa-onnx），可选中文标点模型
+`punct-ct-transformer-zh-en-vocab272727-2024-04-12-int8`（Apache-2.0）。
+
+模型不放入仓库。安装脚本默认尝试从 GitHub Releases 下载并校验 sha256；国内服务器
+请在本机下载后解压，用 `ASR_MODEL_DIR=<两个模型目录的父目录>` 重新运行安装脚本；
+目录需含
+`sherpa-onnx-paraformer-zh-small-2024-03-09/{model.int8.onnx,tokens.txt}` 与
+`punct-int8/model.int8.onnx`。也可 `ASR_SKIP_MODEL=1` 跳过（`/v1/ping` 的 `asr=false`，
+服务照常启动）。
+
+识别模型运行在**独立常驻子进程**（并发=1、启动即预热），与 Web/TTS 不共进程，
+内存峰值约 350MB。
+
+### 13.2 配置项（默认值）
+
+| 环境变量 | 默认值 | 含义 |
+|---|---|---|
+| `T5_GW_ASR_MODEL_DIR` | `models/sherpa-onnx-paraformer-zh-small-2024-03-09` | 识别模型目录 |
+| `T5_GW_ASR_PUNCT` | `1` | 是否开启中文标点模型 |
+| `T5_GW_ASR_PUNCT_DIR` | `models/punct-int8` | 标点模型目录 |
+| `T5_GW_ASR_THREADS` | `2` | sherpa-onnx 推理线程数 |
+| `T5_GW_ASR_TIMEOUT` | `8.0` | 单次识别超时，超时杀并重启 worker |
+| `T5_GW_ASR_START_TIMEOUT` | `60.0` | worker 启动就绪超时 |
+| `T5_GW_ASR_QUEUE_MAX` | `2` | 排队上限，超限立刻拒绝 |
+| `T5_GW_ASR_MAX_BYTES` | `716800` | 请求体上限（700KB） |
+| `T5_GW_ASR_MAX_DUR_MS` | `20000` | 音频最长 20 秒 |
+
+### 13.3 错误码
+
+| code | 含义 |
+|---|---|
+| 10 | WAV 格式/采样率/位深/声道不符 |
+| 11 | 请求体过大（>700KB） |
+| 13 | 空音频 |
+| 14 | 识别失败 |
+| 15 | 超时 |
+| 16 | 语音识别未就绪（模型缺失/加载失败/worker 正在重启） |
+| 17 | 语音识别繁忙，请稍后重试（并发+排队已满） |
+| 18 | 录音过长（最长 20 秒） |
+
+### 13.4 内存与耗时实测（2 核 Xeon）
+
+| 指标 | 实测 |
+|---|---|
+| 冷启动到 ready | 约 2.1s（含加载模型与静音预热） |
+| worker 常驻 RSS | 约 288–298MB（VmHWM） |
+| 推理峰值 RSS | 约 348–350MB |
+| 10.76s 音频端到端 | 约 0.33–0.38s（含 IPC） |
+| 整个网关常驻 RSS（Web+TTS~184MB+ASR worker） | 控制在 800M `MemoryMax` 内 |
+
+### 13.5 许可证与署名
+
+引擎 sherpa-onnx（Apache-2.0）；识别模型 Paraformer（阿里巴巴 DAMO/FunASR，
+Apache-2.0，ONNX 导出 via crazyant/sherpa-onnx）；标点模型
+iic/punc_ct-transformer_zh-cn-common-vocab272727（Apache-2.0）。部署包内应保留上述
+署名。
+
+---
+
+## 14. 已知限制
+
+1. **无时间戳/分句**：原生不输出标点，分句需依赖可选标点模型。
+2. **模型目录缺失时**：服务照常启动，但 `/v1/asr` 返回错误码 16。
+3. **超时后 worker 重启**：约 1–2s，期间请求返回 16。
+4. **单进程单并发**：一次只做一个识别；超限返回 17。
+5. **ASR 未在目标机部署测试**：需按 §3 运行安装脚本并在目标机上做真机识别验收。
+
+---
+
+## 15. Docker（可选，目标机不支持）
 2. **无 mTLS**：单共享 token / bearer；服务端无法区分具体设备，限流按 IP 计数
    （反代/多设备同出口会共享配额；可用 `T5_GW_TRUSTED_PROXIES` 还原客户端 IP）。
 3. **自签证书**：不做域名/CA 校验；设备端必须按证书 SHA256 指纹钉扎。换 IP 或

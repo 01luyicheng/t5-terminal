@@ -12,7 +12,8 @@ dependencies = [
 [project.optional-dependencies]
 tts = ["piper-tts==1.3.0"]
 tts-edge = ["edge-tts==6.1.14"]
-asr = ["funasr==1.1.13", "modelscope==1.18.0", "torch==2.1.2", "torchaudio==2.1.2"]
+# ASR：sherpa-onnx 自带 onnxruntime（无需 torch/funasr）；模型由部署脚本放到 models/
+asr = ["sherpa-onnx==2.0.4", "numpy==2.5.5"]
 ime-build = ["pypinyin>=0.51"]  # 仅重建 data/ime_lexicon.bin 时需要（另需 opencc 命令）
 dev = ["pytest==8.3.4"]
 

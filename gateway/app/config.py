@@ -72,7 +72,7 @@ class Settings:
     # 请求体上限（字节，按端点）
     max_body_ime: int = 8 * 1024
     max_body_tts: int = 8 * 1024
-    max_body_asr: int = 400 * 1024  # 业务层另有 360KB 限制，这里留余量让它回业务码
+    max_body_asr: int = 800 * 1024  # 业务层另有 700KB 限制，这里留余量让它回业务码
     max_body_chat: int = 512 * 1024
     max_body_ping: int = 4 * 1024
     max_body_default: int = 64 * 1024
@@ -88,12 +88,18 @@ class Settings:
     tts_target_sample_rate: int = 16000  # 板子只认 16k/16bit/mono
     tts_timeout: float = 15.0  # 推理超时（秒），超时返回业务错误码
 
-    # ASR
-    asr_model_dir: str = "models/funasr"
+    # ASR（sherpa-onnx + paraformer-zh-small int8；模型放在独立常驻子进程）
+    asr_model_dir: str = "models/sherpa-onnx-paraformer-zh-small-2024-03-09"
     asr_engine_name: str = "paraformer"
-    asr_max_bytes: int = 360 * 1024  # >360KB 拒绝
+    asr_punct: bool = True  # 是否启用中文标点模型（模型缺失时自动降级为无标点）
+    asr_punct_dir: str = "models/punct-int8"
+    asr_threads: int = 2  # onnxruntime 线程数（目标机 2 核）
+    asr_max_bytes: int = 700 * 1024  # >700KB 拒绝
+    asr_max_dur_ms: int = 20 * 1000  # >20 秒拒绝
     asr_sample_rate: int = 16000
-    asr_timeout: float = 30.0
+    asr_timeout: float = 8.0  # 单次识别超时（秒），超时杀掉并重启 worker
+    asr_start_timeout: float = 60.0  # worker 启动（加载模型+预热）超时（秒）
+    asr_queue_max: int = 2  # 排队上限（并发=1 时最多再排 2 个，满了返回“忙”）
 
     # IME
     ime_lexicon_path: str = "data/ime_lexicon.bin"
@@ -136,7 +142,7 @@ def load_settings() -> Settings:
 
         max_body_ime=_env_int("T5_GW_MAX_BODY_IME", 8 * 1024),
         max_body_tts=_env_int("T5_GW_MAX_BODY_TTS", 8 * 1024),
-        max_body_asr=_env_int("T5_GW_MAX_BODY_ASR", 400 * 1024),
+        max_body_asr=_env_int("T5_GW_MAX_BODY_ASR", 800 * 1024),
         max_body_chat=_env_int("T5_GW_MAX_BODY_CHAT", 512 * 1024),
         max_body_ping=_env_int("T5_GW_MAX_BODY_PING", 4 * 1024),
         max_body_default=_env_int("T5_GW_MAX_BODY_DEFAULT", 64 * 1024),
@@ -151,11 +157,19 @@ def load_settings() -> Settings:
         tts_target_sample_rate=16000,
         tts_timeout=_env_float("T5_GW_TTS_TIMEOUT", 15.0),
 
-        asr_model_dir=_env("T5_GW_ASR_MODEL_DIR", "models/funasr"),
+        asr_model_dir=_env(
+            "T5_GW_ASR_MODEL_DIR", "models/sherpa-onnx-paraformer-zh-small-2024-03-09"
+        ),
         asr_engine_name=_env("T5_GW_ASR_ENGINE", "paraformer"),
-        asr_max_bytes=_env_int("T5_GW_ASR_MAX_BYTES", 360 * 1024),
+        asr_punct=_env_bool("T5_GW_ASR_PUNCT", True),
+        asr_punct_dir=_env("T5_GW_ASR_PUNCT_DIR", "models/punct-int8"),
+        asr_threads=_env_int("T5_GW_ASR_THREADS", 2),
+        asr_max_bytes=_env_int("T5_GW_ASR_MAX_BYTES", 700 * 1024),
+        asr_max_dur_ms=_env_int("T5_GW_ASR_MAX_DUR_MS", 20 * 1000),
         asr_sample_rate=16000,
-        asr_timeout=_env_float("T5_GW_ASR_TIMEOUT", 30.0),
+        asr_timeout=_env_float("T5_GW_ASR_TIMEOUT", 8.0),
+        asr_start_timeout=_env_float("T5_GW_ASR_START_TIMEOUT", 60.0),
+        asr_queue_max=_env_int("T5_GW_ASR_QUEUE_MAX", 2),
 
         ime_lexicon_path=_env("T5_GW_IME_LEXICON", "data/ime_lexicon.bin"),
         ime_dict_path=_env("T5_GW_IME_DICT", "data/ime_dict.json"),

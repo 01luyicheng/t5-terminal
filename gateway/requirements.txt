@@ -5,14 +5,14 @@ uvicorn[standard]==0.34.0
 httpx==0.28.1
 # TTS 主后端（本地离线；未安装或模型缺失则 tts=false，接口返回业务错误）
 piper-tts==1.3.0
+# ASR 主后端（本地离线 sherpa-onnx + paraformer；与 Web 服务同进程安装，
+# 模型由部署脚本放到 models/；模型缺失时 asr=false，服务照常启动）
+# 注意：sherpa-onnx 依赖 onnxruntime==1.32.0（manylinux_2_28，需 glibc>=2.28，
+# Ubuntu 26.04 满足）；Python 3.10+ 均有 cp314/abi3 预编译 wheel，无需编译。
+sherpa-onnx==2.0.4
+numpy==2.5.5
 # 说明：ffmpeg 用系统命令（apt install ffmpeg）做 22.05k->16k 重采样，不需要 python 包
 # 说明：IME 词库已预编译为 data/ime_lexicon.bin，运行时不需要 pypinyin/opencc
-
-# ASR（可选依赖组：安装 funasr 后 asr 才可用；本次不实现 ASR 引擎，缺失时 asr=false）
-# funasr==1.1.13
-# modelscope==1.18.0
-# torch==2.1.2
-# torchaudio==2.1.2
 
 # edge-tts（可选 TTS 备选，默认关闭）
 # edge-tts==6.1.14

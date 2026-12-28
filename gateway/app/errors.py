@@ -41,6 +41,9 @@ ASR_ENGINE_UNAVAILABLE = 12
 ASR_EMPTY_AUDIO = 13
 ASR_RECOG_FAILED = 14
 ASR_TIMEOUT = 15
+ASR_NOT_READY = 16  # 识别模型未加载成功/worker 未就绪（模型目录缺失或加载失败）
+ASR_BUSY = 17  # 并发=1 且排队已满，立刻返回“忙”
+ASR_TOO_LONG = 18  # 音频时长超过 20 秒（与大小上限 700KB 分开报，设备能区分）
 
 # IME
 IME_BAD_PY = 20

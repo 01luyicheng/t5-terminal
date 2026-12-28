@@ -38,6 +38,13 @@ if command -v systemctl >/dev/null 2>&1; then
   systemctl reset-failed "$SERVICE_NAME" 2>/dev/null || true
 fi
 
+echo "[2/4] 清理残留的 ASR worker 进程…"
+# ASR worker 是独立子进程（systemd KillMode=control-group 通常会一起停）；
+# 这里兜底清理以 asr_worker.py 启动且属于本安装目录的进程，避免占着模型内存。
+if command -v pkill >/dev/null 2>&1; then
+  pkill -f "${INSTALL_DIR}/app/engines/asr_worker.py" 2>/dev/null || true
+fi
+
 echo "[2/4] 删除程序目录 ${INSTALL_DIR} …"
 rm -rf "$INSTALL_DIR"
 
