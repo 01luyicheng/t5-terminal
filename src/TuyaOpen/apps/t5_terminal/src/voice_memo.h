@@ -1,10 +1,13 @@
 /**
  * @file voice_memo.h
- * @brief 语音备忘录数据层：/sdcard/t5_term/memo/ 下 10s WAV 的录/存/放/删
+ * @brief 语音备忘录数据层：/sdcard/t5_term/memo/ 下短 WAV 的录/存/放/删
  *
  * 与 audio_app 的关系（为什么本文件没有自己的线程和音频句柄）：
- * - 录音直接复用 audio_app 的 10s PSRAM 缓冲录音（audio_app_start_rec/stop_rec），
- *   10 秒上限由 AUDIO_APP_MAX_BYTES 决定，流式长录音 v1 不做；
+ * - 录音直接复用 audio_app 的内存模式录音（audio_app_start_rec/stop_rec），
+ *   上限由 AUDIO_APP_MAX_BYTES 决定（AUDIO_APP_MAX_SEC=20s）；长录音的文件
+ *   模式（audio_app_start_rec_file，录音机页专用）不在本模块切换——本模块
+ *   落盘依赖 audio_app_save_wav 读 PSRAM 缓冲，且 ui_memo 丢弃路径直接调
+ *   audio_app_stop_rec，保持内存模式可确保既有语义不变；
  * - 回放走 wip_wave2/pomo.c 确立的 audio_app_play_extern() 集成增量（见
  *   INTEGRATION.md §audio_app.c，~15 行）：把 WAV 里的 PCM 装进 audio_app
  *   的播放链路。本模块零线程、零音频句柄，天然与媒体页互斥（同一状态机）。
@@ -32,7 +35,10 @@ extern "C" {
 #define VOICE_MEMO_DIR      "/sdcard/t5_term/memo"
 #define VOICE_MEMO_DIR_MEMO VOICE_MEMO_DIR
 
-/* 单条录音最长 10 秒：与 audio_app 的 PSRAM 缓冲上限一致（如实标注，勿改大） */
+/* 历史遗留常量（代码零引用，仅注释保留）：本模块实际沿用 audio_app 内存模式
+ * 上限 AUDIO_APP_MAX_SEC=20s（见 audio_app.h）；长录音文件模式（10 分钟）为
+ * audio_app_start_rec_file，供录音机页使用，不改变本模块 10s 时代的命名/文案口径。
+ * ui_memo.c 里"最长 10 秒"文案由页面负责人另行更新，本文件不动 ui_memo.c */
 #define VOICE_MEMO_MAX_SEC 10
 
 /* 列表条目（UI 层持数组；name 长度按 yyyymmdd_HHMMSS.wav=19、bootNNN.wav=10 留余量） */
@@ -109,7 +115,7 @@ const char *voice_memo_pfx(void);
  * @brief 加载并回放 memo/ 下指定 WAV
  *
  * 读文件校验 44B 标准头（RIFF/WAVE/fmt/data + 16k/16bit/mono），PCM 装进本模块
- * 的 PSRAM 缓冲（按需 malloc，上限 10s=320KB，失败报错不播），再交给
+ * 的 PSRAM 缓冲（按需 malloc，上限 AUDIO_APP_MAX_BYTES=640KB，失败报错不播），再交给
  * audio_app_play_extern() 复用播放线程。回放中再次调用会先停当前回放。
  * @return 0 已开始播放；<0 参数错/文件不支持/读取失败/内存不足/录音中
  */

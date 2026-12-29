@@ -3,26 +3,32 @@
  * @brief 录音机页（r4d：相机页录音功能迁出的独立 ON_DEMAND 应用）
  *
  * 迁移口径：原 ui_media.c 的录音逻辑（rec_err_text/rec_text_update/rec_cb/
- * stop_cb/play_cb/save_cb + s_shot_text 文案缓冲）原样迁入本页，语义不变：
- *   - 开始/停止录音、就地回放（arb_request RECPLAY，不拷贝不破坏缓冲）、
- *     保存 WAV（audio_app_save_wav）+ 同步一份进备忘录
- *     （voice_memo_import_from_root，失败只打日志不影响保存）；
+ * stop_cb/play_cb/save_cb + s_shot_text 文案缓冲）原样迁入本页，并扩展长录音：
+ *   - 开始录音：TF 卡可写走文件模式（audio_app_start_rec_file，边录边写卡，
+ *     上限 10 分钟，文件 /sdcard/rec_NNN.wav 开录即建）；TF 不可写或文件模式
+ *     开不起来（空间不足/建文件失败）退回内存模式（20 秒上限，原行为不变）；
+ *   - 回放：文件模式走 audio_app_play_file 分段读卡（支持超 640KB 的长 WAV，
+ *     仲裁占用/释放不变）；内存模式仍就地播 audio_app_pcm 缓冲；
+ *   - 停止：文件模式由 audio_app_stop_rec 同步收尾（回写 WAV 头/关文件后才
+ *     返回），文件直接可回放；
+ *   - 保存：内存模式仍 audio_app_save_wav 落盘 + 同步备忘录（原行为）；文件模式
+ *     文件已落盘，本按钮改为"同步一份进备忘录"（时间戳改名，重复点不重复导入）；
  *   - 错误码翻人话四句、REC 红标、结果文案进页壳状态行（原媒体页是页面内
  *     提示行 DIM 色；本页按语义给色：保存成功 OK / 失败 ERR / 提示 WARN）。
  *
  * 布局（ui_ds_page_shell：body 屏幕范围 y112..443，坐标相对 body；r9 整块
  * 下移 60 垂直居中，body 332 高内容约 204 高）：
  *   (12,84,296) 计时 24px 居中（"分:秒.十分秒"，只放数字/冒号/小数点——
- *               cjk_24 字表仅界面词表，不放汉字）；录制中变红。
+ *               cjk_24 字表仅界面词表，不放汉字；录制中变红）。
  *   (224,90)    REC 红标（录制中显示，其余隐藏）。
  *   (12,124,296) 状态行 16px 居中（空闲/录音中/已录/回放中/不可用）。
  *   (12,172,296x40) 主按钮：空闲或已录完 →"录音"DANGER；录制中 →"停止"MUTED。
  *   (12,224,144x40)/(164,224,144x40) 回放/保存：仅 READY/PLAYING 可见。
  *
  * 生命周期（照 ui_media_on_hide 口径）：on_hide 释放自己的回放占用、
- * 正在录音则 stop_rec（缓冲保留为 READY，回来可回放/保存）、idle_close；
- * 100ms 定时器仅页面可见时运行（on_show 起、on_hide 停），每次刷新末尾
- * 保持原有的 audio_app_idle_close()（录满自动停后收链路，麦克风不常开）。
+ * 正在录音则 stop_rec（文件模式同步收尾落盘；内存模式缓冲保留为 READY）、
+ * idle_close；100ms 定时器仅页面可见时运行（on_show 起、on_hide 停），每次
+ * 刷新末尾保持原有的 audio_app_idle_close()（录满自动停后收链路，麦克风不常开）。
  */
 
 #include "ui_recorder.h"
@@ -66,6 +72,8 @@ static ui_ds_st_t s_shot_st_last = UI_DS_ST_DIM;
 static bool s_ops_shown = false; /* 回放/保存行当前显隐 */
 static bool s_time_red = false;  /* 计时当前是否红色 */
 static bool s_rec_shown = false; /* REC 当前显隐 */
+static AUDIO_APP_STATE_E s_prev_state = AUDIO_APP_IDLE; /* 上次状态：检测 RECORDING→READY 自动停沿 */
+static char s_saved_name[32] = ""; /* 文件模式已同步进备忘录的文件名（防重复导入） */
 
 static void rec_text_update(void); /* 回调先于定义使用（刷新器在后） */
 
@@ -98,7 +106,24 @@ static void rec_cb(void *ud)
 {
     (void)ud;
 
-    int rt = audio_app_start_rec();
+    int rt = 0;
+
+    s_saved_name[0] = '\0'; /* 新录音：清上一条"已同步备忘录"记录 */
+    if (FS_APP_STORAGE_TF == fs_app_storage()) {
+        /* 文件模式优先（长录音边录边写卡）；开不起来（空间不足/建文件失败）
+         * 退回内存模式，保证至少能录 20 秒 */
+        rt = audio_app_start_rec_file(fs_app_root());
+        if (0 != rt) {
+            rt = audio_app_start_rec();
+            if (0 == rt) {
+                /* 文件模式开不起来（卡空间不足/建文件失败）：明确告知已退回内存模式 */
+                snprintf(s_shot_text, sizeof(s_shot_text), "文件模式不可用，已改用内存录音");
+                s_shot_st = UI_DS_ST_WARN;
+            }
+        }
+    } else {
+        rt = audio_app_start_rec(); /* 无 TF：内存模式（20s，原行为） */
+    }
 
     if (rt != 0) {
         rec_err_text(rt);
@@ -109,7 +134,17 @@ static void rec_cb(void *ud)
 static void stop_cb(void *ud)
 {
     (void)ud;
-    audio_app_stop_rec();
+
+    (void)audio_app_stop_rec(); /* 文件模式：等写线程回写头/关文件后返回 */
+    if (audio_app_rec_is_file_mode() && AUDIO_APP_REC_STOP_USER == audio_app_rec_stop_reason()) {
+        const char *p = audio_app_rec_file();
+        const char *n = (NULL != p) ? strrchr(p, '/') : NULL;
+
+        if (NULL != n && audio_app_bytes() > 0) {
+            snprintf(s_shot_text, sizeof(s_shot_text), "已保存到卡：%s", n + 1);
+            s_shot_st = UI_DS_ST_OK;
+        }
+    }
     rec_text_update();
 }
 
@@ -131,6 +166,27 @@ static void play_cb(void *ud)
 
     if (ARB_SRC_RECPLAY == arb_owner()) {
         arb_release(ARB_SRC_RECPLAY); /* 正在播本页录音：只停自己 */
+    } else if (audio_app_rec_is_file_mode()) {
+        /* 文件模式：整段缓冲不在 PSRAM（audio_app_pcm 返回 NULL），按文件分段
+         * 流式回放（超 640KB 长 WAV 亦可；仲裁占用/释放由内部 arb_request 完成） */
+        const char *path = audio_app_rec_file();
+        int rt = 0;
+
+        if (NULL == path || 0 == audio_app_bytes()) {
+            snprintf(s_shot_text, sizeof(s_shot_text), "还没有录音，先录音再回放");
+            s_shot_st = UI_DS_ST_WARN;
+        } else {
+            rt = audio_app_play_file(path);
+            if (0 != rt) {
+                if (OPRT_COM_ERROR == rt) {
+                    snprintf(s_shot_text, sizeof(s_shot_text), "回放失败：音频被占用，请稍后再试");
+                } else {
+                    snprintf(s_shot_text, sizeof(s_shot_text), "回放失败：文件读取失败");
+                }
+                s_shot_st = UI_DS_ST_ERR;
+                PR_ERR("play file failed: %d", rt);
+            }
+        }
     } else {
         uint32_t len = 0;
         const uint8_t *pcm = audio_app_pcm(&len);
@@ -166,6 +222,37 @@ static void save_cb(void *ud)
     if (FS_APP_STORAGE_TF != fs_app_storage()) {
         snprintf(s_shot_text, sizeof(s_shot_text), "未插 TF 卡，录音只在内存里");
         s_shot_st = UI_DS_ST_WARN;
+        rec_text_update();
+        return;
+    }
+
+    /* 文件模式：开录时已直接落盘在 TF（fs_app_new_path 生成的 rec_NNN.wav 即
+     * 最终文件），"保存"语义改为同步一份进备忘录（时间戳改名）；重复点击
+     * 同一文件不重复导入 */
+    if (audio_app_rec_is_file_mode()) {
+        const char *fpath = audio_app_rec_file();
+        const char *name = (NULL != fpath) ? strrchr(fpath, '/') : NULL;
+
+        if (NULL == name || 0 == audio_app_bytes()) {
+            snprintf(s_shot_text, sizeof(s_shot_text), "还没有录音，先录音再保存");
+            s_shot_st = UI_DS_ST_WARN;
+            rec_text_update();
+            return;
+        }
+        name = name + 1;
+        if (0 != strcmp(name, s_saved_name)) {
+            rt = voice_memo_import_from_root(name);
+            if (0 != rt) {
+                snprintf(s_shot_text, sizeof(s_shot_text), "同步备忘录失败，录音已在卡上");
+                s_shot_st = UI_DS_ST_ERR;
+                PR_ERR("memo import failed: %d", rt);
+                rec_text_update();
+                return;
+            }
+            snprintf(s_saved_name, sizeof(s_saved_name), "%s", name);
+        }
+        snprintf(s_shot_text, sizeof(s_shot_text), "已存入备忘录 %s", name);
+        s_shot_st = UI_DS_ST_OK;
         rec_text_update();
         return;
     }
@@ -232,7 +319,7 @@ static void rec_text_update(void)
     } else {
         switch (st) {
         case AUDIO_APP_RECORDING:
-            snprintf(buf, sizeof(buf), "录音中");
+            snprintf(buf, sizeof(buf), "录音中…");
             break;
         case AUDIO_APP_READY:
             snprintf(buf, sizeof(buf), "已录 %u KB，可回放或保存", (unsigned)(audio_app_bytes() / 1024));
@@ -241,7 +328,14 @@ static void rec_text_update(void)
             snprintf(buf, sizeof(buf), "回放中");
             break;
         default:
-            snprintf(buf, sizeof(buf), "空闲 · 最长 %u 秒", (unsigned)(audio_app_max_ms() / 1000));
+            /* 有 TF 空闲态显示文件模式上限（10 分钟），无卡显示内存模式上限（20 秒） */
+            if (FS_APP_STORAGE_TF == fs_app_storage()) {
+                snprintf(buf, sizeof(buf), "空闲 · 最长 %u 分钟",
+                         (unsigned)(audio_app_file_max_ms() / 60000));
+            } else {
+                snprintf(buf, sizeof(buf), "空闲 · 最长 %u 秒",
+                         (unsigned)(audio_app_max_ms() / 1000));
+            }
             break;
         }
     }
@@ -249,6 +343,33 @@ static void rec_text_update(void)
         snprintf(s_state_buf, sizeof(s_state_buf), "%s", buf);
         lv_label_set_text(s_state_lbl, s_state_buf);
     }
+
+    /* 文件模式录音自动停止沿（RECORDING→READY）：按停止原因给提示；用户手动
+     * 停止由 stop_cb 先写文案（原因 USER），这里不覆盖 */
+    if (AUDIO_APP_RECORDING == s_prev_state && AUDIO_APP_READY == st &&
+        audio_app_rec_is_file_mode()) {
+        switch (audio_app_rec_stop_reason()) {
+        case AUDIO_APP_REC_STOP_MAX_DUR:
+            snprintf(s_shot_text, sizeof(s_shot_text), "已录满，已停止并保存");
+            s_shot_st = UI_DS_ST_OK;
+            break;
+        case AUDIO_APP_REC_STOP_SPACE:
+            snprintf(s_shot_text, sizeof(s_shot_text), "存储空间不足，已停止并保存");
+            s_shot_st = UI_DS_ST_WARN;
+            break;
+        case AUDIO_APP_REC_STOP_IO:
+            snprintf(s_shot_text, sizeof(s_shot_text), "写卡失败，已停止");
+            s_shot_st = UI_DS_ST_ERR;
+            break;
+        case AUDIO_APP_REC_STOP_RING:
+            snprintf(s_shot_text, sizeof(s_shot_text), "写入跟不上，已停止");
+            s_shot_st = UI_DS_ST_ERR;
+            break;
+        default:
+            break;
+        }
+    }
+    s_prev_state = st;
 
     /* 主按钮：录制中"停止"MUTED，其余"录音"DANGER */
     if (rec != (0 == strcmp(s_main_buf, "停止"))) {
@@ -338,6 +459,8 @@ void ui_recorder_create(lv_obj_t *parent)
     s_time_red = false;
     s_rec_shown = false;
     s_shot_st_last = UI_DS_ST_DIM;
+    s_prev_state = audio_app_state();
+    s_saved_name[0] = '\0';
 
     PR_NOTICE("ui_recorder created");
 }
@@ -353,6 +476,7 @@ void ui_recorder_on_show(void)
     ui_ds_page_on_show(s_pg);
     s_shot_text[0] = '\0';
     s_shot_st = UI_DS_ST_INFO;
+    s_prev_state = audio_app_state(); /* 进入页面时对齐当前状态，避免跨页误判自动停沿 */
 
     rec_text_update(); /* 先刷一次 */
 
@@ -369,8 +493,9 @@ void ui_recorder_on_hide(void)
      * 正在录音时离开 = stop_rec（缓冲保留为 READY，回页可回放/保存）；
      * 再收一次空闲链路 */
     arb_release(ARB_SRC_RECPLAY);
+    s_prev_state = audio_app_state();
     if (AUDIO_APP_RECORDING == audio_app_state()) {
-        audio_app_stop_rec();
+        audio_app_stop_rec(); /* 文件模式：同步收尾落盘；内存模式：缓冲保留为 READY */
     }
     audio_app_idle_close();
 
@@ -408,6 +533,8 @@ void ui_recorder_destroy(void)
     s_ops_shown = false;
     s_time_red = false;
     s_rec_shown = false;
+    s_prev_state = AUDIO_APP_IDLE;
+    s_saved_name[0] = '\0';
 
     PR_NOTICE("ui_recorder destroyed");
 }

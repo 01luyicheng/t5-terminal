@@ -51,7 +51,7 @@ static char s_pfx[4] = "";
 #define MEMO_SEEK_SET 0
 #define MEMO_SEEK_END 2
 
-/* 播放缓冲：按需分配（文件多大给多大，上限 10s=320KB），PSRAM。播完不立即释放，
+/* 播放缓冲：按需分配（文件多大给多大，上限 AUDIO_APP_MAX_BYTES=640KB），PSRAM。播完不立即释放，
  * 重复回放同一条免重读 TF；换文件或 deinit 时才释放（空闲 PSRAM ~5.86MB，320KB
  * 常驻可接受，生命周期自查见 SELF_REVIEW.md） */
 static uint8_t *s_pcm = NULL;
@@ -185,7 +185,7 @@ static void __memo_unique_name(const char *base, char *out, size_t n)
         return;
     }
 
-    /* 重名场景：同秒录两条（10s 上限下录满自动停后立即再录）、重启后 boot 名
+    /* 重名场景：同秒录两条（录满自动停后立即再录）、重启后 boot 名
      * 撞旧文件。追加序号 _1.._9 */
     for (uint32_t k = 1; k < 10; k++) {
         snprintf(probe, sizeof(probe), "%s_%u.wav", base, (unsigned)k);
@@ -334,7 +334,7 @@ int voice_memo_rec_stop_save(char *out_name, size_t out_len)
     uint32_t size = 0;
     int rt = 0;
 
-    /* 录满 10s 自动停时 audio_app 的 mic 回调已把状态置 READY，但 PCM 全在
+    /* 录满自动停（内存模式上限 AUDIO_APP_MAX_SEC=20s）时 audio_app 的 mic 回调已把状态置 READY，但 PCM 全在
      * 缓冲里（s_rec_bytes 未清，start_rec 才清零）——只认 RECORDING 会让
      * "录满自动保存"必失败。RECORDING 或 READY 且有数据都允许落盘；真正
      * 无数据（READY 且 0 字节）才拒绝 */
@@ -473,11 +473,11 @@ int voice_memo_play_open(const char *name)
         return OPRT_NOT_SUPPORTED; /* 非本设备格式 / 半截文件 */
     }
     if (pcm_len > AUDIO_APP_MAX_BYTES) {
-        /* 只可能是外部导入的超长 WAV（本模块保存的 ≤10s）：按 10s 截断播放 */
+        /* 只可能是外部导入的超长 WAV（本模块保存的 ≤20s）：按 AUDIO_APP_MAX_BYTES 截断播放 */
         pcm_len = AUDIO_APP_MAX_BYTES;
     }
 
-    /* 播放缓冲按需分配：与 play_extern 的 memcpy 目标（audio_app 的 10s 缓冲）
+    /* 播放缓冲按需分配：与 play_extern 的 memcpy 目标（audio_app 的 640KB 缓冲）
      * 是两份独立内存；复用已分配块避免反复 malloc/free 碎片化 */
     if (NULL == s_pcm || s_pcm_cap < pcm_len) {
         void *nb = tal_psram_malloc(pcm_len);
