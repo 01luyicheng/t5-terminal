@@ -55,3 +55,13 @@ PY
 if [ -x "$HERE/run_ime.sh" ]; then
     "$HERE/run_ime.sh"
 fi
+
+# 流式录音纯逻辑测试（WAV 头/环形缓冲/写状态模拟/空间限额）：同样一条命令串跑
+if [ -x "$HERE/run_audio.sh" ]; then
+    "$HERE/run_audio.sh"
+fi
+
+# 网关纯逻辑测试（自动 ping 退避/错误码文案/端点比较/WAV 头）
+if [ -x "$HERE/run_gw.sh" ]; then
+    "$HERE/run_gw.sh"
+fi

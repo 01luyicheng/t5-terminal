@@ -26,7 +26,10 @@
  *   - gw_*_snapshot / gw_status / gw_available：LVGL 线程（或任何读侧）持锁
  *     拷贝，与工作线程互斥。
  *   - 内存：TTS PCM 走 PSRAM（≤700KB），调用方 gw_tts_pcm_take 拿到所有权后
- *     负责 tal_psram_free；ASR 文本 ≤512B、IME 候选 ≤9×64B 均在模块内静态缓冲。
+ *     负责 tal_psram_free；ASR 文本 ≤GW_ASR_TEXT_MAX+1 字节、IME 候选
+ *     ≤9×64B 均在模块内静态缓冲。
+ * - 可用判定：gw_available() 以"后台自动 ping"刷新（开机/Wi-Fi 重连后立即
+ *   一次，失败按 5s→15s→30s→60s 退避重试，不再依赖用户手动点"测连"）。
  */
 #ifndef __GATEWAY_CLIENT_H__
 #define __GATEWAY_CLIENT_H__
@@ -39,12 +42,20 @@
 extern "C" {
 #endif
 
-/* ---------- 容量上限（板子侧硬约束，见设计 §6） ---------- */
+/* ---------- 容量上限（板子侧硬约束，见设计 §6；服务端上限见 gateway/README.md §7） ---------- */
 #define GW_HOST_MAX     100  /* gw_host 值上限（IP:8443 / http://IP:PORT） */
 #define GW_TOKEN_MAX    64   /* gw_token 值上限（32 位随机串留余量） */
-#define GW_TTS_TEXT_MAX 60   /* 单条 TTS 文本上限（字节；≈20 汉字 ≈15s < 700KB，设计 §6） */
-#define GW_ASR_TEXT_MAX 512  /* ASR 转写结果文本上限 */
-#define GW_ASR_WAV_MAX  (360 * 1024) /* ASR 上传 WAV 上限 */
+/* TTS 文本上限 = 服务端 T5_GW_TTS_MAX_TEXT=200 字符。按 UTF-8 最坏 3 字节/字
+ * （CJK 常用字）算 600B；调用方 UI 侧按"字数"判断会更严，这里只做硬兜底。 */
+#define GW_TTS_TEXT_MAX 600
+/* TTS 文本的字符数上限（服务端口径）：纯 ASCII 时 200 字符只有 200B，
+ * 单靠字节上限兜不住，故另给字符数常量供 UI 侧按字截断（见 ui_memo.txt_read_head） */
+#define GW_TTS_CHAR_MAX 200
+/* ASR 转写结果上限 = 服务端 500 字符。中文 UTF-8 每字 3B，最坏 1500B + NUL。 */
+#define GW_ASR_TEXT_MAX 1500
+/* ASR 上传 WAV 上限 = 服务端 T5_GW_ASR_MAX_BYTES=700KB（20s×16k×16bit×1ch
+ * =640KB PCM + 44B 头，留 60KB 余量给头/补齐）。 */
+#define GW_ASR_WAV_MAX  (700 * 1024)
 #define GW_IME_PY_MAX   40   /* IME 拼音串上限（只含 a-z） */
 #define GW_IME_CTX_MAX  8    /* IME ctx 联想词项数上限 */
 #define GW_IME_CAND_MAX 9    /* IME 候选数上限（服务端约束） */
@@ -176,8 +187,22 @@ void gw_status(gw_status_t *out);
 
 /* ---------- 降级判定 ---------- */
 
-/* 网关可用：上次 ping 成功且距上次成功 ≤10min 缓存（§5.1），UI 据此灰置按钮 */
+/* 网关可用：上次 ping 成功且距上次成功 ≤10min 缓存（§5.1），UI 据此灰置按钮。
+ * ping 由本模块后台自动发（开机/Wi-Fi 重连后 + 失败退避重试），用户无需手点 */
 bool gw_available(void);
+
+/* ---------- 自动 ping 排程 ---------- */
+
+/**
+ * @brief 通知"网络就绪/已重连"：立即排程一次自动 ping 并复位退避
+ * @note 开机初始化后调一次；Wi-Fi 重连后由本模块后台线程自行发现（它每次
+ *       醒来都会看 net_app_state()），所以调用方不调也不会漏。地址/令牌为
+ *       空时不会 ping（未配置）。任意线程可调
+ */
+void gw_auto_ping_kick(void);
+
+/* 是否已配置（host 与 token 都有值）——未配置时所有自动 ping 直接跳过 */
+bool gw_configured(void);
 
 /* 开机启动后台工作线程（幂等；在 user_main 单线程阶段调用） */
 void gw_client_init(void);

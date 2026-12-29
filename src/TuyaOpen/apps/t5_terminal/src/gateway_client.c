@@ -18,6 +18,7 @@
 
 #include "gateway_client.h"
 #include "ime_logic.h" /* UTF-8 截断/候选清洗（纯逻辑，主机可测） */
+#include "gw_logic.h"  /* 自动 ping 退避 / 错误码翻译 / WAV 头（纯逻辑，主机可测） */
 
 #include "tal_api.h"
 #include "tal_kv.h"
@@ -27,6 +28,7 @@
 #include "t5_http.h"  /* 公共 HTTP/TLS 传输层（阶段2-A：收敛连接/TLS/收发/头解析/TOFU） */
 
 #include "ui_notify.h"
+#include "net_app.h" /* 自动 ping 需要知道 Wi-Fi 是否在线/刚重连 */
 
 #include "cJSON.h"
 
@@ -44,7 +46,17 @@
 #define GW_EP_HOST_MAX  96
 #define GW_EP_PATH_MAX 96
 #define GW_HDR_MAX      1024
+/* 错误体截断缓冲（__parse_err 用，非整包响应缓冲）：只取信封前部读 msg 字段。
+ * 原 512B 对 ASR 长转写响应不够（500 字符×3B UTF-8 可达 1500B），拆成按用途的
+ * 常量：整包响应走 GW_ASR_JSON_MAX，错误体仍用 512B 小窗（msg 在信封前部）。 */
 #define GW_BODY_MAX     512
+/* ASR 响应缓冲（整包 JSON）：
+ *   服务端 T5_GW_ASR_MAX_TEXT=500 字符，中文 UTF-8 每字 3B → 1500B；
+ *   再加 JSON 转义（引号/反斜杠最坏翻倍按 +25% 计 → 375B）、信封
+ *   {"code":0,"data":{"text":"...","dur_ms":N,"engine":"..."}} 约 80B、
+ *   以及结尾 NUL 1B → 1500+375+80+1 ≈ 1956，取整到 2048B 留余量。
+ *   原 512B 只够 170 汉字，长转写必被截断成坏 JSON（cJSON_Parse 失败）。 */
+#define GW_ASR_JSON_MAX 2048
 
 /* IME 缓冲按“9 候选 × 最坏 JSON 转义 + partial + 信封”计算：
  *   - 每候选文本 ≤GW_IME_WORD_MAX-1=63B（服务端 60B 上限），JSON 里引号/反斜杠
@@ -69,6 +81,11 @@
 
 /* 可用缓存：上次 ping 成功且距今 ≤10min（§5.1 gw_available） */
 #define GW_AVAIL_MS (10U * 60U * 1000U)
+
+/* 自动 ping 的"醒来粒度"：工作线程在没排程时也按这个间隔醒一次，用来发现
+ * Wi-Fi 重连翻转沿（net_app_state FAIL→ONLINE）与到点判定。2s 足够及时，
+ * 且空转开销可忽略（线程醒来只做一次状态比较）。 */
+#define GW_AUTO_PING_POLL_MS 2000u
 
 #define GW_THREAD_STACK (1024 * 8)
 
@@ -104,6 +121,10 @@ static bool s_thread_ok = false;
 static volatile bool s_quit = false;
 
 static gw_task_type_t s_job_type = GW_TASK_NONE;
+/* 队列里是否真有一个待跑任务（__gw_post 置位、工作线程消费后清位）。
+ * 必要性：工作线程用定时等待（自动 ping 需要），被 kick 唤醒时信号量可能
+ * 只是超时返回；若只看 s_job_type 会把上一轮残留类型再跑一遍（误改状态）。 */
+static volatile bool s_job_pending = false;
 static char s_job_text[GW_TTS_TEXT_MAX + 1];    /* TTS 文本 / IME 拼音（提交时拷贝） */
 static uint8_t *s_job_wav = NULL;               /* ASR WAV 缓冲（模块 PSRAM 所有权） */
 static size_t s_job_wav_len = 0;
@@ -142,6 +163,18 @@ static char s_err_text[64];
 
 /* 可用缓存（gw_available）：上次 ping 成功时刻 */
 static volatile uint32_t s_last_ok_ms = 0;
+
+/* 自动 ping 排程（开机/Wi-Fi 重连触发 + 失败退避重试）。
+ * 由后台工作线程在"空闲等待"里自己判定（见 __gw_thread 的定时等待），
+ * 不走任务队列、不置 BUSY、不碰快照——这样与手动测连/转写/朗读/输入法
+ * 完全解耦：不会出现"自动 ping 把别人的 BUSY 抢走"或"自动 ping 结果被
+ * 别人 ack 掉"。开关与退避状态只有工作线程读写，无锁。 */
+static gw_ping_backoff_t s_ping_bo;
+static volatile bool s_auto_ping_on = false; /* kick 过才排程（未配置不排） */
+static volatile bool s_auto_ping_kicked = false; /* kick 置位，工作线程消费后复位 */
+/* 上一次看到的联网态（工作线程私有）：FAIL/IDLE → ONLINE 的翻转沿即"Wi-Fi
+ * 重连"，此时复位退避立刻重探，不等退避档期。 */
+static NET_APP_STATE_E s_net_last = NET_APP_IDLE;
 
 /* 任务代数：每次提交 +1，UI 据此过滤上一轮残留结果 */
 static volatile uint32_t s_gen = 0;
@@ -243,6 +276,17 @@ bool gw_has_token(void)
         return false;
     }
     return (0 != n);
+}
+
+bool gw_configured(void)
+{
+    char host[GW_HOST_MAX + 1];
+    char token[GW_TOKEN_MAX + 1];
+
+    if (0 != gw_cfg_load(host, sizeof(host), token, sizeof(token))) {
+        return false; /* host 没配 */
+    }
+    return ('\0' != token[0]); /* 令牌也要有（服务端一律鉴权） */
 }
 
 const char *gw_pin_text(void)
@@ -570,7 +614,16 @@ static void __parse_err(int status, const char *body, int blen, char *out, int o
         }
         cJSON_Delete(root);
     }
-    /* 无 msg：按状态码给默认人话 */
+    /* 无 msg：按状态码给默认人话（优先用 gw_logic 的网关错误码表，
+     * 见 gateway/README.md §7；不在表里的沿用原有文案） */
+    {
+        const char *gwmsg = gw_err_text_for_http(status);
+
+        if (NULL != gwmsg) {
+            snprintf(out, (size_t)out_len, "%s", gwmsg);
+            return;
+        }
+    }
     if (401 == status) {
         snprintf(out, (size_t)out_len, "令牌被拒，请检查 TOKEN");
     } else if (0 != status) {
@@ -697,8 +750,11 @@ static void __conn_close(GW_CONN_T *c, bool tls_up)
 
 /* ---------- 各任务 ---------- */
 
-/* ping：刷新能力位 + 可用缓存。响应 {"code":0,"data":{...}}，本批只关心成功 */
-static void __run_ping(uint32_t t0)
+/* ping 一次（不含状态机/快照写入）：成功 true；失败把原因写进 err 并回填错误码
+ * （-2=未配置/地址非法，-1=本地连接/收发失败，>0=HTTP 状态码）。
+ * 拆出来的原因：自动 ping 要复用同一套探测，但绝不能碰状态机/快照——否则
+ * 会和 UI 手动"测连"、备忘录转写等任务的收尾互相 ack/误判。 */
+static bool __ping_once(int *err_code, char *err, size_t err_len)
 {
     GW_EP_T ep;
     GW_CONN_T c;
@@ -713,45 +769,78 @@ static void __run_ping(uint32_t t0)
     c.hc.fd = -1;
 
     if (0 != gw_cfg_load(host, sizeof(host), token, sizeof(token))) {
-        __set_error(-2, "请先在设置页填写网关地址");
-        s_result = GW_RES_NONE;
-        goto __done;
+        if (NULL != err_code) {
+            *err_code = -2;
+        }
+        snprintf(err, err_len, "%s", "请先在设置页填写网关地址");
+        return false;
     }
     if (!__ep_parse(host, &ep)) {
-        __set_error(-2, "地址格式不对");
-        s_result = GW_RES_NONE;
-        goto __done;
+        if (NULL != err_code) {
+            *err_code = -2;
+        }
+        snprintf(err, err_len, "%s", "地址格式不对");
+        return false;
     }
 
     deadline = __now_ms() + GW_PING_TIMEOUT_MS;
     if (!__connect(&c, &ep, note, sizeof(note), deadline)) {
-        __set_error(-1, note);
-        goto __done;
+        if (NULL != err_code) {
+            *err_code = -1;
+        }
+        snprintf(err, err_len, "%s", note);
+        goto __fail;
     }
     if (!__send_request(&c, &ep, "GET", "/v1/ping", token, NULL, 0, deadline)) {
-        __set_error(-1, "发送失败");
-        goto __done;
+        if (NULL != err_code) {
+            *err_code = -1;
+        }
+        snprintf(err, err_len, "%s", "发送失败");
+        goto __fail;
     }
     if (!__read_headers(&c, &status, ctype, sizeof(ctype), deadline)) {
-        __set_error(-1, "读取响应头失败");
-        goto __done;
+        if (NULL != err_code) {
+            *err_code = -1;
+        }
+        snprintf(err, err_len, "%s", "读取响应头失败");
+        goto __fail;
     }
     if (200 != status) {
         char ebody[160];
         int en = __read_err_body(&c, ebody, (int)sizeof(ebody) - 1, deadline);
 
         __parse_err(status, ebody, en, note, sizeof(note));
-        __set_error(status, note);
-        goto __done;
+        if (NULL != err_code) {
+            *err_code = status;
+        }
+        snprintf(err, err_len, "%s", note);
+        goto __fail;
     }
     /* ping 成功：刷新可用缓存时刻 */
     s_last_ok_ms = __now_ms();
-    s_result = GW_RES_PING;
-    __set_error(0, "");
-    PR_NOTICE("gw ping ok (%u ms)", (unsigned)(__now_ms() - t0));
-
-__done:
+    err[0] = '\0';
     __conn_close(&c, true);
+    return true;
+
+__fail:
+    __conn_close(&c, true);
+    return false;
+}
+
+/* ping 任务（手动测连 / gw_ping）：探测结果落状态机与快照 */
+static void __run_ping(uint32_t t0)
+{
+    char note[48];
+    int code = 0;
+
+    if (__ping_once(&code, note, sizeof(note))) {
+        s_result = GW_RES_PING;
+        __set_error(0, "");
+        PR_NOTICE("gw ping ok (%u ms)", (unsigned)(__now_ms() - t0));
+    } else {
+        s_result = GW_RES_NONE;
+        __set_error(code, note);
+    }
 }
 
 /* TTS：JSON {"text":...} → 按 Content-Type 分叉 WAV（PSRAM PCM）或 JSON 错误 */
@@ -763,7 +852,7 @@ static void __run_tts(uint32_t t0)
     char token[GW_TOKEN_MAX + 1];
     char note[48];
     char ctype[32];
-    char body[GW_TTS_TEXT_MAX * 2 + 64]; /* 60B 原文最坏全转义 120B + 包装 ~36B */
+    char body[GW_TTS_TEXT_MAX * 2 + 64]; /* 原文最坏全转义 1200B + 包装 ~40B（与 GW_TTS_TEXT_MAX 联动） */
     char jbody[512];
     int status = 0;
     int bn = 0;
@@ -784,7 +873,9 @@ static void __run_tts(uint32_t t0)
         goto __done;
     }
 
-    /* 请求体：{"text":"...","voice":"","speed":1.0}（voice/speed 用服务端默认） */
+    /* 请求体：{"text":"...","voice":"","speed":1.0}（voice/speed 用服务端默认）。
+     * 缓冲按 GW_TTS_TEXT_MAX 原文最坏全转义（×2）+ 包装 ~36B + NUL 计算，
+     * 与 GW_TTS_TEXT_MAX 联动（改上限必须重算，否则 snprintf 截断）。 */
     {
         size_t o = 0;
         char esc[GW_TTS_TEXT_MAX * 2 + 4];
@@ -802,7 +893,11 @@ static void __run_tts(uint32_t t0)
             }
         }
         esc[o] = '\0';
-        (void)snprintf(body, sizeof(body), "{\"text\":\"%s\",\"voice\":\"\",\"speed\":1.0}", esc);
+        if (snprintf(body, sizeof(body), "{\"text\":\"%s\",\"voice\":\"\",\"speed\":1.0}",
+                     esc) < 0) {
+            __set_error(-1, "文本编码失败");
+            goto __done;
+        }
     }
 
     deadline = __now_ms() + GW_CONNECT_TIMEOUT_MS;
@@ -983,7 +1078,10 @@ static void __run_asr(uint32_t t0)
         goto __done;
     }
     {
-        char rbody[GW_BODY_MAX];
+        /* ASR 整包响应缓冲（静态区，避免 8KB 工作线程栈上放 2KB）：
+         * 算法见 GW_ASR_JSON_MAX 注释（500 字×3B + 转义 + 信封 ≈1956 → 2048）。
+         * 原 512B 连 170 汉字都放不下，长转写被截断成坏 JSON 报"数据格式异常" */
+        static char rbody[GW_ASR_JSON_MAX];
         int rbn = __read_body(&c, rbody, (int)sizeof(rbody) - 1, deadline);
 
         if (rbn <= 0) {
@@ -1252,23 +1350,84 @@ static const char *__gw_done_text(gw_result_t r)
     }
 }
 
+/* 自动 ping 一次（工作线程内，空闲时调用）：不碰状态机/快照/事件，
+ * 只刷 s_last_ok_ms 与退避状态。失败日志节流（只首次与状态翻转时打）。 */
+static void __auto_ping_once(void)
+{
+    char note[48];
+    int code = 0;
+    uint32_t now = __now_ms();
+    bool ok = false;
+
+    if (!gw_configured()) {
+        /* 未配置：不 ping。仍要排程（否则工作线程会按 1ms 粒度空转）：复用
+         * 成功路径的间隔，等用户在设置页保存后由 gw_auto_ping_kick 立即唤醒 */
+        gw_ping_backoff_on_ok(&s_ping_bo, now);
+        return;
+    }
+    ok = __ping_once(&code, note, sizeof(note));
+    if (ok) {
+        gw_ping_backoff_on_ok(&s_ping_bo, now);
+        PR_NOTICE("gw auto ping ok, next in %us",
+                  (unsigned)(GW_AUTO_PING_OK_MS / 1000u));
+    } else {
+        uint32_t wait = gw_ping_backoff_on_error(&s_ping_bo, now);
+
+        PR_WARN("gw auto ping failed (%d): %s, retry in %us", code, note,
+                (unsigned)(wait / 1000u));
+    }
+}
+
 static void __gw_thread(void *arg)
 {
     (void)arg;
 
     PR_NOTICE("gw thread start");
+    gw_ping_backoff_reset(&s_ping_bo);
     while (1) {
-        if (OPRT_OK != tal_semaphore_wait_forever(s_sem)) {
-            continue;
+        uint32_t wait = GW_AUTO_PING_POLL_MS; /* 无排程时也定期醒来（看 Wi-Fi 翻转沿） */
+        bool got = false;
+
+        /* 定时等待：到点看自动 ping 是否该发；被 __gw_post/kick 唤醒则立刻处理。
+         * 用"剩余退避时长"做超时，退避 5s→15s→30s→60s 才能准时生效。 */
+        if (s_auto_ping_on) {
+            uint32_t now = __now_ms();
+            int32_t left = (int32_t)(s_ping_bo.next_ms - now);
+
+            if (s_ping_bo.next_ms == 0 || left <= 0) {
+                wait = 1; /* 已到点：下一拍立刻判定 */
+            } else if ((uint32_t)left < GW_AUTO_PING_POLL_MS) {
+                wait = (uint32_t)left;
+            }
         }
+        got = (OPRT_OK == tal_semaphore_wait(s_sem, wait));
         if (s_quit) {
             continue;
         }
-        /* 单队列：取任务类型后执行（参数已随提交写入 s_job_*，消费前有效） */
+        /* 刚被 kick（开机/Wi-Fi 重连）：复位退避，立即允许一次探测 */
+        if (s_auto_ping_kicked) {
+            s_auto_ping_kicked = false;
+            gw_ping_backoff_reset(&s_ping_bo);
+        }
+        /* Wi-Fi 重连翻转沿（FAIL/IDLE → ONLINE）：同样复位退避重探。放在
+         * 这里而不是等调用方通知，是因为 net_app 的连接回调是 SDK 线程，
+         * 不该在 SDK 回调里做网络请求；工作线程自己看状态最省事 */
         {
+            NET_APP_STATE_E ns = net_app_state();
+
+            if (NET_APP_ONLINE == ns && NET_APP_ONLINE != s_net_last) {
+                gw_ping_backoff_reset(&s_ping_bo);
+                PR_NOTICE("gw auto ping: wifi back online, re-probe");
+            }
+            s_net_last = ns;
+        }
+        /* 单队列：只有 __gw_post 置了 pending 才消费任务（防 kick 唤醒时误跑
+         * 残留任务类型，见 s_job_pending 注释） */
+        if (got && s_job_pending) {
             gw_task_type_t t = s_job_type;
             uint32_t t0 = __now_ms();
 
+            s_job_pending = false;
             switch (t) {
             case GW_TASK_PING:
                 __run_ping(t0);
@@ -1303,6 +1462,11 @@ static void __gw_thread(void *arg)
                     ui_notify_post(UI_NOTIFY_GW_DONE, msg, (int)s_result);
                 }
             }
+        }
+        /* 队列已空闲（无在途任务）：到点就自动 ping 一次。自动 ping 不置
+         * BUSY、不写快照、不发事件，与 UI 的收尾逻辑完全解耦 */
+        if (s_auto_ping_on && !s_job_pending && gw_ping_backoff_allowed(&s_ping_bo, __now_ms())) {
+            __auto_ping_once();
         }
     }
 }
@@ -1373,6 +1537,7 @@ static int __begin(gw_task_type_t t)
 /* post：填完参数后唤醒工作线程（gen 回填调用方，供快照过滤） */
 static uint32_t __gw_post(void)
 {
+    s_job_pending = true; /* 先置位再 post：工作线程醒来必能看到 */
     tal_semaphore_post(s_sem);
     return s_gen;
 }
@@ -1671,6 +1836,21 @@ bool gw_available(void)
 void gw_client_init(void)
 {
     (void)__ensure_inited();
+    /* 开机自动 ping：配置（gw_host/gw_token）已有则无需用户再点"测连"。
+     * kick 只置位+唤醒，工作线程醒来后按 gw_configured() 决定发不发 */
+    gw_auto_ping_kick();
+}
+
+/* ---------- 自动 ping ---------- */
+
+void gw_auto_ping_kick(void)
+{
+    if (!__ensure_inited() || !s_thread_ok) {
+        return;
+    }
+    s_auto_ping_on = true;
+    s_auto_ping_kicked = true; /* 工作线程看到后复位退避并立即探一次 */
+    tal_semaphore_post(s_sem); /* 唤醒定时等待（此时无任务，工作线程不会误跑任务） */
 }
 
 void gw_client_stop(void)

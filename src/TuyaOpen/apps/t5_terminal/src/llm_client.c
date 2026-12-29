@@ -11,6 +11,8 @@
 #include "cfg_store.h" /* 阶段2-B：LLM API key 属凭据，读写收口到此 */
 #include "tls_lock.h" /* 跨模块 TLS 握手串行化锁（与 weather_client 共用） */
 #include "t5_http.h" /* 公共 HTTP/TLS 传输层（阶段2-A：收敛连接/TLS/收发/头解析/TOFU） */
+#include "gateway_client.h" /* 仅用于识别"服务地址指向网关"并翻译网关错误码 */
+#include "gw_logic.h"       /* 网关错误码 → 人话（纯逻辑，主机可测） */
 
 #include "cJSON.h"
 
@@ -590,6 +592,20 @@ static bool __send_all(LLM_CONN_T *c, const char *buf, int len, uint32_t deadlin
     return (0 == t5_http_send(&c->hc, buf, (size_t)len, deadline));
 }
 
+/* 当前配置的服务地址是否就是本机的 ECS 网关（决定要不要用网关错误码表）。
+ * 每次判定现读 KV：网关地址可能刚在设置页改过，缓存会过期。
+ * 失败/未配置一律返回 false（按第三方服务处理，保持原错误文案）。 */
+static bool __llm_points_to_gateway(const char *llm_host)
+{
+    char gw_host[GW_HOST_MAX + 1];
+    char gw_token[GW_TOKEN_MAX + 1];
+
+    if (0 != gw_cfg_load(gw_host, sizeof(gw_host), gw_token, sizeof(gw_token))) {
+        return false; /* 网关未配置：谈不上"指向网关" */
+    }
+    return gw_same_endpoint(llm_host, gw_host);
+}
+
 /* 一次"连接 → 发请求 → 读响应头"。成功（HTTP 200）返回 true，连接保持打开供
  * 调用方读 SSE 流；失败返回 false 并关闭连接，*status 回填服务端状态码（0 表示
  * 没拿到），err 回填人话文案。拆出来是为了 400/413 时能在重开连接后重试。 */
@@ -681,6 +697,20 @@ static bool __request_once(const LLM_CFG_T *cfg, const LLM_EP_T *ep, LLM_CONN_T 
                 break;
             }
             en++;
+        }
+        /* 服务地址指向网关时，先把网关错误码翻成人话（gateway/README.md §7）。
+         * 判定用"服务地址 == 网关地址"，不做 DNS/探测——纯字符串比较。
+         * 不改请求格式：仍按 OpenAI 兼容的 /v1/chat/completions 发。 */
+        {
+            const char *gwmsg = NULL;
+
+            if (__llm_points_to_gateway(cfg->host)) {
+                gwmsg = gw_err_text_for_http(*status);
+            }
+            if (NULL != gwmsg) {
+                snprintf(err, err_len, "%s", gwmsg);
+                goto __fail; /* 必须走 __fail 关连接（不能直接 return） */
+            }
         }
         if (en > 0) {
             cJSON *root = NULL;

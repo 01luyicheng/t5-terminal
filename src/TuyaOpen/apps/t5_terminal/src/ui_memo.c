@@ -138,10 +138,11 @@ static size_t g_pcm_len = 0;  /* g_pcm 的 PCM 字节数（重试提交用） */
 static uint32_t g_tts_deadline = 0; /* v0.13 2-C：TTS 提交重试截止（ms 时间轴，0=无） */
 static bool g_avail = false;  /* gw_available 缓存（动作行按钮灰置依据） */
 
-/* 转写/朗读硬上限（与 gateway_client.h 对齐）：WAV ≤360KB、TTS ≤60 字 */
-#define GW_WAV_MAX (360 * 1024)
-#define GW_TTS_TEXT_MAX 60
-#define GW_TXT_CAP 576        /* ASR 文本存盘缓冲（≥GW_ASR_TEXT_MAX，留余量） */
+/* 转写/朗读硬上限：一律取 gateway_client.h 的权威定义（WAV ≤GW_ASR_WAV_MAX
+ * =700KB、TTS ≤GW_TTS_TEXT_MAX=600B/200 字）。原先本地另抄一份 360KB/60 字，
+ * 与服务端放宽后不同步，长录音/长文本会被本地判死，故删除本地副本。
+ * GW_TXT_CAP：ASR 文本存盘缓冲，必须 ≥GW_ASR_TEXT_MAX+1（头文件口径 1500） */
+#define GW_TXT_CAP (GW_ASR_TEXT_MAX + 1)
 #define GW_POLL_MS 300        /* gw_status 轮询节流（200ms timer 内每 300ms 查一次） */
 
 /* ---------- 小工具 ---------- */
@@ -217,8 +218,8 @@ static bool transcribed(const char *wav_name)
     return ok;
 }
 
-/** 读 WAV 到 PSRAM（≤GW_WAV_MAX）；返回缓冲（调用方 tal_psram_free）与字节数。
- *  文件过大或读失败返回 NULL（不分配/已释放）。录音 ≤10s=320KB 恒在上限内。 */
+/** 读 WAV 到 PSRAM（≤GW_ASR_WAV_MAX）；返回缓冲（调用方 tal_psram_free）与字节数。
+ *  文件过大或读失败返回 NULL（不分配/已释放）。录音 ≤20s=640KB+44B 头恒在上限内。 */
 static uint8_t *wav_read(const char *wav_name, size_t *out_len)
 {
     char path[128];
@@ -234,7 +235,7 @@ static uint8_t *wav_read(const char *wav_name, size_t *out_len)
         return NULL;
     }
     fsz = tal_fgetsize(f);
-    if (fsz <= 44 || fsz > (int)GW_WAV_MAX) { /* 至少 44B 头 + 有 PCM，且不超上限 */
+    if (fsz <= 44 || fsz > (int)GW_ASR_WAV_MAX) { /* 至少 44B 头 + 有 PCM，且不超上限 */
         tal_fclose(f);
         return NULL;
     }
@@ -272,12 +273,23 @@ static bool txt_write(const char *wav_name, const char *text)
     return (w == strlen(text));
 }
 
-/** 读 <同名>.txt 前 GW_TTS_TEXT_MAX 字用于朗读；返回实读字节数（0=失败/空） */
+/** 读 <同名>.txt 前若干字用于朗读；返回实读字节数（0=失败/空）。
+ *
+ * 按【完整 UTF-8 字符】截断：上限同时受两个约束——
+ *   - 字节：GW_TTS_TEXT_MAX（600B，≈200 汉字，服务端上限）；
+ *   - 字符：GW_TTS_CHAR_MAX（200 字，服务端口径，纯 ASCII 时 200 字只有 200B，
+ *     字节上限拦不住，故必须按字符数也拦一道）。
+ * 原实现按字节截（tal_fread 读满 cap），可能把多字节汉字切成半个，写进
+ * JSON 后服务端 json.loads 失败报"文本不能为空"（实测已复现）。 */
 static size_t txt_read_head(const char *wav_name, char *out, size_t cap)
 {
     char path[128];
     TUYA_FILE f = NULL;
     size_t got = 0;
+    size_t bytes = 0;
+    size_t chars = 0;
+    size_t i = 0;
+    size_t lim = 0;
 
     out[0] = '\0';
     txt_path_of(wav_name, path, sizeof(path));
@@ -285,14 +297,52 @@ static size_t txt_read_head(const char *wav_name, char *out, size_t cap)
     if (NULL == f) {
         return 0;
     }
-    got = tal_fread(out, (int)cap, f);
+    /* 读满 cap-1 字节（留 NUL）；后面按完整字符再截，绝不写半截多字节 */
+    lim = (cap > 1) ? (cap - 1) : 0;
+    if (0 == lim) {
+        tal_fclose(f);
+        return 0;
+    }
+    got = tal_fread(out, (int)lim, f);
     tal_fclose(f);
     /* 截掉尾部 NUL/换行：TTS 文本不含控制符 */
     while (got > 0 && (out[got - 1] == '\0' || out[got - 1] == '\n' || out[got - 1] == '\r')) {
         got--;
     }
-    out[got] = '\0';
-    return got;
+    /* 逐字符走一遍：遇到"剩余空间放不下这个字符"或"字符数到上限"就停，
+     * 保证 out 永远是完整 UTF-8（不写半截多字节）。
+     * 两个上限都查：bytes（服务端 200 字≈600B 的字节口径）与 chars
+     * （纯 ASCII 时 200 字只有 200B，字节上限拦不住，必须按字拦）。 */
+    while (i < got) {
+        unsigned char c = (unsigned char)out[i];
+        size_t len = 1;
+
+        if (0 != (c & 0x80)) {
+            if ((c & 0xE0) == 0xC0) {
+                len = 2;
+            } else if ((c & 0xF0) == 0xE0) {
+                len = 3;
+            } else if ((c & 0xF8) == 0xF0) {
+                len = 4;
+            } else {
+                break; /* 孤立续字节/非法首字节：截到这里为止 */
+            }
+        }
+        if (i + len > got) {
+            break; /* 文件被截在半字符处：不写半截 */
+        }
+        if (chars >= GW_TTS_CHAR_MAX) {
+            break; /* 字符数到服务端上限 */
+        }
+        if (bytes + len > GW_TTS_TEXT_MAX) {
+            break; /* 字节到上限（防越界写） */
+        }
+        bytes += len;
+        chars++;
+        i += len;
+    }
+    out[bytes] = '\0';
+    return bytes;
 }
 
 /** 释放在途/在播的 TTS PCM 所有权（停轮询+页面销毁统一出口） */
@@ -424,7 +474,7 @@ static void row_asr_cb(void *ud)
     }
 }
 
-/* G1 TTS 朗读：读 <同名>.txt 前 60 字 → gw_tts → poll 取 PCM 播放 */
+/* G1 TTS 朗读：读 <同名>.txt 前 200 字（按完整 UTF-8 字符截）→ gw_tts → poll 取 PCM 播放 */
 static void row_tts_cb(void *ud)
 {
     (void)ud;
@@ -450,7 +500,7 @@ static void row_tts_cb(void *ud)
         int rt = 0;
         uint32_t gen = 0;
 
-        tn = txt_read_head(s_sel_name, text, sizeof(text) - 1);
+        tn = txt_read_head(s_sel_name, text, sizeof(text));
         if (0 == tn) {
             ui_ds_page_status(s_pg, "转写文本为空，无法朗读", UI_DS_ST_WARN);
             return;
