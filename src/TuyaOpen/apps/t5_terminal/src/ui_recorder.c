@@ -5,7 +5,7 @@
  * 迁移口径：原 ui_media.c 的录音逻辑（rec_err_text/rec_text_update/rec_cb/
  * stop_cb/play_cb/save_cb + s_shot_text 文案缓冲）原样迁入本页，并扩展长录音：
  *   - 开始录音：TF 卡可写走文件模式（audio_app_start_rec_file，边录边写卡，
- *     上限 10 分钟，文件 /sdcard/rec_NNN.wav 开录即建）；TF 不可写或文件模式
+ *     上限 2 小时（230.4MB），文件 /sdcard/rec_NNN.wav 开录即建）；TF 不可写或文件模式
  *     开不起来（空间不足/建文件失败）退回内存模式（20 秒上限，原行为不变）；
  *   - 回放：文件模式走 audio_app_play_file 分段读卡（支持超 640KB 的长 WAV，
  *     仲裁占用/释放不变）；内存模式仍就地播 audio_app_pcm 缓冲；
@@ -328,10 +328,16 @@ static void rec_text_update(void)
             snprintf(buf, sizeof(buf), "回放中");
             break;
         default:
-            /* 有 TF 空闲态显示文件模式上限（10 分钟），无卡显示内存模式上限（20 秒） */
+            /* 有 TF 空闲态显示文件模式上限（2 小时，整小时显示"最长 2 小时"），
+             * 无卡显示内存模式上限（20 秒） */
             if (FS_APP_STORAGE_TF == fs_app_storage()) {
-                snprintf(buf, sizeof(buf), "空闲 · 最长 %u 分钟",
-                         (unsigned)(audio_app_file_max_ms() / 60000));
+                unsigned max_min = (unsigned)(audio_app_file_max_ms() / 60000);
+
+                if (0 == (max_min % 60u)) {
+                    snprintf(buf, sizeof(buf), "空闲 · 最长 %u 小时", max_min / 60u);
+                } else {
+                    snprintf(buf, sizeof(buf), "空闲 · 最长 %u 分钟", max_min);
+                }
             } else {
                 snprintf(buf, sizeof(buf), "空闲 · 最长 %u 秒",
                          (unsigned)(audio_app_max_ms() / 1000));

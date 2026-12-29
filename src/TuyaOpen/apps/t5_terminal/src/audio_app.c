@@ -156,7 +156,7 @@ static void __audio_mic_cb(TDL_AUDIO_FRAME_FORMAT_E type, TDL_AUDIO_STATUS_E sta
         uint32_t accept = len;
         uint32_t remain = 0;
 
-        /* 文件上限（10 分钟或卡余量）裁剪；16bit 采样对齐到偶数字节 */
+        /* 文件上限（2 小时，230.4MB，或卡余量）裁剪；16bit 采样对齐到偶数字节 */
         if (s_rec_bytes >= s_rec_limit_bytes) {
             remain = 0;
         } else {

@@ -36,7 +36,7 @@ extern "C" {
 #define VOICE_MEMO_DIR_MEMO VOICE_MEMO_DIR
 
 /* 历史遗留常量（代码零引用，仅注释保留）：本模块实际沿用 audio_app 内存模式
- * 上限 AUDIO_APP_MAX_SEC=20s（见 audio_app.h）；长录音文件模式（10 分钟）为
+ * 上限 AUDIO_APP_MAX_SEC=20s（见 audio_app.h）；长录音文件模式（2 小时）为
  * audio_app_start_rec_file，供录音机页使用，不改变本模块 10s 时代的命名/文案口径。
  * ui_memo.c 里"最长 10 秒"文案由页面负责人另行更新，本文件不动 ui_memo.c */
 #define VOICE_MEMO_MAX_SEC 10

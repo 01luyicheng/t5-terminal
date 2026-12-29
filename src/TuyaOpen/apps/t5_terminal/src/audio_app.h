@@ -6,7 +6,7 @@
  *   - 内存模式（audio_app_start_rec）：录进 PSRAM 缓冲，上限 AUDIO_APP_MAX_SEC
  *     （20s），voice_memo/留言机/自测等既有链路沿用，行为不变；
  *   - 文件模式（audio_app_start_rec_file）：TF 卡可写时边录边写卡（环形缓冲 +
- *     写线程），上限 AUDIO_APP_FILE_MAX_SEC（10 分钟），供录音机页长录音用；
+ *     写线程），上限 AUDIO_APP_FILE_MAX_SEC（2 小时，230.4MB），供录音机页长录音用；
  *     TF 不可写/空间不足时返回错误由调用方退回内存模式。
  */
 
@@ -27,9 +27,10 @@ extern "C" {
 #define AUDIO_APP_MAX_SEC   20
 #define AUDIO_APP_MAX_BYTES (AUDIO_APP_RATE * 2 * AUDIO_APP_MAX_SEC)
 
-/* 文件模式（流式写卡）上限：默认 10 分钟（16k/16bit/mono = 19.2MB），可按需调整。
- * 改动后 UI 计时（分:秒.十分秒）与空间限额计算自动跟随，无需改其它文件。 */
-#define AUDIO_APP_FILE_MAX_SEC      600
+/* 文件模式（流式写卡）上限：2 小时（16k/16bit/mono = 230.4MB），可按需调整。
+ * 改动后 UI 计时（分:秒.十分秒）与空间限额计算自动跟随，无需改其它文件。
+ * 长度字段均用 uint32_t（230.4MB 远小于 4GB，WAV RIFF/data 长度不溢出）。 */
+#define AUDIO_APP_FILE_MAX_SEC      7200
 #define AUDIO_APP_FILE_MAX_BYTES    (AUDIO_APP_RATE * 2 * AUDIO_APP_FILE_MAX_SEC)
 
 /* 录音环形缓冲：16KB = 512ms（32 字节/毫秒）。麦克风回调只 memcpy 进环，写线程
@@ -95,7 +96,7 @@ bool audio_app_rec_is_file_mode(void);
 const char *audio_app_rec_file(void);
 /* 最近一次录音的停止原因（两模式共用；内存模式录满记 MAX_DUR） */
 AUDIO_APP_REC_STOP_E audio_app_rec_stop_reason(void);
-/* 文件模式上限时长 ms（供 UI 空闲态显示"最长 10 分钟"） */
+/* 文件模式上限时长 ms（供 UI 空闲态显示"最长 2 小时"） */
 uint32_t audio_app_file_max_ms(void);
 
 /**

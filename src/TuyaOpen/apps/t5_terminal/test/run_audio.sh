@@ -16,7 +16,7 @@ mkdir -p "$OUT"
 # -Werror：环形缓冲回绕/长度边界这类逻辑，告警就当错误看（设备侧同样开 -Wall）
 cc -std=gnu99 -O1 -Wall -Wextra -Werror \
     -I "$SRC" \
-    -DAUDIO_REC_TEST_MAX_BYTES=19200000u \
+    -DAUDIO_REC_TEST_MAX_BYTES=230400000u \
     "$HERE/audio_rec_test.c" \
     "$SRC/audio_rec_stream.c" \
     -o "$OUT/audio_rec_test"

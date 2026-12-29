@@ -3,7 +3,7 @@
  * @brief 流式录音纯逻辑主机测试（不依赖 SDK/文件系统/音频驱动）
  *
  * 覆盖：
- *   1. 标准 44 字节 WAV 头生成/解析回环，含 0 长度占位头与 10 分钟 19.2MB 上限
+ *   1. 标准 44 字节 WAV 头生成/解析回环，含 0 长度占位头与 2 小时 230.4MB 上限
  *   2. 环形缓冲：空/满/部分写入/跨回绕读写/数据完整性（顺序与字节不丢）
  *   3. 流式写状态模拟：逐帧 push、按块 pop 累计写盘、溢出判定、停止时头回写长度
  *   4. TF 空间限额计算：余量扣除、最小值下限、最大值封顶、u64 边界
@@ -70,12 +70,12 @@ static void test_wav_head(void)
     CHECK(audio_wav_head_parse(head, &data_len, &rate, &ch, &bits), "parse placeholder ok");
     CHECK(0 == data_len && 16000 == rate && 1 == ch && 16 == bits, "placeholder fields");
 
-    /* 10 分钟上限：19.2MB data */
+    /* 2 小时上限（230.4MB data）：RIFF/data 长度仍为 u32 小端 */
     audio_wav_head_make(head, AUDIO_REC_TEST_MAX_BYTES, 16000, 1, 16);
     CHECK((36 + AUDIO_REC_TEST_MAX_BYTES) == rd_le32(head + 4), "RIFF size 36+data");
-    CHECK(AUDIO_REC_TEST_MAX_BYTES == rd_le32(head + 40), "data size 19.2MB");
-    CHECK(audio_wav_head_parse(head, &data_len, &rate, &ch, &bits), "parse 19.2MB ok");
-    CHECK(AUDIO_REC_TEST_MAX_BYTES == data_len, "parsed data len 19.2MB");
+    CHECK(AUDIO_REC_TEST_MAX_BYTES == rd_le32(head + 40), "data size 230.4MB");
+    CHECK(audio_wav_head_parse(head, &data_len, &rate, &ch, &bits), "parse 230.4MB ok");
+    CHECK(AUDIO_REC_TEST_MAX_BYTES == data_len, "parsed data len 230.4MB");
 
     /* 非法头必须拒绝 */
     {
@@ -146,7 +146,7 @@ static void test_ring(void)
     CHECK(0 == audio_ring_push(&r, NULL, 10), "push NULL");
     CHECK(0 == audio_ring_pop(&r, out, 0), "pop 0");
 
-    /* 连续多轮回绕后计数仍正确（不要求处理 4GB 回绕，10 分钟仅 19.2MB） */
+    /* 连续多轮回绕后计数仍正确（不要求处理 4GB 回绕，2 小时仅 230.4MB） */
     for (i = 0; i < 100; i++) {
         uint8_t f[640];
 
@@ -248,23 +248,26 @@ static void test_stream_sim(void)
 /* 4. 空间限额 */
 static void test_plan_limit(void)
 {
-    enum { MAX_B = 16000 * 2 * 600, MIN_B = 1024 * 1024, RES_B = 1024 * 1024 };
+    enum { MAX_B = 16000 * 2 * 7200, MIN_B = 1024 * 1024, RES_B = 1024 * 1024 };
 
     CHECK(0 == audio_rec_plan_limit(MAX_B, 0, RES_B, MIN_B), "free 0 -> 0");
     CHECK(0 == audio_rec_plan_limit(MAX_B, RES_B, RES_B, MIN_B), "free == reserve -> 0");
     CHECK(0 == audio_rec_plan_limit(MAX_B, RES_B + MIN_B - 1, RES_B, MIN_B), "below min -> 0");
     CHECK(MIN_B == audio_rec_plan_limit(MAX_B, RES_B + MIN_B, RES_B, MIN_B), "exact min");
-    /* 卡空间足够放下整个 10 分钟：封顶在 MAX_B */
-    CHECK(MAX_B == audio_rec_plan_limit(MAX_B, (uint64_t)64 * 1024 * 1024, RES_B, MIN_B),
+    /* 卡空间足够放下整个 2 小时：封顶在 MAX_B（256MB free -> 255MB usable > MAX_B） */
+    CHECK(MAX_B == audio_rec_plan_limit(MAX_B, (uint64_t)256 * 1024 * 1024, RES_B, MIN_B),
           "plenty space -> max");
     /* 卡只剩 5MB：可用 4MB */
     CHECK(4u * 1024 * 1024 == audio_rec_plan_limit(MAX_B, 5u * 1024 * 1024, RES_B, MIN_B),
           "5MB free -> 4MB usable");
+    /* 卡余量不足 2 小时：按余量裁剪（100MB free -> 99MB usable） */
+    CHECK(99u * 1024 * 1024 == audio_rec_plan_limit(MAX_B, (uint64_t)100 * 1024 * 1024, RES_B, MIN_B),
+          "100MB free -> 99MB usable");
     /* u64 大值不截断/溢出 */
     CHECK(MAX_B == audio_rec_plan_limit(MAX_B, (uint64_t)1 << 40, RES_B, MIN_B), "huge free u64");
 
-    /* 10 分钟上限自检：16000 Hz * 2 B * 600 s */
-    CHECK(19200000u == MAX_B, "AUDIO_APP_FILE_MAX_BYTES = 19.2MB");
+    /* 2 小时上限自检：16000 Hz * 2 B * 7200 s */
+    CHECK(230400000u == MAX_B, "AUDIO_APP_FILE_MAX_BYTES = 230.4MB");
 }
 
 int main(void)
